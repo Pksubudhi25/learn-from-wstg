@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.5 · WSTG-SESS-08/09 · Session puzzling &amp; hijacking</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 6 · Session Management</a>
+  <span>›</span><span>Lesson 6.5</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 6 · Session Management · Lesson 6.5 · WSTG-SESS-08 + 09</p>
+<h1>Session puzzling &amp; hijacking</h1>
+<p class="subtitle">One flaw lets you set the session from the wrong door; the other lets you simply carry someone else's.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> spot a session variable reused across contexts (puzzling) and prove a stolen or exposed token works when replayed (hijacking)</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/10-Session_Management/08-Session_Puzzling/">WSTG 10.8</a> + <a href="https://wstg.owasp.org/latest/10-Session_Management/09-Session_Hijacking/">10.9</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> session puzzling is the kind of business-logic bug that makes a report memorable — an authentication bypass reached by visiting a public page (say, password recovery) that quietly populates the very session variable a privileged page later trusts. Hijacking is the bread-and-butter proof that a missing <code>Secure</code> flag or no HSTS has real consequences: steal the cookie, replay it, become the user.
+  <strong>Interviews:</strong> "What's session puzzling?" catches people out because it's logic, not a payload — being able to explain variable overloading cleanly sets you apart, and hijacking lets you tie together everything from this chapter.
+  <strong>OSCP / engagements:</strong> a reused session variable can skip a whole authentication step; a replayable token is a foothold you carry in your pocket.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (6.2 &amp; 6.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>From 6.2: how does hijacking differ from fixation in <em>when</em> the attacker gets the token?</li>
+    <li>From 6.1: which cookie flag, if missing, lets a network attacker read the session over HTTP?</li>
+    <li>Why would a password-recovery page that stores your username in the session be dangerous to a <em>different</em> page?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Fixation plants a known token <em>before</em> login; hijacking steals an already-valid token <em>after</em> the victim authenticated. 2. <code>Secure</code> (and, for subdomains, full HSTS) — without it the cookie can leak over a forced HTTP request. 3. If another page treats "a username exists in the session" as proof of authentication, the recovery page just authenticated you as that user — the same variable, two meanings.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: set the session wrongly, or carry someone else's</h2>
+<p>These two tests attack the session from opposite ends. <strong>Session puzzling</strong> (10.8, also called <em>session variable overloading</em>) is a logic flaw: the app uses the <em>same</em> session variable for more than one purpose, so an attacker reaches pages in an order the developers never anticipated — a variable set in one context (a public password-recovery or pre-login page) is later trusted in another (an authenticated area). The classic result is an authentication bypass, because a privileged page checks "is this identity variable populated?" without checking <em>how</em> it got populated. <strong>Session hijacking</strong> (10.9) needs no logic trick: an attacker who obtains a valid session cookie simply presents it and <em>is</em> that user. The main exposure path is the network attacker — if the session cookie lacks <code>Secure</code>, or the site lacks full HSTS, the cookie can be leaked over HTTP and replayed. Different mechanisms, same prize: acting as a user you aren't.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test for session puzzling &amp; session hijacking — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify every session variable and confirm none is reused across contexts so that visiting entry points out of order grants unintended access (puzzling); and confirm that a valid session cookie cannot be obtained and replayed by a network attacker to impersonate a user (hijacking).</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>For puzzling: publicly reachable entry points that write to the session — registration, password recovery, multi-step wizards, "contact us" — and privileged pages that read an identity variable. For hijacking: the session cookie's flags and the site's HSTS posture. Tells: a recovery page that populates a <code>user</code>/<code>uid</code> session value, a privileged page that trusts it, a session cookie without <code>Secure</code>, or a <code>Domain</code>-scoped cookie on a site without full HSTS.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>For puzzling: hit a public entry point that takes identity input (e.g. recovery with a victim's username), then — in the same session — request a privileged page and see if you're treated as that user. For hijacking: log in, read the session cookie's flags, and ask whether it could travel over HTTP.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Enumerate <em>all</em> session variables and the context each is set and read in; try different entry→exit sequences, since each order can give a different result. Source review is the surest route (10.8 is largely gray-box). For hijacking, run the two-account test: remove the cookies that <em>are</em> protected (Secure set, or Domain unset under partial HSTS), snapshot the rest, and replay them as the attacker to act on the victim's behalf.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Puzzling is confirmed when the out-of-order sequence genuinely grants access or privilege you shouldn't have — a protected page loads as the victim. Hijacking is confirmed when the replayed, unprotected cookie performs an authenticated action on the victim's account, ideally shown from a second machine/browser to rule out fingerprint binding.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A session variable that only <em>looks</em> shared but is scoped or re-validated server-side. A privileged page that re-checks real authentication regardless of the variable. For hijacking: a site with <em>full HSTS</em> (apex + subdomains) or <code>Secure</code>-flagged cookies — the network-attacker path isn't there. Fingerprint/session binding can make a replayed cookie look rejected, so test from a clean second browser.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Every session variable has a single, consistent purpose and privileged pages re-verify authentication (no entry→exit order grants access), and session cookies are <code>Secure</code> with the site on full HSTS so a network attacker can't capture and replay them. Then puzzling and the network-hijacking path are both closed — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Puzzling is a silent authentication or privilege bypass reached through legitimate-looking navigation — hard to detect and often critical. Hijacking is direct account takeover from a captured token, and against an administrator it compromises the whole application; both let an attacker act as a trusted user with no credentials of their own.</div></div>
+</div>
+
+<h2><span class="num">03</span>Opposite ends of the same session</h2>
+<table>
+  <thead><tr><th>Test</th><th>The mechanism</th><th>How you prove it</th></tr></thead>
+  <tbody>
+    <tr><td><b>10.8 Session puzzling</b></td><td>One session variable serves two purposes; an entry point sets it, a privileged page trusts it</td><td>Enumerate session variables; walk public entry → privileged exit sequences; confirm unintended access (source review is surest)</td></tr>
+    <tr><td><b>10.9 Session hijacking</b></td><td>A valid session cookie is captured (often over HTTP) and replayed to impersonate the user</td><td>Strip the protected cookies, replay the rest as the attacker, confirm an authenticated action on the victim's account</td></tr>
+  </tbody>
+</table>
+<p class="muted">Puzzling is a <em>logic</em> bug — WSTG's own example is a password-recovery page that writes the submitted username into a session variable that privileged pages then read as the logged-in identity. Hijacking is a <em>transport/exposure</em> bug: the two-account strategy only needs running on sites <em>without</em> full HSTS, because a fully-HSTS site (or a <code>Secure</code>-flagged, prefixed cookie) can't leak the token to a network attacker in the first place.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 320" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Left: session puzzling, where a public entry point sets a session variable a privileged page trusts. Right: session hijacking, capturing and replaying a valid cookie">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Two routes to being someone you're not</text>
+
+  <!-- puzzling -->
+  <text x="160" y="46" text-anchor="middle" font-weight="700" fill="var(--accent)" font-size="12">Session puzzling (10.8)</text>
+  <g>
+    <rect x="34" y="60" width="250" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="159" y="78" text-anchor="middle" font-weight="700" font-size="11">Public entry point</text>
+    <text x="159" y="92" text-anchor="middle" fill="var(--muted)" font-size="10">password recovery: ?user=victim</text>
+  </g>
+  <text x="159" y="118" text-anchor="middle" fill="var(--muted)" font-size="16">↓</text>
+  <g>
+    <rect x="34" y="124" width="250" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="159" y="142" text-anchor="middle" font-weight="700" font-size="11">sets session["user"] = victim</text>
+    <text x="159" y="156" text-anchor="middle" fill="var(--muted)" font-size="10">one variable, used for two things</text>
+  </g>
+  <text x="159" y="182" text-anchor="middle" fill="var(--muted)" font-size="16">↓</text>
+  <g>
+    <rect x="34" y="188" width="250" height="44" rx="6" fill="var(--bad)" opacity="0.12" stroke="var(--bad)"/>
+    <text x="159" y="208" text-anchor="middle" font-weight="700" font-size="11">Privileged page trusts it</text>
+    <text x="159" y="223" text-anchor="middle" fill="var(--muted)" font-size="10">"user is set → logged in" → bypass</text>
+  </g>
+
+  <line x1="320" y1="52" x2="320" y2="300" stroke="var(--rule)" stroke-dasharray="4 4"/>
+
+  <!-- hijacking -->
+  <text x="480" y="46" text-anchor="middle" font-weight="700" fill="var(--accent)" font-size="12">Session hijacking (10.9)</text>
+  <g>
+    <rect x="356" y="60" width="250" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="481" y="78" text-anchor="middle" font-weight="700" font-size="11">Victim's valid cookie</text>
+    <text x="481" y="92" text-anchor="middle" font-family="var(--mono)" font-size="10">session=… (no Secure / no HSTS)</text>
+  </g>
+  <text x="481" y="118" text-anchor="middle" fill="var(--muted)" font-size="16">↓</text>
+  <g>
+    <rect x="356" y="124" width="250" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="481" y="142" text-anchor="middle" font-weight="700" font-size="11">captured over HTTP</text>
+    <text x="481" y="156" text-anchor="middle" fill="var(--muted)" font-size="10">forced http:// request leaks it</text>
+  </g>
+  <text x="481" y="182" text-anchor="middle" fill="var(--muted)" font-size="16">↓</text>
+  <g>
+    <rect x="356" y="188" width="250" height="44" rx="6" fill="var(--bad)" opacity="0.12" stroke="var(--bad)"/>
+    <text x="481" y="208" text-anchor="middle" font-weight="700" font-size="11">Attacker replays it</text>
+    <text x="481" y="223" text-anchor="middle" fill="var(--muted)" font-size="10">presents cookie → is the victim</text>
+  </g>
+
+  <rect x="34" y="252" width="572" height="52" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="274" text-anchor="middle" font-weight="700">Confirm, don't assume</text>
+  <text x="320" y="292" text-anchor="middle" fill="var(--muted)" font-size="11">puzzling: the out-of-order sequence truly grants access · hijacking: the replayed cookie truly acts as the victim</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — walk a puzzle, then replay a cookie</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Hijacking replays cleanly against Juice Shop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>): capture one session's token and present it from <code>curl.exe</code>. Session puzzling is largely a logic/source bug and needs a vulnerable multi-step app — the reference app from the WSTG whitepaper is OWASP <em>PuzzleMall</em>; a classic PHP target like DVWA/bWAPP in <code>wsl</code> lets you practise the entry→exit sequencing. Burp Repeater is the GUI for every replay here.</p></div>
+
+<ol class="steps">
+  <li><b>Hijack — capture a valid session token</b>
+<pre><code><span class="c"># log in as the "victim" and read the token the app issues (your captured cookie stand-in)</span>
+curl.exe -s http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"admin@juice-sh.op\",\"password\":\"admin123\"}"</code></pre>
+<p class="explain">In a real hijack this token is what you'd steal from an HTTP capture, an XSS, or a shared machine. Here you take it from the login response to stand in for a captured cookie — the point is what happens when you present it from somewhere else.</p></li>
+
+  <li><b>Replay it as the "attacker" — no password needed</b>
+<pre><code><span class="c"># present the victim's token from a clean client; the server treats you AS them</span>
+curl.exe -s http://localhost:3000/rest/user/whoami -H "Authorization: Bearer &lt;captured-token&gt;"</code></pre>
+<p class="explain">Beat 5 for 10.9. If <code>whoami</code> returns the victim's identity from this separate request, the token alone is enough to impersonate — that's hijacking. Doing it from a different browser/machine also rules out any device-fingerprint binding.</p></li>
+
+  <li><b>Hijack exposure — is the cookie capturable over HTTP?</b>
+<pre><code><span class="c"># check the session cookie's flags: no Secure (and no full HSTS) = network-capturable</span>
+curl.exe -I http://localhost:3000/rest/user/login -X POST</code></pre>
+<p class="explain">Beat 3 for the network-attacker path. A session cookie without <code>Secure</code>, on a site without full HSTS, can be forced over <code>http://</code> and sniffed — then replayed exactly as in step 2. If the cookie is <code>Secure</code> and the site is full-HSTS, this path is closed (a red herring to drop).</p></li>
+
+  <li><b>Puzzling — enumerate the session variables</b>
+<pre><code><span class="c"># walk every public entry point and record which session values each one sets</span>
+curl.exe -i -c pz.txt http://localhost:8080/forgot_password.php --data "username=victim"; type pz.txt</code></pre>
+<p class="explain">10.8 step one. Map which pages write to the session and <em>what</em> they store. A recovery or wizard page that drops a <code>user</code>/<code>uid</code> into the session is the candidate — that's the variable a privileged page might wrongly trust.</p></li>
+
+  <li><b>Puzzling — try the out-of-order sequence</b>
+<pre><code><span class="c"># reuse that same session jar to request a privileged page WITHOUT logging in</span>
+curl.exe -b pz.txt http://localhost:8080/account.php</code></pre>
+<p class="explain">Beat 5 for 10.8. If the privileged page treats you as <code>victim</code> because the recovery page populated the identity variable, you've bypassed authentication by navigating in an order the developers never expected. Each entry→exit order can behave differently, so try several — and a source review confirms it fastest.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">For hijacking, write "not applicable" only when the session cookie is <code>Secure</code> and the site is full-HSTS (no capture-and-replay path). For puzzling, only when every session variable has one consistent purpose and privileged pages re-verify authentication regardless of what's in the session. Anything you could replay, or any entry→exit order that granted access, is a documented finding with the exact sequence or captured token attached.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/rest/user/whoami -H "Authorization: Bearer CAPTUREDTOKEN"'>
+    <p class="task-text"><b>1.</b> Replay a captured session token from a clean client to prove you can act as the victim (hijacking).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"whoami|rest/user|my-account", "ok":"Hits an authenticated endpoint", "miss":"Target a page that needs a valid session"},
+        {"re":"Authorization|Bearer|-b |Cookie", "ok":"Presents the captured token", "miss":"Attach the stolen token (Bearer header or cookie)"} ]
+    </script>
+    <p class="model-note">Returning the victim's identity from a separate client = the token alone grants access.</p>
+  </div>
+  <div class="task" data-model='curl.exe -i -c pz.txt http://localhost:8080/forgot_password.php --data "username=victim"'>
+    <p class="task-text"><b>2.</b> Hit a public entry point (password recovery) with a victim's username and save the session it sets, so you can enumerate the session variable (puzzling).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-c ?\\w|--cookie-jar", "ok":"Captures the session it sets", "miss":"Save the session with -c"},
+        {"re":"forgot|recover|reset|username", "ok":"Targets a public identity entry point", "miss":"Hit a public page that takes identity input"} ]
+    </script>
+    <p class="model-note">Look at what the page wrote into the session — a <code>user</code>/<code>uid</code> value is the candidate for overloading.</p>
+  </div>
+  <div class="task" data-model="curl.exe -b pz.txt http://localhost:8080/account.php">
+    <p class="task-text"><b>3.</b> Reuse that same session jar to request a privileged page <em>without</em> logging in, testing the out-of-order sequence.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-b ?\\w|--cookie", "ok":"Replays the entry-point session", "miss":"Send the saved session jar with -b"},
+        {"re":"account|admin|dashboard|profile", "ok":"Targets a privileged page", "miss":"Request an authenticated-only page"} ]
+    </script>
+    <p class="model-note">Being treated as the victim here = the privileged page trusted a variable the public page set.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is the root cause of session puzzling?</p>
+    <ol class="q-options">
+      <li>The session cookie is sent over HTTP instead of HTTPS</li>
+      <li>One session variable is used for more than one purpose across different contexts</li>
+      <li>The session token is too short to be unpredictable</li>
+      <li>The server never sets an <code>Expires</code> attribute</li>
+    </ol>
+    <div class="q-explain">Variable overloading: a value set in one context (a public page) is trusted in another (a privileged page). Visiting pages out of the expected order sets the variable where it shouldn't matter and reads it where it does.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. How does session hijacking differ from session fixation?</p>
+    <ol class="q-options">
+      <li>Hijacking only works on admins</li>
+      <li>Hijacking requires the token to be a JWT</li>
+      <li>They are the same attack with different names</li>
+      <li>Hijacking steals an already-valid token; fixation plants a known one before login</li>
+    </ol>
+    <div class="q-explain">The timing of token control is the difference: in hijacking the attacker captures a token the victim already authenticated; in fixation the attacker chooses the token in advance and waits for the victim to log it in.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. On which sites does the two-account network-hijacking test <em>not</em> apply?</p>
+    <ol class="q-options">
+      <li>Sites with full HSTS adoption, or cookies all marked <code>Secure</code></li>
+      <li>Sites that use JWTs</li>
+      <li>Sites with more than one subdomain</li>
+      <li>Sites written in Java</li>
+    </ol>
+    <div class="q-explain">The network-attacker path needs the cookie to travel over HTTP. Full HSTS (apex + subdomains) or a <code>Secure</code> flag stops that, so there's nothing to capture and replay — WSTG says to run the test only where that protection is absent.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. Why is source review the surest way to find session puzzling?</p>
+    <ol class="q-options">
+      <li>Because black-box testing is forbidden on logic bugs</li>
+      <li>Because the source shows the cookie's <code>Secure</code> flag</li>
+      <li>Because it reveals which variables are set and read in which contexts, which black-box guessing can only stumble onto</li>
+      <li>Because puzzling only appears in compiled code</li>
+    </ol>
+    <div class="q-explain">10.8 notes that black-box detection is hard and luck-dependent, since each entry→exit sequence behaves differently. Reading the code shows every place a session variable is written and trusted, exposing the overload directly.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. You replay a captured cookie and the request is rejected. What should you check before concluding hijacking fails?</p>
+    <ol class="q-options">
+      <li>Whether the cookie is base64-encoded</li>
+      <li>Whether the app binds the session to a device fingerprint — retest from a clean second browser</li>
+      <li>Whether the server supports HTTP/2</li>
+      <li>Whether the token is longer than 50 characters</li>
+    </ol>
+    <div class="q-explain">Fingerprint/session binding can make a replayed cookie look invalid in the wrong environment. WSTG recommends using two different machines or browsers to cut false positives — the token must be tested where only it, not your fingerprint, decides access.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 6.1)</span> Which missing cookie flag most directly enables the network-attacker hijacking path?</p>
+    <ol class="q-options">
+      <li><code>HttpOnly</code></li>
+      <li><code>SameSite=Lax</code></li>
+      <li><code>Path=/</code></li>
+      <li><code>Secure</code></li>
+    </ol>
+    <div class="q-explain">Without <code>Secure</code>, the browser will send the session cookie over an <code>http://</code> request an attacker can force, leaking it in clear for replay. <code>HttpOnly</code> blocks JS theft; <code>SameSite</code> blocks CSRF.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 6.2)</span> A recovery page stores the submitted username in the session. Why is that a puzzling risk and not just fixation?</p>
+    <ol class="q-options">
+      <li>Because a privileged page may read that identity variable as proof of login, bypassing auth — a reuse of one variable across contexts</li>
+      <li>Because the username makes the token predictable</li>
+      <li>Because it changes the cookie's <code>Domain</code></li>
+      <li>Because recovery pages always disable <code>Secure</code></li>
+    </ol>
+    <div class="q-explain">Fixation is about the token not refreshing; puzzling is about a variable's meaning. Here the recovery flow populates an identity value that another page trusts as authentication — the same variable serving two purposes.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is session puzzling, and how is it different from hijacking?</p>
+  <p class="ivsay">"Session puzzling, or variable overloading, is a logic flaw where the app uses one session variable for more than one purpose. An attacker reaches pages out of order so a value set by a public page — say a password-recovery form storing a username — is later read by a privileged page as proof of identity, bypassing authentication. Hijacking is unrelated mechanically: the attacker just obtains a valid session token, often by capturing it over HTTP, and replays it to become the user. Puzzling abuses how the session is <em>set</em>; hijacking abuses a token that was set correctly."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for each?</p>
+  <p class="ivsay">"For puzzling I enumerate every session variable and the context each is written and read in, then walk public-entry-point to privileged-page sequences in orders the flow doesn't expect — a source review is the surest, since black-box is luck-dependent. For hijacking I check the session cookie's flags and the HSTS posture; on a non-HSTS site I run the two-account test — strip the cookies that are actually protected, snapshot the rest, replay them as the attacker, and confirm I can act on the victim's account, ideally from a second machine to avoid fingerprint false positives."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You replayed a captured cookie and it didn't work. Is the app safe from hijacking?</p>
+  <p class="ivsay">"Not proven yet. First, is the network-attacker path even open — if the cookie is <code>Secure</code> and the site is full HSTS, there's nothing to capture over HTTP, so that's a genuine not-applicable, not a bug I failed to land. If it <em>could</em> leak but my replay failed, I suspect session binding to a fingerprint or IP, so I retest from a clean second browser or machine where only the token decides access. Only when a replay from a neutral environment still fails, and capture isn't possible, do I write the path off."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are puzzling and hijacking fixed?</p>
+  <p class="ivsay">"Puzzling: give every session variable a single, consistent purpose, and make privileged pages re-verify real authentication rather than trusting that an identity value is populated — don't let a public flow write into state that authorises later. Hijacking: mark session cookies <code>Secure</code> and <code>HttpOnly</code>, adopt full HSTS so the token never travels over HTTP, use the <code>__Host-</code> prefix, keep sessions short and regenerate on privilege change, and ideally bind sensitive sessions to additional signals. Both fixes move trust onto state the attacker can't set or capture."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">Visiting the password-recovery page then the account page shows you another user's dashboard. What do you do?</p>
+  <p class="ivsay">"That's a session-puzzling authentication bypass, so I confirm and scope it. I check which variable the recovery page sets and that the account page trusts it, try the sequence with different victim identities to show it's general, and capture the exact request order and the privileged content returned. I'd verify no real auth check runs on the privileged page, rate it critical since it's an unauthenticated account takeover via normal navigation, and recommend separating the variables and re-verifying authentication on every protected page."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#session">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Capture a Juice Shop token and replay it from a second browser, then paste the <code>whoami</code> result — we'll write the hijacking finding together and tie it back to the missing <code>Secure</code>/HSTS exposure. If you want to see puzzling live, I'll set up OWASP PuzzleMall and we'll walk a recovery-to-account bypass end to end.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/10-Session_Management/08-Session_Puzzling/">WSTG 10.8 — Testing for Session Puzzling</a> and <a href="https://wstg.owasp.org/latest/10-Session_Management/09-Session_Hijacking/">10.9 — Testing for Session Hijacking</a>. ~10 minutes. The 10.8 password-recovery example (and its "source review is most effective" note) and the 10.9 ten-step two-account procedure with its HSTS/<code>Domain</code>-scoping subtleties are the parts to read closely.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/sessionforensics">Session Forensics</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">No PortSwigger lab maps cleanly to puzzling or network hijacking — practise cookie replay against your local Juice Shop, and use the Session Forensics room for the detection/defence side of hijacking. TryHackMe tiers: you have Premium.</p>
+</div>
+
+<div class="next">
+  <a href="0004-logout-timeout-concurrent-sessions.html">← 6.4 · Logout, timeout &amp; concurrent sessions</a>
+  <a href="0006-json-web-tokens.html">Next: 6.6 · JSON Web Tokens →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

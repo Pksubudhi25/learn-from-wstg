@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.4 · WSTG-ATHZ-05 · OAuth weaknesses</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 5 · Authorization</a>
+  <span>›</span><span>Lesson 5.4</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 5 · Authorization · Lesson 5.4 · WSTG-ATHZ-05 (+ 05.1 / 05.2)</p>
+<h1>OAuth weaknesses</h1>
+<p class="subtitle">"Log in with Google" is a delegation dance between four parties. Break the choreography — a loose <code>redirect_uri</code>, a missing <code>state</code> — and you take over the account.</p>
+<div class="meta">
+  <span><b>Time</b> ~50 min</span>
+  <span><b>You'll be able to</b> identify the OAuth flow in use, spot a deprecated or custom grant, and test the authorization server and client for redirect, CSRF, PKCE and token-leak weaknesses</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/09-Authorization/05-OAuth_Weaknesses/">WSTG 9.5</a> + <a href="https://wstg.owasp.org/latest/09-Authorization/05.1-OAuth_Authorization_Server_Weaknesses/">9.5.1</a> + <a href="https://wstg.owasp.org/latest/09-Authorization/05.2-OAuth_Client_Weaknesses/">9.5.2</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> social login and third-party integrations are everywhere, and a single OAuth misstep — a <code>redirect_uri</code> that isn't strictly matched, a missing <code>state</code> — is a full account-takeover finding, the highest-severity outcome in a web report.
+  <strong>Interviews:</strong> OAuth is a favourite because it filters depth. Being able to name the four roles, read a flow from a captured <code>/authorize</code> request, and explain why implicit flow is deprecated puts you well ahead.
+  <strong>OSCP / engagements:</strong> OAuth bugs are logic bugs — no payload, just understanding the dance — and they map directly to the modern SSO-heavy apps you'll test at work.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (5.3, 5.2 &amp; Chapter 1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 5.3 a token or id leaking in a URL was dangerous. OAuth puts a <code>code</code> (and, in implicit flow, a token) in the URL — why does that matter?</li>
+    <li>In 5.2 a missing check let one user act as another. OAuth's <code>state</code> parameter is a CSRF defence — what breaks if the client doesn't verify it?</li>
+    <li>From Chapter 1, where would you look to tell whether a login uses OAuth, and which flow?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Values in a URL leak through browser history, server logs, proxies and the <code>Referer</code> header — a stolen <code>code</code> (or access token) can be replayed. 2. Without <code>state</code> validation, an attacker can graft their own authorization <code>code</code> onto the victim's session (or vice-versa) — an OAuth login CSRF that leads to account linking/takeover. 3. Intercept the flow in a proxy and read the <code>/authorize</code> request: <code>response_type=code</code> is Authorization Code, <code>response_type=token</code> is the deprecated Implicit flow; the <code>/token</code> call's <code>grant_type</code> confirms it.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: OAuth delegates access with tokens between four roles</h2>
+<p>OAuth 2.0 is an <em>authorization</em> framework: it lets a client app access resources on a user's behalf without handling their password. Four roles pass tokens around. The <strong>resource owner</strong> is the user; the <strong>client</strong> is the app asking for access (a <em>public</em> client like an SPA or mobile app that can't keep a secret, or a <em>confidential</em> client like a back end that can); the <strong>authorization server</strong> (AS) authenticates the owner and issues tokens; the <strong>resource server</strong> holds the data. The secure default today is the <strong>Authorization Code</strong> grant protected by <strong>PKCE</strong> — the AS returns a short-lived <code>code</code> to a pre-registered <code>redirect_uri</code>, and the client swaps it for a token at the <code>/token</code> endpoint, proving it started the flow with a <code>code_verifier</code>. Testing OAuth means checking that choreography holds: the right grant is used, the <code>redirect_uri</code> is matched strictly, <code>state</code> and PKCE are enforced, and no token or code leaks along the way. Because OAuth hands out access rights, a weak implementation is a direct route to another user's resources — which is why it belongs in the authorization chapter.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every OAuth integration.</p>
+<div class="method">
+  <div class="mhead">Test OAuth weaknesses — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether the OAuth2 implementation is vulnerable, deprecated or custom: identify the grant in use, then test the authorization server and the client for redirect, CSRF, PKCE and token-handling weaknesses that lead to unauthorised access.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The <code>/authorize</code> and <code>/token</code> endpoints, the social-login buttons, and the redirect back to the client. Read the parameters: <code>response_type=code</code> (Authorization Code) vs <code>response_type=token</code> (deprecated Implicit); <code>grant_type</code> on the token call (<code>authorization_code</code>, <code>client_credentials</code>, <code>password</code> = deprecated ROPC); <code>redirect_uri</code>, <code>state</code>, <code>scope</code>, and PKCE's <code>code_challenge</code> / <code>code_challenge_method=S256</code>. Note whether it's a public or confidential client.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Intercept the whole flow in a proxy and identify the grant. A public client that uses Implicit (<code>response_type=token</code>), ROPC (<code>grant_type=password</code>), or Authorization Code <em>without</em> PKCE is already a deprecated/weak grant worth flagging — your first, cheapest finding before you touch a parameter.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Attack the AS: weaken <code>redirect_uri</code> validation (append a path, swap the host, add <code>@</code>/<code>#</code>/<code>?</code> tricks, try an open redirect on an allowed host) to steal the <code>code</code>/token; test <code>state</code> removal/reuse for login CSRF; try a PKCE downgrade (drop <code>code_challenge</code>, see if the AS still issues a token); check consent-page CSRF and clickjacking, and token/refresh-token lifetimes. Attack the client: hunt an exposed <code>client_secret</code> in a public client, poor token storage, and whether it accepts an injected access token from the wrong flow.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The exploit must yield access to another account or resource: a <code>code</code>/token delivered to an attacker-controlled <code>redirect_uri</code> and successfully exchanged, a session logged in as the victim via grafted <code>code</code>, or a token accepted where it shouldn't be. Capture the full request chain. A <code>redirect_uri</code> that <em>looks</em> loose but the AS still rejects is not a finding.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Implicit flow used legitimately by OIDC to return an <code>id_token</code> (not the same as OAuth implicit for an access token); a <code>code</code> in the URL that is single-use and already redeemed; <code>redirect_uri</code> changes the AS actually blocks; and a <code>client_secret</code> visible in a confidential back end you can't reach (not exposed to a public client). PKCE's <code>code_challenge</code> is <em>meant</em> to be in the authorization URL — only the <code>code_verifier</code> leaking there is a problem.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>The flow uses Authorization Code with PKCE (S256), the AS matches <code>redirect_uri</code> exactly and rejects every variation, <code>state</code> is bound and verified, PKCE can't be downgraded, no token or <code>code_verifier</code> appears in a browser-visible URL or <code>Referer</code>, and the client keeps secrets and tokens safely. Then the integration is sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A broken OAuth flow is account takeover without a password: a stolen <code>code</code>/token or a grafted login hands the attacker the victim's account and every resource the granted <code>scope</code> covers. For the report: full compromise of user accounts via the identity provider integration, often affecting every user of that login option.</div></div>
+</div>
+
+<h2><span class="num">03</span>The flow, the grants, and where each one breaks</h2>
+<table>
+  <thead><tr><th>Grant / flow</th><th>Identify it by</th><th>Status</th></tr></thead>
+  <tbody>
+    <tr><td><b>Authorization Code + PKCE</b></td><td><code>response_type=code</code> + <code>code_challenge</code> + <code>S256</code></td><td>Recommended for public <em>and</em> confidential</td></tr>
+    <tr><td><b>Authorization Code (no PKCE)</b></td><td><code>response_type=code</code>, no challenge</td><td>Weak — code-injection risk</td></tr>
+    <tr><td><b>Implicit</b></td><td><code>response_type=token</code>, token in the URL fragment</td><td>Deprecated (OAuth 2.1)</td></tr>
+    <tr><td><b>ROPC (password)</b></td><td><code>grant_type=password</code></td><td>Deprecated — client sees the password</td></tr>
+    <tr><td><b>Client Credentials</b></td><td><code>grant_type=client_credentials</code></td><td>Machine-to-machine only</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead><tr><th>Weakness (AS = server, C = client)</th><th>The test</th></tr></thead>
+  <tbody>
+    <tr><td><b>Loose <code>redirect_uri</code></b> (AS)</td><td>Change host/path/append tricks → does the <code>code</code> go to you?</td></tr>
+    <tr><td><b>Missing / unverified <code>state</code></b> (AS/C)</td><td>Drop or reuse <code>state</code> → login CSRF, account grafting</td></tr>
+    <tr><td><b>PKCE downgrade</b> (AS)</td><td>Remove <code>code_challenge</code> → does it still issue a token?</td></tr>
+    <tr><td><b>Credential leakage</b> (AS/C)</td><td>Token/code/<code>code_verifier</code> in URL or <code>Referer</code></td></tr>
+    <tr><td><b>Exposed <code>client_secret</code></b> (C)</td><td>Public client shipping a secret in JS/app bundle</td></tr>
+  </tbody>
+</table>
+<p class="muted">The deadliest two are a loose <code>redirect_uri</code> (the AS sends the victim's <code>code</code>/token to a host you control) and a missing <code>state</code> (you graft your own login onto the victim or theirs onto you). Both are account takeover.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 310" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12" role="img" aria-label="OAuth Authorization Code flow between the four roles, with the attack point marked at each hop">
+  <text x="320" y="18" text-anchor="middle" font-weight="700" fill="var(--accent)">Authorization Code flow — and where it breaks</text>
+
+  <g>
+    <rect x="30" y="40" width="120" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="90" y="64" text-anchor="middle" font-weight="700">User (owner)</text>
+  </g>
+  <g>
+    <rect x="260" y="40" width="120" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="320" y="64" text-anchor="middle" font-weight="700">Client app</text>
+  </g>
+  <g>
+    <rect x="490" y="40" width="120" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="550" y="60" text-anchor="middle" font-weight="700">Auth server</text>
+    <text x="550" y="74" text-anchor="middle" fill="var(--muted)" font-size="10">/authorize /token</text>
+  </g>
+
+  <!-- 1 authorize -->
+  <path d="M150 58 L258 58" fill="none" stroke="var(--rule)" stroke-width="1.3" marker-end="url(#a3)"/>
+  <defs><marker id="a3" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6 z" fill="var(--muted)"/></marker></defs>
+  <path d="M380 52 L488 52" fill="none" stroke="var(--rule)" stroke-width="1.3" marker-end="url(#a3)"/>
+  <text x="434" y="44" text-anchor="middle" fill="var(--muted)" font-size="10">1· /authorize?response_type=code&amp;redirect_uri=…&amp;state=…</text>
+
+  <!-- 2 redirect back with code -->
+  <path d="M488 72 L382 72" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#a4)"/>
+  <defs><marker id="a4" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6 z" fill="var(--accent)"/></marker></defs>
+  <text x="434" y="92" text-anchor="middle" fill="var(--accent)" font-size="10">2· 302 to redirect_uri?code=…&amp;state=…</text>
+
+  <!-- 3 token exchange -->
+  <path d="M380 110 L488 110" fill="none" stroke="var(--rule)" stroke-width="1.3" marker-end="url(#a3)"/>
+  <text x="434" y="124" text-anchor="middle" fill="var(--muted)" font-size="10">3· /token: code + code_verifier → access token</text>
+
+  <!-- attack callouts -->
+  <rect x="30" y="150" width="580" height="46" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+  <text x="46" y="169" fill="var(--accent)" font-weight="700" font-size="11">Attack hop 1–2 (AS):</text>
+  <text x="46" y="186" fill="var(--muted)" font-size="11">loose redirect_uri → the 302 delivers the victim's code/token to YOUR host</text>
+
+  <rect x="30" y="204" width="580" height="46" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+  <text x="46" y="223" fill="var(--accent)" font-weight="700" font-size="11">Attack hop 2 (client):</text>
+  <text x="46" y="240" fill="var(--muted)" font-size="11">missing/unverified state → graft an attacker code onto the victim's session (login CSRF)</text>
+
+  <rect x="30" y="258" width="580" height="40" rx="6" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="320" y="282" text-anchor="middle" fill="var(--muted)" font-size="11">Implicit flow skips step 3: the token rides in the URL fragment at step 2 — leak-prone, now deprecated.</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — read an OAuth flow and test the redirect</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>OAuth needs a real identity-provider flow, so run this in <strong>Burp</strong>: proxy your browser and step through an app's "Log in with…" button. Juice Shop's social-login on <code>localhost:3000</code> is a quick way to <em>identify</em> a flow; the PortSwigger OAuth labs are the live targets where the redirect/implicit exploits actually land (your practice box below). <code>curl.exe</code> replays the <code>/token</code> call; keep the proxy history open throughout.</p></div>
+
+<ol class="steps">
+  <li><b>Identify the flow from the <code>/authorize</code> request</b>
+<pre><code><span class="c"># in Burp, find the request to the authorization server and read its params</span>
+GET /authorize?client_id=...&amp;response_type=code&amp;redirect_uri=https://client/cb&amp;state=...&amp;code_challenge=...&amp;code_challenge_method=S256</code></pre>
+<p class="explain">Beat 3: before any attack, name the grant. <code>response_type=code</code> with a <code>code_challenge</code> and <code>S256</code> is the secure Authorization Code + PKCE. <code>response_type=token</code> would be the deprecated Implicit flow — a finding on its own for a public client.</p></li>
+
+  <li><b>Check for credential leakage in the URL and Referer</b>
+<pre><code><span class="c"># search proxy history for the code/token and the Referer header</span>
+curl.exe -s "https://client/cb?code=LEAKED&amp;state=..." -H "Referer: https://as.example.com/"</code></pre>
+<p class="explain">Walk the flow and look for an access token or <code>code_verifier</code> sitting in a browser-visible URL or forwarded in a <code>Referer</code> to a third-party resource. The authorization <code>code</code> and PKCE <code>code_challenge</code> legitimately appear in the redirect — but a <code>code_verifier</code> or an implicit-flow <em>access token</em> in the URL is a real leak (beat 6 separates the two).</p></li>
+
+  <li><b>Attack the AS — weaken the <code>redirect_uri</code></b>
+<pre><code><span class="c"># resend the /authorize request in Repeater with a tampered redirect_uri</span>
+GET /authorize?client_id=...&amp;response_type=code&amp;redirect_uri=https://attacker.test/cb&amp;state=...</code></pre>
+<p class="explain">Try host swap, an appended path (<code>https://client/cb/../../attacker</code>), and <code>@</code>/<code>#</code>/<code>?</code> tricks. If the AS accepts a <code>redirect_uri</code> it shouldn't and delivers the victim's <code>code</code> to your host, you can exchange it for their token — account takeover. The exact exploit is the PortSwigger <em>account hijacking via redirect_uri</em> lab.</p></li>
+
+  <li><b>Attack the AS — drop <code>state</code> and test PKCE downgrade</b>
+<pre><code><span class="c"># remove state (login CSRF) and strip the PKCE challenge (downgrade)</span>
+GET /authorize?client_id=...&amp;response_type=code&amp;redirect_uri=https://client/cb</code></pre>
+<p class="explain">No <code>state</code> echoed back and verified means you can graft your own <code>code</code> onto a victim's session — an OAuth login CSRF. Removing <code>code_challenge</code> and seeing whether the <code>/token</code> endpoint still issues a token tests a PKCE downgrade — the AS must refuse a code that was started with PKCE but redeemed without the matching <code>code_verifier</code>.</p></li>
+
+  <li><b>Confirm it's real — exchange the stolen code</b>
+<pre><code>curl.exe -s -X POST https://as.example.com/oauth/token -H "Content-Type: application/json" --data "{\"grant_type\":\"authorization_code\",\"code\":\"&lt;stolen&gt;\",\"client_id\":\"...\",\"redirect_uri\":\"https://attacker.test/cb\"}"</code></pre>
+<p class="explain">Beat 5: the proof is a usable token or a session logged in as the victim — not just that the AS accepted a weird <code>redirect_uri</code>. Capture the full chain: the tampered <code>/authorize</code>, the <code>302</code> carrying the <code>code</code>, and this exchange returning the victim's access token.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You identified the grant, checked for leaks, and probed <code>redirect_uri</code>, <code>state</code> and PKCE. If the flow were Authorization Code + PKCE with exact <code>redirect_uri</code> matching, verified <code>state</code>, no downgrade and no URL leaks, you'd write "OAuth integration sound." Where any hop broke, you have an account-takeover finding — document the full request chain and the scope of accounts affected.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the request</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="GET /authorize?client_id=x&amp;response_type=code&amp;redirect_uri=https://client/cb&amp;state=abc&amp;code_challenge=y&amp;code_challenge_method=S256">
+    <p class="task-text"><b>1.</b> Write an authorization request for the <em>secure</em> grant: Authorization Code with PKCE (S256).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"/authorize|authorize\\?", "ok":"Hits the authorize endpoint", "miss":"Target the /authorize endpoint"},
+        {"re":"response_type=code", "ok":"Requests a code (not a token)", "miss":"Use response_type=code"},
+        {"re":"code_challenge", "ok":"Includes the PKCE challenge", "miss":"Add a code_challenge"},
+        {"re":"S256", "ok":"Uses the S256 method", "miss":"Set code_challenge_method=S256"} ]
+    </script>
+    <p class="model-note">If you see <code>response_type=token</code> instead, that's the deprecated Implicit flow.</p>
+  </div>
+  <div class="task" data-model="GET /authorize?client_id=x&amp;response_type=code&amp;redirect_uri=https://attacker.test/cb&amp;state=abc">
+    <p class="task-text"><b>2.</b> Tamper the authorization request to test <code>redirect_uri</code> validation — point it at an attacker host.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"/authorize|authorize\\?", "ok":"Hits the authorize endpoint", "miss":"Target the /authorize endpoint"},
+        {"re":"redirect_uri=", "ok":"Changes the redirect target", "miss":"Tamper the redirect_uri parameter"},
+        {"re":"attacker|evil|localhost:1337|burpcollaborator", "ok":"Points at a host you control", "miss":"Set redirect_uri to a host you control"} ]
+    </script>
+    <p class="model-note">Also try append/host tricks: <code>https://client/cb.attacker.test</code>, <code>https://client/cb/../x</code>.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s -X POST https://as.example.com/oauth/token -H "Content-Type: application/json" --data "{grant_type:authorization_code,code:STOLEN,client_id:x,redirect_uri:https://attacker.test/cb}"'>
+    <p class="task-text"><b>3.</b> Exchange a captured authorization <code>code</code> for a token at the <code>/token</code> endpoint to confirm takeover.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/token|/oauth/token", "ok":"Hits the token endpoint", "miss":"POST to the /token endpoint"},
+        {"re":"grant_type.{0,3}authorization_code", "ok":"Uses the authorization_code grant", "miss":"Set grant_type to authorization_code"},
+        {"re":"code", "ok":"Sends the captured code", "miss":"Include the stolen code"} ]
+    </script>
+    <p class="model-note">A token back (or a victim session) is the proof — an accepted odd <code>redirect_uri</code> alone isn't.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What are the four roles in an OAuth 2.0 flow?</p>
+    <ol class="q-options">
+      <li>Browser, server, database, and firewall</li>
+      <li>Resource owner, client, authorization server, resource server</li>
+      <li>Admin, manager, staff, and customer</li>
+      <li>Sender, receiver, proxy, and gateway</li>
+    </ol>
+    <div class="q-explain">The owner (user) grants access; the client asks for it; the authorization server authenticates and issues tokens; the resource server holds the data. Knowing the roles is the base of every OAuth answer.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. You see <code>response_type=token</code> in the <code>/authorize</code> request of a single-page app. What is it, and why flag it?</p>
+    <ol class="q-options">
+      <li>Authorization Code flow, the current best practice</li>
+      <li>Client Credentials, correct for machine-to-machine</li>
+      <li>A custom grant that is always perfectly safe</li>
+      <li>The deprecated Implicit flow — the token rides in the URL</li>
+    </ol>
+    <div class="q-explain"><code>response_type=token</code> is Implicit flow, deprecated in OAuth 2.1. It returns the access token in the URL fragment, where it leaks; public clients should use Authorization Code with PKCE instead.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why is a loosely validated <code>redirect_uri</code> so dangerous?</p>
+    <ol class="q-options">
+      <li>The auth server may send the victim's <code>code</code>/token to an attacker host</li>
+      <li>It makes the login page load more slowly for every user</li>
+      <li>It forces the client to store the password in plaintext</li>
+      <li>It disables HTTPS on the authorization server</li>
+    </ol>
+    <div class="q-explain">If the AS accepts an attacker-controlled redirect target, the authorization response — carrying the victim's <code>code</code> or token — is delivered to the attacker, who exchanges it for access. That's account takeover.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. What does the <code>state</code> parameter protect against?</p>
+    <ol class="q-options">
+      <li>Brute-force guessing of the client secret</li>
+      <li>SQL injection in the token endpoint</li>
+      <li>Cross-site request forgery on the OAuth login / callback</li>
+      <li>Weak TLS ciphers negotiated during the handshake</li>
+    </ol>
+    <div class="q-explain">A client-generated, verified <code>state</code> binds the callback to the session that started the flow. Without it, an attacker can graft their own authorization <code>code</code> onto a victim (or vice-versa) — an OAuth CSRF.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Which value must <em>not</em> appear in a browser-visible URL?</p>
+    <ol class="q-options">
+      <li>The PKCE <code>code_challenge</code>, which belongs in the authorize request</li>
+      <li>The PKCE <code>code_verifier</code>, which belongs only in the token request</li>
+      <li>The <code>response_type</code>, which selects the grant</li>
+      <li>The <code>scope</code>, which lists the requested permissions</li>
+    </ol>
+    <div class="q-explain">The <code>code_challenge</code> is meant to be in the authorization URL; the <code>code_verifier</code> is the secret that proves the client, and it must travel only in the token request body — never in a redirect URL.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 5.3)</span> Why does a <code>code</code> or token in a URL echo the IDOR lesson's warnings?</p>
+    <ol class="q-options">
+      <li>Because URLs can only ever carry numeric identifiers</li>
+      <li>Because the browser encrypts every query string automatically</li>
+      <li>Because a URL value is always a public, shareable resource</li>
+      <li>Because URL values leak via history, logs, proxies and the Referer</li>
+    </ol>
+    <div class="q-explain">Just like a leaked object id, a credential in a URL escapes into browser history, server logs, proxies and the <code>Referer</code> header — and a stolen OAuth <code>code</code> or token can be replayed for access.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 5.2)</span> How is a missing <code>state</code> check the same <em>class</em> of flaw as the crossings in 5.2?</p>
+    <ol class="q-options">
+      <li>Both let one identity's action take effect in another's context — a broken boundary</li>
+      <li>Both require a directory-traversal payload to exploit</li>
+      <li>Both are fixed by enabling a Content-Security-Policy header</li>
+      <li>Both only affect machine-to-machine Client Credentials flows</li>
+    </ol>
+    <div class="q-explain">An unverified <code>state</code> lets an attacker graft their login onto the victim — the same "one identity acting in another's context" failure as the horizontal/vertical crossings, just expressed in the OAuth callback.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is OAuth, and what are its roles?</p>
+  <p class="ivsay">"OAuth 2.0 is an authorization framework that lets a client app access a user's resources on their behalf, without the app ever seeing the password. Four roles: the resource owner — the user; the client — the app requesting access, either public like an SPA that can't keep a secret or confidential like a back end; the authorization server that authenticates the owner and issues tokens; and the resource server that holds the data. Testing it is about checking the token hand-off between those roles can't be hijacked."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an OAuth integration?</p>
+  <p class="ivsay">"I proxy the whole flow and first identify the grant from <code>response_type</code> and <code>grant_type</code> — a public client using Implicit, ROPC, or Authorization Code without PKCE is already a finding. Then I attack the server: tamper <code>redirect_uri</code> to steal the code, drop or reuse <code>state</code> for login CSRF, and try a PKCE downgrade. I check for credential leakage — token or <code>code_verifier</code> in URLs or the Referer — and on the client side look for an exposed secret or sloppy token storage. I confirm by exchanging a stolen code or landing in the victim's session."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The AS accepted an odd <code>redirect_uri</code>. Is that automatically a finding?</p>
+  <p class="ivsay">"Not until I show impact. Some variations the AS accepts still land on a host I don't control, or the <code>code</code> is single-use and already redeemed. It's a finding when the authorization response actually reaches a host I control and I exchange that <code>code</code> for the victim's token, or log in as them. I also rule out look-alikes: implicit returning an OIDC <code>id_token</code> can be legitimate, and a <code>code_challenge</code> in the URL is expected — only the <code>code_verifier</code> leaking is a problem."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should OAuth be implemented so these attacks fail?</p>
+  <p class="ivsay">"Use the Authorization Code grant with PKCE and <code>S256</code> for both public and confidential clients, and send the <code>code_verifier</code> only in the token request body. Match <code>redirect_uri</code> exactly against a pre-registered allow-list — no partial matches or wildcards. Generate and verify a <code>state</code> value on every flow. Keep tokens and codes out of URLs, set a strict <code>Referrer-Policy</code> for legacy cases, and store tokens and secrets safely — a public client shouldn't ship a secret at all. It works because each control removes a specific hijack path: exact redirect stops code theft, <code>state</code> stops CSRF, PKCE stops code injection."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client's "Log in with Google" takes over accounts if you alter the callback. How do you handle it?</p>
+  <p class="ivsay">"I reproduce it cleanly: capture the flow, show the tampered <code>redirect_uri</code> (or missing <code>state</code>) delivering a usable <code>code</code> to my host, and exchange it for the victim's token or session. Then I scope it — does it affect every user of that login option, and does it chain into the full account (email change, linked data)? That decides severity, which here is critical: password-less takeover of any account. I capture the whole request chain as evidence and recommend exact <code>redirect_uri</code> matching plus <code>state</code> verification as the primary fixes, PKCE as reinforcement."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#idor">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Step through an OAuth flow in Burp — the PortSwigger lab or any social login — and paste the <code>/authorize</code> request. We'll name the grant together, decide which of the AS/client weaknesses are in play, and talk through how a loose <code>redirect_uri</code> becomes password-less account takeover for every user of that login button.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/09-Authorization/05-OAuth_Weaknesses/">WSTG 9.5 — OAuth Weaknesses</a>, then <a href="https://wstg.owasp.org/latest/09-Authorization/05.1-OAuth_Authorization_Server_Weaknesses/">9.5.1 — Authorization Server Weaknesses</a> and <a href="https://wstg.owasp.org/latest/09-Authorization/05.2-OAuth_Client_Weaknesses/">9.5.2 — Client Weaknesses</a>. ~15 minutes. The 9.5.1 sections on redirect-URI validation, authorization-code injection and the PKCE downgrade are the account-takeover core; 9.5.2's exposed-secret and token-storage notes cover the client side. Keep <a href="https://datatracker.ietf.org/doc/html/rfc9700">RFC 9700 (OAuth Security BCP)</a> as the authority.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/oauth/lab-oauth-authentication-bypass-via-oauth-implicit-flow">Authentication bypass via OAuth implicit flow</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/oauthvulnerabilities">OAuth Vulnerabilities</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Start with the PortSwigger implicit-flow lab, then climb to <em>OAuth account hijacking via redirect_uri</em> (Practitioner) for the redirect attack in full. The Premium THM room walks token theft, OAuth CSRF and the implicit flow end to end with a deployable target.</p>
+</div>
+
+<div class="next">
+  <a href="0003-insecure-direct-object-references.html">← 5.3 · Insecure direct object references</a>
+  <span class="muted">Next: Chapter 6 · Session Management</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 5 complete</span>
+  <p>That's all four Authorization lessons. You can now break out of a directory with traversal and file include (5.1), test unauthenticated, horizontal and vertical crossings and escalate privilege (5.2), find and prove IDORs across every object reference (5.3), and pick apart an OAuth flow for redirect, CSRF and PKCE weaknesses (5.4) — the core of the OWASP Top 10's number-one risk. Next is <strong>Chapter 6 · Session Management</strong>: cookie flags, fixation, CSRF and JWT, where the logged-in session token becomes the identity. Want a short interleaved review of Chapter 5 first?</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

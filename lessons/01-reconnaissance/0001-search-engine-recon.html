@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0001 · WSTG-INFO-01 · Search engine reconnaissance</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 1 · Reconnaissance</a><span>›</span><span>Lesson 1.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+  <a href="../../reference/recon-search-engines.html">Recon cheat sheet</a>
+</nav>
+
+<p class="kicker">Chapter 1 · Reconnaissance · Lesson 1.1 · WSTG-INFO-01</p>
+<h1>Search engine reconnaissance</h1>
+<p class="subtitle">Find what the client leaked to Google before you send a single packet.</p>
+<div class="meta">
+  <span><b>Time</b> ~30 min</span>
+  <span><b>You'll be able to</b> write targeted dorks and harvest historical URLs for an in-scope domain</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage">WSTG 5.1</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> a DAST scanner only tests the URLs you give it. Dorks and archives surface the staging host, the forgotten <code>/api/v1/</code> path or the leaked PDF that never makes it into the scan, and that is where manual findings come from.
+  <strong>Interviews:</strong> "How do you start an engagement?" is a standard opener; this lesson gives you a structured answer.
+  <strong>OSCP:</strong> exam boxes are offline, so dorking itself won't help there, but step 6 (mining old URLs for hidden paths and parameters) is the same habit you'll use for content discovery.</p>
+</div>
+
+<h2><span class="num">01</span>First, how to read any WSTG test</h2>
+<p>You'll read one WSTG page per lesson, so learn its shape once. The guide you're using is the <em>latest</em> edition: the in-progress v5 content, renumbered so that Information Gathering is chapter 5. The last stable release is v4.2.<a class="cite" href="https://github.com/OWASP/wstg">[WSTG GitHub]</a> Every test page has the same sections, and they map neatly onto the finding you already write at work:</p>
+
+<table>
+  <thead><tr><th>WSTG section</th><th>What it gives you</th><th>Where it lands in your TCS finding</th></tr></thead>
+  <tbody>
+    <tr><td><b>Test ID</b> (e.g. <code>WSTG-INFO-01</code>)</td><td>A stable name for the test</td><td>Cite next to CWE / OWASP rank</td></tr>
+    <tr><td><b>Summary</b></td><td>Why the weakness exists</td><td>Observation and Description</td></tr>
+    <tr><td><b>Test Objectives</b></td><td>What "tested" means</td><td>Your checklist row</td></tr>
+    <tr><td><b>How to Test</b></td><td>The method</td><td>Exploit Scenario &amp; Screenshots</td></tr>
+    <tr><td><b>Remediation</b></td><td>The fix</td><td>Tactical Recommendations</td></tr>
+    <tr><td><b>References</b></td><td>Sources</td><td>References</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">02</span>Why search engines leak</h2>
+<p>Crawlers find pages by following links and reading sitemaps. <code>robots.txt</code> only <em>asks</em> them to skip pages. If that file is out of date, or pages lack the meta tags that tell robots not to index them, the index ends up holding things the owner never meant to publish.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage#summary">[WSTG 5.1]</a></p>
+<p>WSTG splits the search two ways: <strong>direct</strong> (the target's own indexed and cached pages) and <strong>indirect</strong> (forums, newsgroups and tender sites where staff or vendors reveal design and configuration details).<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage#summary">[WSTG 5.1]</a> The test has one objective: find sensitive design and configuration information exposed directly or through third parties.</p>
+
+<h3>What you're hunting for</h3>
+<p>WSTG's list, which works well as a checklist row by row:<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage#how-to-test">[WSTG 5.1]</a></p>
+<ul class="checklist">
+  <li>Network diagrams and configurations</li>
+  <li>Archived posts and emails from admins and key staff</li>
+  <li>Logon procedures and username formats</li>
+  <li>Usernames, passwords and private keys</li>
+  <li>Third-party or cloud service configuration files</li>
+  <li>Revealing error messages</li>
+  <li>Non-public apps: development, test, UAT and staging sites</li>
+</ul>
+
+<h2><span class="num">03</span>The operators</h2>
+<p>Operators look like <code>operator:query</code>. Chaining them is "Google hacking" or dorking, and it works on any engine that supports the operators, not just Google.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage#google-hacking-or-dorking">[WSTG 5.1]</a></p>
+<table>
+  <thead><tr><th>Operator</th><th>Effect</th><th>Example</th></tr></thead>
+  <tbody>
+    <tr><td><code>site:</code></td><td>Only this domain (and its subdomains)</td><td><code>site:owasp.org</code></td></tr>
+    <tr><td><code>inurl:</code></td><td>Keyword appears in the URL</td><td><code>inurl:staging</code></td></tr>
+    <tr><td><code>intitle:</code></td><td>Keyword appears in the page title</td><td><code>intitle:login</code></td></tr>
+    <tr><td><code>intext:</code> / <code>inbody:</code></td><td>Keyword appears in the body</td><td><code>intext:"stack trace"</code></td></tr>
+    <tr><td><code>filetype:</code></td><td>Only this file type</td><td><code>filetype:pdf</code></td></tr>
+    <tr><td><code>"…"</code>, <code>-</code>, <code>OR</code></td><td>Exact phrase, exclude, either</td><td><code>-site:www.example.com</code></td></tr>
+  </tbody>
+</table>
+<p class="muted">The first five rows are from WSTG; the last row is standard Google syntax (see <a href="https://support.google.com/websearch/answer/2466433">Google's operator list</a>).</p>
+<p>Use more than one engine. Results vary with crawl timing and ranking, so WSTG lists Google, Bing, DuckDuckGo, Baidu and others, plus Shodan and Censys for infrastructure.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage#search-engines">[WSTG 5.1]</a> For ready-made dorks, the <a href="https://www.exploit-db.com/google-hacking-database">Google Hacking Database</a> sorts them by category, such as <em>Footholds</em>, <em>Files Containing Passwords</em> and <em>Error Messages</em>.</p>
+
+<h2><span class="num">04</span>The whole pipeline, step by step</h2>
+<p>Dorks are only the start. Archives remember pages the live site has deleted. Google dropped its cached-page link and the <code>cache:</code> operator in 2024, so the Wayback Machine and archive.ph do that job now.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage#other-cached-content-services">[WSTG 5.1]</a> Step through it at your own pace:</p>
+
+<div class="stepper panel" data-stepper tabindex="0" aria-label="Search engine recon pipeline">
+<svg viewBox="0 0 680 160" role="img" aria-label="Six-step pipeline: scope, dorks, archives, URL harvest, unfurl, triage">
+  <rect class="zone" x="4" y="18" width="672" height="112" rx="10"/>
+  <text class="zone-label" x="16" y="34">Passive: you never touch the target</text>
+  <g data-step="1">
+    <rect class="box" x="14" y="48" width="96" height="66" rx="8"/>
+    <text class="box-text" x="62" y="73" text-anchor="middle">Scope</text>
+    <text class="box-sub" x="62" y="92" text-anchor="middle"><tspan x="62">signed</tspan><tspan x="62" dy="13">domains</tspan></text>
+  </g>
+  <g data-step="2">
+    <line class="arrow" x1="110" y1="81" x2="120" y2="81"/><polygon class="arrow-head" points="120,77 126,81 120,85"/>
+    <rect class="box" x="126" y="48" width="96" height="66" rx="8"/>
+    <text class="box-text" x="174" y="73" text-anchor="middle">Dorks</text>
+    <text class="box-sub" x="174" y="92" text-anchor="middle"><tspan x="174">Google · Bing</tspan><tspan x="174" dy="13">DuckDuckGo</tspan></text>
+  </g>
+  <g data-step="3">
+    <line class="arrow" x1="222" y1="81" x2="232" y2="81"/><polygon class="arrow-head" points="232,77 238,81 232,85"/>
+    <rect class="box" x="238" y="48" width="96" height="66" rx="8"/>
+    <text class="box-text" x="286" y="73" text-anchor="middle">Archives</text>
+    <text class="box-sub" x="286" y="92" text-anchor="middle"><tspan x="286">Wayback</tspan><tspan x="286" dy="13">archive.ph</tspan></text>
+  </g>
+  <g data-step="4">
+    <line class="arrow" x1="334" y1="81" x2="344" y2="81"/><polygon class="arrow-head" points="344,77 350,81 344,85"/>
+    <rect class="box" x="350" y="48" width="96" height="66" rx="8"/>
+    <text class="box-text" x="398" y="73" text-anchor="middle">URL harvest</text>
+    <text class="box-sub" x="398" y="92" text-anchor="middle"><tspan x="398">gau</tspan><tspan x="398" dy="13">waybackurls</tspan></text>
+  </g>
+  <g data-step="5">
+    <line class="arrow" x1="446" y1="81" x2="456" y2="81"/><polygon class="arrow-head" points="456,77 462,81 456,85"/>
+    <rect class="box" x="462" y="48" width="96" height="66" rx="8"/>
+    <text class="box-text" x="510" y="73" text-anchor="middle">unfurl</text>
+    <text class="box-sub" x="510" y="92" text-anchor="middle"><tspan x="510">keys</tspan><tspan x="510" dy="13">paths</tspan></text>
+  </g>
+  <g data-step="6">
+    <line class="arrow" x1="558" y1="81" x2="568" y2="81"/><polygon class="arrow-head" points="568,77 574,81 568,85"/>
+    <rect class="box" x="574" y="48" width="96" height="66" rx="8"/>
+    <text class="box-text" x="622" y="73" text-anchor="middle">Triage</text>
+    <text class="box-sub" x="622" y="92" text-anchor="middle"><tspan x="622">filter</tspan><tspan x="622" dy="13">re-check scope</tspan></text>
+  </g>
+  <text class="box-sub" x="340" y="150" text-anchor="middle">Output feeds INFO-03 (metafiles) and INFO-06 (entry points) in later lessons</text>
+</svg>
+<ol class="stepper-captions">
+  <li><b>1 · Scope.</b> Write down the exact domains and subdomains the client signed off. Passive recon still has to stay on scope, and every later step is filtered against this list.</li>
+  <li><b>2 · Dorks.</b> Chain operators to target the seven leak types, and repeat key dorks in a second engine, because each engine's index differs.</li>
+  <li><b>3 · Archives.</b> Open <code>https://web.archive.org/web/*/</code> + the domain to browse snapshots back to 1996. Deleted pages, old login flows and retired docs often still sit here.</li>
+  <li><b>4 · URL harvest.</b> <code>gau</code>, <code>waybackurls</code> and <code>waymore</code> pull every URL the archives (Wayback, Common Crawl, OTX and more) know for the domain: forgotten endpoints, old API paths, backup files, dead parameters.</li>
+  <li><b>5 · unfurl.</b> Split thousands of URLs into unique parameter names (<em>keys</em>) and paths. These become your wordlists for parameter and content discovery later.</li>
+  <li><b>6 · Triage.</b> Filter for interesting extensions, parameters or status codes, confirm each host and path is in scope, and only then hand the list to content discovery or scanners.</li>
+</ol>
+</div>
+<p class="muted">Pipeline steps 4–6 follow WSTG's "Automated Archive URL Collection" section.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage#automated-archive-url-collection">[WSTG 5.1]</a> The exact commands are on the <a href="../../reference/recon-search-engines.html">recon cheat sheet</a>.</p>
+
+<h2><span class="num">05</span>Practice: write the dork</h2>
+<p>The client is <code>example.com</code>. Type a dork for each goal. The checker tells you immediately which parts are right and which are missing. Try from memory first; scroll up only if you're stuck.</p>
+
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='site:example.com filetype:pdf intext:"internal use only"'>
+    <p class="task-text"><b>1.</b> Find PDFs the client published that might be internal documents.</p>
+    <script type="application/json" class="checks">[
+      {"re": "site:\\s*(\\*\\.)?example\\.com", "ok": "Scoped to the client with site:", "miss": "Limit results to the client with site:example.com"},
+      {"re": "(filetype|ext):\\s*pdf", "ok": "Restricted to PDFs", "miss": "Restrict the file type with filetype:pdf"}
+    ]</script>
+    <p class="model-note muted">Adding a phrase like "internal use only" or "confidential" narrows results to the documents worth opening.</p>
+  </div>
+
+  <div class="task" data-model="site:*.example.com inurl:staging OR inurl:uat OR inurl:dev">
+    <p class="task-text"><b>2.</b> Find non-public apps: dev, staging or UAT hosts that got indexed.</p>
+    <script type="application/json" class="checks">[
+      {"re": "site:\\s*[\\w*.-]*example\\.com", "ok": "Scoped to the client with site:", "miss": "Limit results with site:example.com (site:*.example.com surfaces subdomains)"},
+      {"re": "(inurl|intitle|intext):\\s*\"?(dev|staging|stage|uat|test|qa)|site:\\s*(dev|staging|stage|uat|test|qa)[\\w.-]*\\.example\\.com", "ok": "Targets dev / staging / UAT naming", "miss": "Look for dev, staging or uat in the URL (inurl:) or hostname"}
+    ]</script>
+    <p class="model-note muted">WSTG names development, test, UAT and staging sites as a target. They are often older builds with weaker controls than production. Write OR in capitals.</p>
+  </div>
+
+  <div class="task" data-model='site:example.com intext:"sql syntax" OR intext:"stack trace" OR intext:"Fatal error"'>
+    <p class="task-text"><b>3.</b> Find indexed pages that leak error messages (SQL errors, stack traces).</p>
+    <script type="application/json" class="checks">[
+      {"re": "site:\\s*(\\*\\.)?example\\.com", "ok": "Scoped to the client", "miss": "Limit results with site:example.com"},
+      {"re": "(error|exception|stack ?trace|traceback|sql|warning)", "ok": "Searches for error text", "miss": "Include typical error text, e.g. \"sql syntax\" or \"stack trace\""},
+      {"re": "(intext|inbody):|\"", "ok": "Forces the text to appear on the page", "miss": "Use intext:\"…\" or a quoted phrase so the error text must be on the page"}
+    ]</script>
+    <p class="model-note muted">The GHDB category <em>Error Messages</em> has hundreds of these, tuned per framework.</p>
+  </div>
+
+  <div class="task" data-model="site:example.com -site:www.example.com">
+    <p class="task-text"><b>4.</b> List indexed subdomains other than the main <code>www</code> website.</p>
+    <script type="application/json" class="checks">[
+      {"re": "site:\\s*(\\*\\.)?example\\.com", "ok": "Scoped to the client", "miss": "Start from site:example.com"},
+      {"re": "-\\s*(site:\\s*)?www\\.example\\.com|-\\s*inurl:\\s*www", "ok": "Excludes the main www site", "miss": "Exclude a result set with a leading minus, e.g. -site:www.example.com"}
+    ]</script>
+    <p class="model-note muted">Keep adding <code>-site:</code> for each subdomain you've already seen; the next page of results then shows only new ones.</p>
+  </div>
+
+  <div class="task" data-model="site:example.com filetype:env OR filetype:yml OR filetype:ini OR filetype:conf">
+    <p class="task-text"><b>5.</b> Find exposed configuration files (.env, .yml, .ini, .conf) for third-party or cloud services.</p>
+    <script type="application/json" class="checks">[
+      {"re": "site:\\s*(\\*\\.)?example\\.com", "ok": "Scoped to the client", "miss": "Limit results with site:example.com"},
+      {"re": "(filetype|ext):\\s*(env|ya?ml|ini|conf|config|cfg|xml|json|properties)", "ok": "Targets config file types", "miss": "Use filetype: with a config extension such as env, yml, ini or conf"}
+    ]</script>
+    <p class="model-note muted">If one of these hits on a real engagement, stop and tell the client's contact right away: live credentials in a public index are an incident, not just a finding for the report.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<p>Answer from memory. Getting it wrong now is useful: the struggle is what makes it stick.</p>
+
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why do pages the owner never meant to publish end up in search results?</p>
+    <ol class="q-options">
+      <li>Search engines always ignore robots.txt on every site</li>
+      <li>A stale robots.txt and missing noindex meta tags</li>
+      <li>Web servers push every page to search engines</li>
+      <li>Browsers upload each visited page to search indices</li>
+    </ol>
+    <div class="q-explain"><code>robots.txt</code> is only a request. If it's outdated, or pages don't carry robots meta tags, crawlers index them anyway.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. Google removed one feature in 2024, so you now use the Wayback Machine or archive.ph instead. Which one?</p>
+    <ol class="q-options">
+      <li>The site: operator</li>
+      <li>The filetype: operator</li>
+      <li>The cache: operator</li>
+      <li>The intitle: operator</li>
+    </ol>
+    <div class="q-explain">Google dropped its cached-page link and the <code>cache:</code> operator in 2024. Archives now fill that gap.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. gau returns 4,000 historical URLs for a client domain. What does WSTG tell you to do before feeding them to scanners?</p>
+    <ol class="q-options">
+      <li>Report every discovered URL as a separate finding immediately</li>
+      <li>Delete duplicates then launch an active scanner on all</li>
+      <li>Ignore archive results because old URLs never still work</li>
+      <li>Confirm every discovered host and path is in scope</li>
+    </ol>
+    <div class="q-explain">Filter for interesting extensions, parameters and status codes, then confirm scope. Archives happily return third-party and out-of-scope hosts. And old URLs often <em>do</em> still work; that's the point.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. Which tool turns a big URL list into a unique list of parameter names?</p>
+    <ol class="q-options">
+      <li>unfurl</li>
+      <li>waymore</li>
+      <li>subfinder</li>
+      <li>Maltego</li>
+    </ol>
+    <div class="q-explain"><code>unfurl --unique keys</code> extracts unique query-string parameter names. waymore collects URLs, subfinder finds subdomains, Maltego maps relationships.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Which WSTG section feeds the Tactical Recommendations part of your TCS finding?</p>
+    <ol class="q-options">
+      <li>Summary</li>
+      <li>Remediation</li>
+      <li>Objectives</li>
+      <li>References</li>
+    </ol>
+    <div class="q-explain">Remediation is the fix. Summary feeds Observation and Description; How to Test feeds the exploit scenario.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. What is the Google Hacking Database?</p>
+    <ol class="q-options">
+      <li>Leaked passwords per domain</li>
+      <li>CVEs for web servers</li>
+      <li>Ready-made search engine dorks</li>
+      <li>Exploit code for browsers</li>
+    </ol>
+    <div class="q-explain">GHDB, hosted on Exploit-DB, is a categorised collection of dorks: footholds, sensitive directories, error messages, files containing passwords, and more.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. Why does WSTG tell you not to rely on a single search engine?</p>
+    <ol class="q-options">
+      <li>Google blocks security testers after a few queries</li>
+      <li>Clients require evidence from at least two engines</li>
+      <li>Only Bing supports site: and filetype: operators today</li>
+      <li>Results differ with crawl timing and ranking algorithms</li>
+    </ol>
+    <div class="q-explain">Each engine crawls at different times and ranks differently, so one engine can show what another has missed.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Do it for real (15 min)</h2>
+<p>Use <code>owasp.org</code> as the practice target. Everything below is passive: you query search engines and archive.org, never owasp.org's servers. On a client, swap in only the domains listed in the signed scope.</p>
+<ol class="steps">
+  <li>Run dorks 1, 3 and 4 from section 05 against <code>owasp.org</code> in <strong>both</strong> Google and Bing. Note one result that appears in only one engine.</li>
+  <li>Open <code>https://web.archive.org/web/*/owasp.org</code> and find one page that no longer exists on the live site.</li>
+  <li>On your Kali box, run the <a href="../../reference/recon-search-engines.html#pipeline">archive pipeline from the cheat sheet</a> (waybackurls → unfurl) and count the unique parameter names.</li>
+  <li>Write three lines in your own words: "If this were a client, the three things I'd look at first are…". Send them to me in the chat and I'll give you feedback.</li>
+</ol>
+
+<h2><span class="num">08</span>Interview drill</h2>
+<p>Say your answer <strong>out loud</strong> in about 60 seconds before you open the model answer. Speaking it is the retrieval practice.</p>
+<div class="callout"><span class="label">Interviewer</span><p>"Walk me through how you'd start recon on a new web application engagement, before any active testing."</p></div>
+<details>
+  <summary>Model answer (open only after you've answered)</summary>
+  <p>"I start passive, following WSTG-INFO-01. First I confirm the in-scope domains. Then I dork in more than one engine (site:, inurl:, intitle:, intext:, filetype:) looking for the usual leaks: staging and UAT hosts, config files, documents, error messages and username formats. I check the Wayback Machine for removed pages, and pull historical URLs with gau or waybackurls, then use unfurl to get unique paths and parameter names. I filter that for interesting extensions and parameters, re-check everything against scope, and that list feeds my content discovery and the scan configuration. Anything like live credentials I report to the client immediately rather than waiting for the report."</p>
+</details>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Anything unclear: why a dork didn't match, how this fits a real TCS engagement, what to do when a hit looks sensitive? Ask me in the chat. Paste your step-7 notes there too.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/05-Information_Gathering/01-Conduct_Search_Engine_Reconnaissance_for_Information_Leakage">WSTG 5.1 — Conduct Search Engine Reconnaissance for Information Leakage</a>. About 10 minutes. Skim the OSINT tools (theHarvester, Amass, subfinder) at the end; we'll use subfinder when mapping attack surface.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/googledorking">Google Dorking</a> <span class="tier tier-F">Free</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/redteamrecon">Red Team Recon</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter 1 overview</a>
+  <a href="0002-fingerprint-web-server.html">Next: 1.2 · Fingerprint the web server →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+<script src="../../assets/stepper.js"></script>
+</body>
+</html>

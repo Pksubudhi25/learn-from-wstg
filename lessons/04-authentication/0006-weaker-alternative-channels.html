@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.6 · WSTG-ATHN-09 · Weaker authentication in an alternative channel</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Lesson 4.6</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · Lesson 4.6 · WSTG-ATHN-09</p>
+<h1>Weaker authentication in an alternative channel</h1>
+<p class="subtitle">The same account, a second door — and the second door is often left unlocked.</p>
+<div class="meta">
+  <span><b>Time</b> ~30 min</span>
+  <span><b>You'll be able to</b> find the mobile site, legacy API, partner SSO or staging host that shares accounts but not the main site's controls</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/08-Authentication/09-Weaker_Authentication_in_Alternative_Channel/">WSTG 8.9</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> you harden the main login all day, then <code>m.client.com</code> turns out to run no TLS and a weaker reset, or the mobile API accepts a <code>role</code> the web form rejects. Finding the <em>channel</em> is the finding — and even when it's out of scope, documenting it is expected and valued.
+  <strong>Interviews:</strong> this is the "think wider than the one app" question. Naming the channel taxonomy — mobile site, API, partner/SSO, dev/UAT/staging, call centre, IVR — shows you test an organisation, not a URL.
+  <strong>OSCP / engagements:</strong> a forgotten staging host or a legacy mobile endpoint is a classic way in when the production front door is solid.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.4 &amp; 3.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.4 you ran subdomain enumeration (<code>subfinder</code>, <code>amass</code>). How does that skill directly find alternative channels here?</li>
+    <li>In 3.1 the registration <em>API</em> accepted a <code>role</code> field the web form never sent. Which idea from this lesson does that illustrate?</li>
+    <li>Why document a channel you aren't allowed to test?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Alternative channels are often separate hosts — <code>m.</code>, <code>api.</code>, <code>mobile.</code>, <code>staging.</code> — so subdomain enumeration surfaces them directly. 2. That the API is a parallel channel to the UI and may enforce fewer controls; the same accounts, a weaker door. 3. Because its mere existence may undermine the assurance of the authentication you <em>did</em> test, and it may be a precursor to more testing once scope is agreed — so it belongs in the report as "information only."</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: one account, many front doors</h2>
+<p>You can test the primary login to perfection and still miss the way in, because <em>vulnerabilities may exist in alternative legitimate authentication channels for the same user accounts.</em> A modern service rarely has one interface. The same credentials log you into the website, a mobile-optimised site, a mobile app, a desktop client, a partner site via SSO, and often a dev, test, UAT or staging copy of the whole thing — and behind the application, a call centre or an IVR phone tree can act on the same account with their own, usually weaker, identity checks. The test is to <strong>identify every alternative channel and assess whether any is weaker than the primary one</strong>, because an attacker will use the weakest door for the account they want. WSTG's own example says it cleanly: the main site authenticates over TLS at <code>https://www.example.com/myaccount/</code>, while <em>a separate mobile site exists that does not use TLS at all, and has a weaker password-recovery mechanism</em> at <code>https://m.example.com/myaccount/</code>.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom once the primary channel is understood.</p>
+<div class="method">
+  <div class="mhead">Test for weaker authentication in alternative channels — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify every alternative channel that shares the application's user accounts, then assess the security measures of each and whether any bypass exists on a weaker channel.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Separate hosts and paths — <code>m.</code>, <code>mobile.</code>, <code>api.</code>, <code>sso.</code>, <code>dev.</code>, <code>uat.</code>, <code>staging.</code> — plus mobile and desktop apps, partner sites with shared accounts, and offline channels like a call centre or IVR. Tells live in site content (home, help, FAQ, T&amp;Cs, <code>robots.txt</code>, <code>sitemap.xml</code>), in proxy logs (strings like <em>mobile</em>, <em>android</em>, <em>auth</em>, <em>sso</em>), and in search-engine results for the same organisation.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Fully understand the <em>primary</em> mechanism first — how accounts are created and changed, how passwords are recovered, what MFA and protections exist — so you have a baseline. Then enumerate hosts and paths (reuse your Chapter 1 subdomain work) and confirm which candidate channels share the same user accounts.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>For each shared channel, enumerate its authentication functionality and compare to the primary — build a grid of <em>register / log in / log out / password reset / change</em> across channels. Look for a channel that offers an extra function (a mobile-only "change password"), drops a protection (no TLS, no lockout, weaker reset), or confirms identity more loosely (a call centre). Note session handling across channels — cookies scoped to a shared parent domain, concurrent sessions — in case one channel's session rides another.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>If the channel is in (or added to) scope, run <em>all</em> the other authentication tests against it and demonstrate the specific weakness — a plaintext login on the mobile host, a reset on the API that skips MFA, a role the mobile endpoint accepts. Capture the request proving the weaker control. If it's out of scope, confirm and document the channel's existence and apparent weakness without exploiting it.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A different interface that enforces the <em>same</em> controls as the primary isn't a finding — only a genuinely weaker channel is. Content variations delivered by the <em>same</em> site (no-JavaScript, no-cookies, graceful degradation) are not "alternative channels" in this test's sense and should have been covered in primary testing. And a staging host that shares <em>look</em> but not <em>accounts</em> is a separate target, not a weaker door into these users.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You've enumerated the channels that share these accounts, compared each channel's authentication functionality to the primary, and found every shared channel enforces a consistent, equally strong policy (TLS, MFA, lockout, reset strength) — and you've documented any channel you couldn't test. Then alternative-channel authentication is sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A weaker channel undermines every control the main site worked for: attackers simply authenticate, reset, or extract information through the soft door, then act on the same account. A loosely vetted call centre or a TLS-less mobile site becomes the organisation's real authentication boundary — and its existence alone lowers the assurance of the whole estate.</div></div>
+</div>
+
+<h2><span class="num">03</span>The channel grid — compare, don't assume</h2>
+<p>WSTG's core technique is a grid: list the authentication functions down the side, the channels across the top, and look for the cell that's weaker or extra.</p>
+<table>
+  <thead><tr><th>Function</th><th>Web (primary)</th><th>Mobile site</th><th>API</th><th>Call centre</th></tr></thead>
+  <tbody>
+    <tr><td><b>Register</b></td><td>Yes · TLS · policy</td><td>Yes</td><td>Yes · <em>accepts role?</em></td><td>—</td></tr>
+    <tr><td><b>Log in</b></td><td>Yes · MFA</td><td>Yes · <em>no TLS?</em></td><td>Yes</td><td>Yes · SSO</td></tr>
+    <tr><td><b>Log out</b></td><td>Yes</td><td>—</td><td>Yes</td><td>—</td></tr>
+    <tr><td><b>Password reset</b></td><td>Yes · link + MFA</td><td>Yes · <em>weaker?</em></td><td>Yes</td><td>Yes · <em>loose vetting?</em></td></tr>
+    <tr><td><b>Change password</b></td><td>Yes · re-auth</td><td><em>extra function!</em></td><td>—</td><td>—</td></tr>
+  </tbody>
+</table>
+<p class="muted">The italic cells are where findings hide: a mobile site with no TLS, an API that accepts a <code>role</code> the web form drops, a call centre whose identity check is a date of birth, or a mobile-only "change password" the web team never hardened. <b>A consistent authentication policy across every channel</b> is the fix and the stop condition.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 260" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Several channels share one account store, and an attacker enters through the weakest">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Shared accounts, uneven doors — attacker takes the weakest</text>
+
+  <!-- shared store -->
+  <g>
+    <rect x="240" y="188" width="160" height="48" rx="8" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="320" y="208" text-anchor="middle" font-weight="700">Shared account store</text>
+    <text x="320" y="225" text-anchor="middle" fill="var(--muted)" font-size="11">same users across all channels</text>
+  </g>
+
+  <!-- channels -->
+  <g>
+    <rect x="20" y="52" width="120" height="50" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="80" y="72" text-anchor="middle" font-weight="700">Web (primary)</text>
+    <text x="80" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">TLS · MFA · lockout ✓</text>
+  </g>
+  <g>
+    <rect x="156" y="52" width="120" height="50" rx="6" fill="none" stroke="var(--accent)"/>
+    <text x="216" y="72" text-anchor="middle" font-weight="700" fill="var(--accent)">m.site (mobile)</text>
+    <text x="216" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">no TLS · weak reset ✗</text>
+  </g>
+  <g>
+    <rect x="292" y="52" width="120" height="50" rx="6" fill="none" stroke="var(--accent)"/>
+    <text x="352" y="72" text-anchor="middle" font-weight="700" fill="var(--accent)">api. (legacy)</text>
+    <text x="352" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">accepts role · no MFA ✗</text>
+  </g>
+  <g>
+    <rect x="428" y="52" width="92" height="50" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="474" y="72" text-anchor="middle" font-weight="700">Partner SSO</text>
+    <text x="474" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">shared ID</text>
+  </g>
+  <g>
+    <rect x="536" y="52" width="88" height="50" rx="6" fill="none" stroke="var(--accent)"/>
+    <text x="580" y="72" text-anchor="middle" font-weight="700" fill="var(--accent)">Call centre</text>
+    <text x="580" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">loose vetting ✗</text>
+  </g>
+
+  <!-- converging arrows -->
+  <g stroke="var(--rule)" stroke-width="1.1" fill="none" opacity="0.7">
+    <path d="M80,102 C80,150 250,160 270,188"/>
+    <path d="M474,102 C474,150 390,165 372,188"/>
+  </g>
+  <g stroke="var(--accent)" stroke-width="1.3" fill="none" opacity="0.8">
+    <path d="M216,102 C216,150 290,165 300,188"/>
+    <path d="M352,102 L340,188"/>
+    <path d="M580,102 C580,150 420,160 398,188"/>
+  </g>
+
+  <text x="118" y="148" text-anchor="middle" fill="var(--accent)" font-size="11">weak doors reach the same accounts →</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — find Juice Shop's parallel channels</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop at <code>http://localhost:3000</code>, plus your Chapter 1 recon kit from <code>D:\Cybersecurity tools</code> (<code>subfinder</code>, <code>httpx</code>, <code>ffuf</code>). <code>curl.exe</code> for the probes. On a single-container lab the "alternative channel" is the <b>REST/JSON API</b> behind the Angular SPA — the same accounts, a different door — which is exactly the shape you'll meet on real clients as <code>m.</code> and <code>api.</code> hosts.</p></div>
+
+<ol class="steps">
+  <li><b>Baseline the primary channel</b>
+<pre><code>curl.exe -s -i http://localhost:3000/#/login</code></pre>
+<p class="explain">Understand the main login first (beat 3): it's the Angular SPA, posting to <code>/rest/user/login</code>, issuing a JWT. That's your reference point — everything else is compared against it. You can't call a channel "weaker" without knowing the baseline.</p></li>
+
+  <li><b>Enumerate candidate channels (ties to 1.4)</b>
+<pre><code><span class="c"># on a real client, not localhost: surface m./api./mobile./staging. hosts</span>
+subfinder -d client.com -silent | httpx -silent -title -tech-detect</code></pre>
+<p class="explain">Alternative channels are usually separate hosts, so your subdomain enumeration from 1.4 is the tool. You're hunting for <code>m.client.com</code>, <code>api.client.com</code>, <code>mobile.</code>, <code>uat.</code>, <code>staging.</code> — each a potential soft door into the same accounts. On Juice Shop, substitute path discovery for host discovery (next step).</p></li>
+
+  <li><b>Find the API channel behind the SPA</b>
+<pre><code>curl.exe -s http://localhost:3000/api/Users/1
+curl.exe -s http://localhost:3000/rest/products/search?q=</code></pre>
+<p class="explain">The <code>/api/</code> and <code>/rest/</code> trees are the parallel channel — the SPA is just one client of them. Map which authentication functions they expose directly: register, login, reset. The question is whether the API enforces everything the UI does.</p></li>
+
+  <li><b>Compare controls — does the weaker door accept more? (ties to 3.1)</b>
+<pre><code>curl.exe -s http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{\"email\":\"chan@test.local\",\"password\":\"Pentest123\",\"passwordRepeat\":\"Pentest123\",\"role\":\"admin\"}"</code></pre>
+<p class="explain">Here's the 3.1 tie-in made concrete: the API registration accepts a <code>role</code> the web form never offers — the alternative channel enforces fewer controls than the primary. That's the 8.9 pattern in miniature: same accounts, weaker door. On a client, the equivalent is a mobile host with no lockout or a legacy API with no MFA.</p></li>
+
+  <li><b>Build the channel grid and document</b>
+<pre><code><span class="c"># record: function × channel, marking weaker/extra cells — even out-of-scope ones</span></code></pre>
+<p class="explain">Fill the grid from the hands-on: web UI vs REST API (and any <code>m.</code>/<code>api.</code> hosts you found). Mark where a channel drops a control or adds a function. Per 8.9, document every shared channel in the report <em>even if out of scope</em> — its existence lowers the assurance of what you did test.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You baselined the primary login, enumerated channels (hosts and the API tree), and compared controls. Where a channel accepts a <code>role</code> the UI rejects, or a <code>m.</code> host runs no TLS, that's a finding — capture the request proving the weaker control. Where every shared channel enforces the same policy, write "consistent across channels." Either way, list every channel you found, in-scope or not, in the TCS report.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='subfinder -d client.com -silent | httpx -silent -title -td'>
+    <p class="task-text"><b>1.</b> Enumerate candidate alternative-channel hosts (mobile, api, staging) for a client domain and probe them live.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"subfinder|amass|crt\\.sh|dnsx", "ok":"Enumerates subdomains", "miss":"Use a subdomain tool like subfinder"},
+        {"re":"-d |client\\.", "ok":"Targets the domain", "miss":"Pass the target domain with -d"},
+        {"re":"httpx|gowitness|-title|-td|-tech", "ok":"Probes the hosts found", "miss":"Pipe into httpx to probe live hosts"} ]
+    </script>
+    <p class="model-note">This is your 1.4 workflow reused — alternative channels are usually just other hosts (<code>m.</code>, <code>api.</code>, <code>uat.</code>).</p>
+  </div>
+  <div class="task" data-model='curl.exe http://localhost:3000/api/Users/1'>
+    <p class="task-text"><b>2.</b> Probe the REST/API channel that sits behind the single-page app to map its authentication functions.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/api/|/rest/", "ok":"Hits the API channel", "miss":"Target the /api/ or /rest/ tree"} ]
+    </script>
+    <p class="model-note">The SPA is one client of the API — the API is a parallel channel into the same accounts.</p>
+  </div>
+  <div class="task" data-model='curl.exe http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{email:chan@test.local,password:Pentest123,passwordRepeat:Pentest123,role:admin}"'>
+    <p class="task-text"><b>3.</b> Test whether the API channel accepts a privileged field the web form never sends.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/api/Users|register", "ok":"Hits the API registration", "miss":"Target the API registration endpoint"},
+        {"re":"role", "ok":"Sends a privileged field", "miss":"Add a role field the UI never offers"} ]
+    </script>
+    <p class="model-note">If the API enforces less than the UI, that's the 8.9 pattern — same accounts, weaker door (and the 3.1 mass-assignment bug reached via the other channel).</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is an "alternative channel" in the sense of this test?</p>
+    <ol class="q-options">
+      <li>A different TLS cipher offered by the same web server</li>
+      <li>A separate interface (mobile site, API, call centre…) that shares the same user accounts</li>
+      <li>A backup copy of the database kept for disaster recovery</li>
+      <li>A second password a user sets for emergencies</li>
+    </ol>
+    <div class="q-explain">Alternative channels are other legitimate ways into the same accounts — mobile sites, apps, APIs, partner SSO, dev/staging copies, call centres and IVR — each with its own, possibly weaker, authentication.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. Why must you fully understand the primary authentication mechanism <em>before</em> testing other channels?</p>
+    <ol class="q-options">
+      <li>Because the primary channel is always the most vulnerable</li>
+      <li>Because other channels can only be tested after the primary is patched</li>
+      <li>You need a baseline to judge whether another channel is weaker or has extra functions</li>
+      <li>Because the primary channel defines the TLS certificate for all others</li>
+    </ol>
+    <div class="q-explain">"Weaker" is a comparison. Without a clear baseline of the primary channel's controls, you can't tell whether a mobile site or API drops a protection or adds a risky function.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Which technique best surfaces candidate alternative channels?</p>
+    <ol class="q-options">
+      <li>Subdomain enumeration plus reading site content, proxy logs and search engines</li>
+      <li>Running a port scan of a single IP address</li>
+      <li>Fuzzing the login form's password field</li>
+      <li>Decoding the primary channel's session cookie</li>
+    </ol>
+    <div class="q-explain">Channels are usually separate hosts and paths, so subdomain enumeration (your 1.4 skill), plus mining home/help/FAQ pages, robots.txt, proxy logs for "mobile"/"sso", and search engines, is how you find them.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. Why should an out-of-scope alternative channel still be documented?</p>
+    <ol class="q-options">
+      <li>Because every channel must be exploited to complete the test</li>
+      <li>Because documentation is required by the HTTP specification</li>
+      <li>Because it automatically becomes in-scope once documented</li>
+      <li>Its existence can undermine assurance in the authentication you tested and may be a precursor to further testing</li>
+    </ol>
+    <div class="q-explain">WSTG says to record alternative channels even as "information only" — a weaker parallel door lowers confidence in the controls you verified, and may be added to scope after discussion.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A call centre can act on the same accounts as the website. Why is that interesting to a tester?</p>
+    <ol class="q-options">
+      <li>Call centres always use stronger encryption than websites</li>
+      <li>Their identity-confirmation checks may be weaker, aiding an attack on a user's account</li>
+      <li>They cannot reset passwords, so they are always safe</li>
+      <li>They are never part of the same organisation</li>
+    </ol>
+    <div class="q-explain">An offline channel like a call centre often verifies identity more loosely (a date of birth, a postcode) than the website — a social-engineering path to the same account.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 1.4)</span> How does your subdomain-enumeration work from Chapter 1 apply here?</p>
+    <ol class="q-options">
+      <li>It surfaces separate channel hosts like <code>m.</code>, <code>api.</code> and <code>staging.</code> that share the accounts</li>
+      <li>It cracks the password hashes used by each channel</li>
+      <li>It forces all channels to use the same TLS certificate</li>
+      <li>It disables the primary channel so only alternatives remain</li>
+    </ol>
+    <div class="q-explain">Alternative channels usually live on their own subdomains, so the <code>subfinder</code>/<code>httpx</code> pipeline from 1.4 is exactly how you discover them.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 3.1)</span> The API accepted a <code>role</code> field the web form rejected. How does that fit this lesson?</p>
+    <ol class="q-options">
+      <li>It proves the API and the website use different databases</li>
+      <li>It shows the web form is the weaker channel of the two</li>
+      <li>It's a weaker alternative channel enforcing fewer controls on the same accounts</li>
+      <li>It means the role field is encrypted in transit</li>
+    </ol>
+    <div class="q-explain">The API is a parallel channel to the SPA. When it enforces less than the UI — accepting a privileged field the form drops — that's the 8.9 pattern: same accounts, a softer door.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What does "weaker authentication in an alternative channel" mean, and why does it happen?</p>
+  <p class="ivsay">"It means the same accounts can be reached through more than one interface — a mobile site, an API, a partner SSO, a dev or staging copy, even a call centre — and one of those enforces weaker controls than the main login. It happens because teams harden the primary website but the other channels are built by different teams, at different times, or treated as 'just the mobile version', so they quietly drop TLS, MFA, lockout, or add a risky function. The attacker then simply uses the softest door to the account they want."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for this?</p>
+  <p class="ivsay">"First I fully map the primary channel so I have a baseline. Then I enumerate alternative channels — subdomain enumeration for <code>m.</code>, <code>api.</code>, <code>staging.</code> hosts, plus reading site content, robots.txt, sitemaps, proxy logs for strings like 'mobile' or 'sso', and searching for the org's other sites — and confirm which share the accounts. For each shared channel I build a grid of the auth functions and compare to the primary, looking for a weaker or extra cell. If it's in scope I run all the authentication tests against it; if not, I still document its existence and apparent weakness."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You find a mobile site and an API. When is that a finding versus just architecture?</p>
+  <p class="ivsay">"It's only a finding if a shared channel is genuinely weaker or exposes extra risk — no TLS, no lockout, a weaker reset, an accepted privileged field, looser vetting. If every channel enforces the same policy as the primary, that's just normal multi-channel architecture, not a vulnerability. I also rule out same-site variations like no-JavaScript or no-cookies modes, which aren't 'alternative channels' here and belong in primary testing. And a host that looks similar but doesn't actually share these accounts is a different target, not a weaker door into these users."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is this fixed?</p>
+  <p class="ivsay">"Apply a consistent authentication policy across every channel that touches the same accounts — the same TLS, MFA, lockout, password policy and reset strength on the mobile site, the API, the partner integration and any staging host that's reachable. Ideally centralise authentication so all channels go through one hardened service rather than each re-implementing it. Decommission or lock down forgotten dev, UAT and staging copies, and bring offline channels like the call centre up to a comparable identity-verification standard. The rule is simple: no channel into an account should be weaker than the strongest one."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">The main site enforces MFA, but you discover <code>m.client.com</code> logs in over plain HTTP with no MFA. What do you do?</p>
+  <p class="ivsay">"That's a weaker alternative channel into the same accounts — the MFA on the primary is undermined because an attacker just authenticates on the mobile host instead, over an unencrypted connection that also exposes credentials in transit. If it's in scope I'd confirm by logging a test account in there and showing MFA isn't required and TLS isn't used, capturing the evidence. If it's out of scope I'd still document it as a high-impact informational finding and recommend it be added to scope. The fix is to enforce the same TLS and MFA policy on the mobile channel, or retire it."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#authn">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Build the channel grid for your Juice Shop (web UI vs REST API) and paste it, marking any cell where the API accepts something the UI doesn't. We'll turn it into the "alternative channel" section of a report — including how to phrase an out-of-scope channel as an informational finding that still lowers overall assurance.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/08-Authentication/09-Weaker_Authentication_in_Alternative_Channel/">WSTG 8.9 — Weaker Authentication in Alternative Channel</a>. ~8 minutes. The "Enumerate Authentication Functionality" grid and the <code>m.example.com</code> example are the whole lesson — copy the grid format straight into your methodology notes.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="muted" style="margin:.25rem 0;">No PortSwigger or TryHackMe room maps to alternative-channel discovery — it's a reconnaissance-and-comparison test rather than a single exploit.</p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">Local</span> OWASP Juice Shop (<code>localhost:3000</code>) — treat the REST/API tree as the alternative channel and compare its controls to the SPA, reusing your Chapter 1 subdomain workflow on a real client.</p>
+</div>
+
+<div class="next">
+  <a href="0005-password-change-reset.html">← 4.5 · Password change &amp; reset</a>
+  <a href="0007-multi-factor-authentication.html">Next: 4.7 · Multi-factor authentication →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

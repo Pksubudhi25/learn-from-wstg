@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1.6 · WSTG-INFO-06/07 · Entry points &amp; execution paths</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 1 · Reconnaissance</a>
+  <span>›</span><span>Lesson 1.6</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 1 · Reconnaissance · Lesson 1.6 · WSTG-INFO-06 + WSTG-INFO-07</p>
+<h1>Entry points &amp; execution paths</h1>
+<p class="subtitle">Build the map. Every later test shoots at what you list here.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> inventory every place the app takes input, and map how it flows</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/05-Information_Gathering/06-Identify_Application_Entry_Points/">WSTG 5.6</a> + <a href="https://wstg.owasp.org/latest/05-Information_Gathering/07-Map_Execution_Paths_Through_Application/">5.7</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> this is the bridge from recon to testing. The entry-point inventory you build here <em>is</em> your test plan — every GET parameter, POST field and API endpoint is a thing you'll later test for SQLi, IDOR, XSS and the rest. A missed entry point is an untested one, and untested endpoints are where breaches live.
+  <strong>Interviews:</strong> "Walk me through how you map an application before testing it" is a core VAPT question — the proxy-walk + spreadsheet discipline is the answer.
+  <strong>OSCP / bounty:</strong> the forgotten API endpoint or hidden parameter that no page links to is the classic foothold.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.4–1.5)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>Why won't <code>ffuf</code>/<code>gobuster</code> find an Angular app's <code>/#/score-board</code> route?</li>
+    <li>Where do SPAs most often leak API endpoints and keys?</li>
+    <li>You pulled parameter names out of your <code>gau</code> dump with <code>unfurl keys</code>. What are those parameters, in attack terms?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Those routes live client-side after the <code>#</code>; the server never sees them, so directory brute-forcing can't reach them — you read them from the JS. 2. In the JavaScript bundle (<code>main.js</code>). 3. They're <em>entry points</em> — every parameter is a place to test for injection, IDOR, SSRF and so on.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: two maps, one test plan</h2>
+<p>Recon so far found <em>where the app is</em> — hosts, paths, subdomains, routes. This lesson finds <strong>where the app takes input</strong> and <strong>how it flows</strong>. Those are two different maps. <strong>Entry points</strong> are every spot the app accepts data — query parameters, POST fields, hidden fields, headers, cookies, API endpoints — i.e. the injection surface. <strong>Execution paths</strong> are the workflows and decision branches — login → basket → checkout, and everything gated behind auth or multi-step logic. Put together, they are the inventory that every active test in the rest of the course aims at. Build it carefully and your coverage is complete; build it lazily and whole features go untested.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Identify entry points &amp; map execution paths — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify every point where the app accepts input (the injection surface), and map the app's structure and principal workflows, so later testing covers every entry and every path — not just the obvious pages.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>GET query params (after <code>?</code>), POST body params, hidden form fields (<code>&lt;input type="hidden"&gt;</code>), custom/unusual headers (<code>debug: false</code>), cookies, non-GET/POST methods (<code>PUT</code>/<code>DELETE</code>/<code>PATCH</code>), REST/GraphQL API endpoints, WebSocket messages. Paths: links, client-side routes, multi-step and auth-gated flows.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Walk the <em>entire</em> app by hand through an intercepting proxy (Burp / ZAP) with history on. Every click records a request, its method, and its parameters — including the POST bodies and hidden fields you can't see in the browser.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Spider/crawl for unlinked resources (ZAP or Burp crawler; <code>katana</code> for JS-heavy SPAs); pull endpoints from the JS bundle (lesson 1.5) and from archive URLs (<code>gau</code>); analyse source with OWASP Noir if you have code. Then hand-exercise every multi-step and authenticated flow — crawlers miss those.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>An entry point counts once you confirm the server actually <em>processes</em> the parameter (it changes a response, an error, or behaviour); a path counts once you can actually reach it. Log each in a spreadsheet: page, parameter, method, auth state, TLS, multi-step, notes.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Parameters the client sends but the server ignores; decorative routes that 404; framework/anti-CSRF tokens that aren't yours to attack; and a spider's many parameterised URLs that are really <em>one</em> endpoint. De-duplicate before you call it the attack surface.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "mapped"</b>You've walked every workflow through the proxy, crawled for unlinked resources, pulled endpoints from JS and archives, and your spreadsheet lists every entry point with its method and auth state. The map is complete. Active testing now shoots at it — recon is done.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>This map <em>is</em> the test plan, so its gaps are the engagement's gaps. A hidden API, a parameter the SPA never shows, a <code>PUT</code> nobody checks — each one missed here is a vulnerability nobody will ever test. Thoroughness at this step caps the coverage of everything that follows.</div></div>
+</div>
+
+<h2><span class="num">03</span>The entry points, by type</h2>
+<table>
+  <thead><tr><th>Entry point</th><th>Where it is</th><th>Why it matters</th></tr></thead>
+  <tbody>
+    <tr><td><b>GET parameters</b></td><td>URL query string, after <code>?</code></td><td>SQLi, IDOR, XSS, LFI, SSRF test points — visible, easy to tamper</td></tr>
+    <tr><td><b>POST body params</b></td><td>request body (need a proxy to see)</td><td>the main form logic — login, search, checkout</td></tr>
+    <tr><td><b>Hidden fields</b></td><td><code>&lt;input type="hidden"&gt;</code></td><td>price / quantity / role tampering → business-logic bugs</td></tr>
+    <tr><td><b>Custom headers</b></td><td>request headers (<code>debug:</code>)</td><td>hidden debug switches and feature toggles</td></tr>
+    <tr><td><b>Cookies</b></td><td><code>Cookie:</code> / <code>Set-Cookie:</code></td><td>session, auth, and sometimes app state you can flip</td></tr>
+    <tr><td><b>API endpoints</b></td><td><code>/api/</code>, <code>/rest/</code>, GraphQL</td><td>the real app logic — often less-tested than the UI</td></tr>
+    <tr><td><b>Rare methods</b></td><td><code>PUT</code> / <code>DELETE</code> / <code>PATCH</code></td><td>frequently missing the authz checks the GET/POST paths have</td></tr>
+  </tbody>
+</table>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 230" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Recon feeds a map which becomes the test plan">
+  <text x="60" y="26" text-anchor="middle" font-weight="700" fill="var(--muted)">GATHER</text>
+  <rect x="14" y="36" width="92" height="30" rx="5" fill="none" stroke="var(--rule)"/><text x="60" y="55" text-anchor="middle">Walk (proxy)</text>
+  <rect x="14" y="74" width="92" height="30" rx="5" fill="none" stroke="var(--rule)"/><text x="60" y="93" text-anchor="middle">Crawl (spider)</text>
+  <rect x="14" y="112" width="92" height="30" rx="5" fill="none" stroke="var(--rule)"/><text x="60" y="131" text-anchor="middle">JS + gau</text>
+
+  <line x1="106" y1="51" x2="214" y2="110" stroke="var(--rule)"/>
+  <line x1="106" y1="89" x2="214" y2="115" stroke="var(--rule)"/>
+  <line x1="106" y1="127" x2="214" y2="120" stroke="var(--rule)"/>
+
+  <rect x="214" y="70" width="210" height="96" rx="6" fill="var(--accent)" opacity="0.1" stroke="var(--accent)"/>
+  <text x="319" y="90" text-anchor="middle" font-weight="700" fill="var(--accent)">ENTRY-POINT INVENTORY</text>
+  <text x="319" y="112" text-anchor="middle" font-size="11" fill="var(--ink)">page · param · method · auth</text>
+  <text x="319" y="130" text-anchor="middle" font-size="11" fill="var(--ink)">?q= · POST login · /rest/ · hidden</text>
+  <text x="319" y="148" text-anchor="middle" font-size="11" fill="var(--ink)">(your spreadsheet)</text>
+
+  <line x1="424" y1="118" x2="520" y2="118" stroke="var(--accent)" stroke-width="2" marker-end="url(#ah)"/>
+  <defs><marker id="ah" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="var(--accent)"/></marker></defs>
+  <rect x="520" y="74" width="106" height="88" rx="6" fill="none" stroke="var(--accent)"/>
+  <text x="573" y="94" text-anchor="middle" font-weight="700">TEST PLAN</text>
+  <text x="573" y="114" text-anchor="middle" font-size="11" fill="var(--muted)">SQLi · IDOR</text>
+  <text x="573" y="130" text-anchor="middle" font-size="11" fill="var(--muted)">XSS · SSRF</text>
+  <text x="573" y="146" text-anchor="middle" font-size="11" fill="var(--muted)">authz · logic</text>
+
+  <text x="320" y="206" text-anchor="middle" font-weight="700" fill="var(--accent)">what you don't list here, you never test</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — map Juice Shop's input surface</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Docker Desktop running, Juice Shop up. The proxy walk is the professional method and uses <b>Burp Suite Community</b> (free) — the Premium TryHackMe room below teaches the setup. Steps 2–4 need only <code>curl.exe</code> and what you already installed, so you get wins with or without Burp.</p></div>
+
+<ol class="steps">
+  <li><b>The proxy walk — the real method</b>
+<p class="explain" style="font-family:var(--sans);">Point your browser at Burp (or ZAP), turn on HTTP history, and <em>use the whole app</em> — register, log in, search, add to basket, check out. Every request lands in the proxy history with its method, parameters and headers, including POST bodies and hidden fields you never see in the browser. That history, copied into a spreadsheet (page · param · method · auth state), is your entry-point inventory. This is beat 3, and it's the step the Burp room drills.</p></li>
+
+  <li><b>Hit a GET entry point directly</b>
+<pre><code>curl.exe "http://localhost:3000/rest/products/search?q=apple"</code></pre>
+<p class="explain">That <code>q=</code> is a GET entry point — a parameter the server processes. Hold onto it: in the Injection chapter it's the exact spot you'll test for SQL injection. Right now you're just <em>cataloguing</em> it: page <code>/rest/products/search</code>, param <code>q</code>, method GET, unauthenticated.</p></li>
+
+  <li><b>Pull the API surface out of the JS bundle</b>
+<pre><code>curl.exe -s http://localhost:3000/main.js | Select-String "/rest/","/api/"</code></pre>
+<p class="explain">Straight from lesson 1.5: the Angular bundle lists the API endpoints the SPA calls — <code>/rest/user/login</code>, <code>/api/Users</code>, <code>/api/Products</code> and more. Many are never linked from the visible UI, so a spider would miss them. Each one is an entry point for your inventory.</p></li>
+
+  <li><b>Turn your gau dump into entry points</b>
+<pre><code>cat archive-urls.txt | unfurl keys | sort -u</code></pre>
+<p class="explain">The recon you ran earlier wasn't a side quest — it was entry-point discovery. Every parameter name <code>unfurl keys</code> prints is an entry point the app has used somewhere. Cross-reference these with what the proxy and <code>main.js</code> gave you, de-duplicate, and you've got the full input surface.</p></li>
+
+  <li><b>Note the hidden fields and rare methods</b>
+<pre><code>curl.exe -s http://localhost:3000/#/login | Select-String 'type="hidden"'   <span class="c"># and watch POST bodies in Burp</span></code></pre>
+<p class="explain">Hidden form fields (quantity, price, state) and non-GET/POST methods (<code>PUT</code>/<code>DELETE</code> on <code>/api/</code> objects) are the entries attackers love, because they're easy for developers to forget to protect. Flag them in the spreadsheet with a note to test authz and tampering later.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">When your spreadsheet holds every entry point — from the proxy walk, the crawl, the JS bundle and the archive — each with its method and auth state, the map is done. That inventory is what the whole rest of the course tests against. You've just crossed the line from recon into active testing.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe "http://localhost:3000/rest/products/search?q=apple"'>
+    <p class="task-text"><b>1.</b> Hit Juice Shop's product-search GET entry point with a <code>q</code> parameter.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"products/search", "ok":"Targets the search endpoint", "miss":"Point it at /rest/products/search"},
+        {"re":"q=", "ok":"Supplies the q parameter", "miss":"Add the ?q= parameter"} ]
+    </script>
+    <p class="model-note">This same endpoint + param is the SQLi target later — here you're only cataloguing it.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/main.js | Select-String "/rest/"'>
+    <p class="task-text"><b>2.</b> Extract the API endpoints the SPA calls from the JS bundle.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Fetches the bundle", "miss":"Fetch main.js"},
+        {"re":"main\\.js", "ok":"Targets main.js", "miss":"Point at /main.js"},
+        {"re":"(Select-String|grep|findstr|sls)", "ok":"Searches it", "miss":"Search for /rest/ or /api/"} ]
+    </script>
+    <p class="model-note">Add <code>,"/api/"</code> to catch both endpoint prefixes.</p>
+  </div>
+  <div class="task" data-model="cat archive-urls.txt | unfurl keys | sort -u">
+    <p class="task-text"><b>3.</b> List every parameter name the app has ever used, from your gau archive dump.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"unfurl\\s+keys", "ok":"Extracts parameter names", "miss":"Use unfurl keys"},
+        {"re":"archive|archieve|urls|\\.txt", "ok":"Reads the archive dump", "miss":"Feed it your archive-urls.txt"} ]
+    </script>
+    <p class="model-note">Each key is an entry point — cross-reference with the proxy and JS findings.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What is an application "entry point"?</p>
+    <ol class="q-options">
+      <li>The first page a user lands on after logging in</li>
+      <li>The main menu that links to every feature of the app</li>
+      <li>Any place the app accepts input the tester can tamper with</li>
+      <li>The server port that accepts the inbound connection</li>
+    </ol>
+    <div class="q-explain">An entry point is any spot that takes input — a GET param, POST field, header, cookie or API endpoint. Each is a candidate for injection, tampering and authorization testing.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Why is an intercepting proxy the core tool for identifying entry points?</p>
+    <ol class="q-options">
+      <li>It automatically exploits every parameter it records</li>
+      <li>It records POST bodies and hidden fields the browser never shows</li>
+      <li>It encrypts the traffic so the server can't detect testing</li>
+      <li>It is the only tool that can send a GET request</li>
+    </ol>
+    <div class="q-explain">The browser hides POST bodies and hidden form fields; the proxy captures every request in full — method, parameters, headers — so nothing the app accepts goes unrecorded.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Why do naive spiders under-cover a modern single-page application?</p>
+    <ol class="q-options">
+      <li>Spiders are blocked by the application's rate-limiting</li>
+      <li>Spiders can only read the first page of any website</li>
+      <li>Spiders ignore any URL that uses HTTPS encryption</li>
+      <li>Many routes load via client-side JS, not static href links</li>
+    </ol>
+    <div class="q-explain">SPA routes and API calls fire from JavaScript and user interaction, not <code>&lt;a href&gt;</code> links, so a static-HTML spider never sees them. You need a JS-aware crawler, the JS bundle, and a manual walk.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. A hidden form field carries the item price. Why flag it during mapping?</p>
+    <ol class="q-options">
+      <li>Altering it may let you change what you pay — a logic bug</li>
+      <li>Hidden fields always contain the admin password</li>
+      <li>Hidden fields break the page if they are left in place</li>
+      <li>The browser refuses to submit forms that contain them</li>
+    </ol>
+    <div class="q-explain">Hidden fields (price, quantity, state) are sent with the form but meant to be unseen. Tampering with them is a classic business-logic attack, so they go on the map as test targets.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A spider returns 500 URLs. Is that your attack surface?</p>
+    <ol class="q-options">
+      <li>Yes — every URL a spider finds is a confirmed finding</li>
+      <li>Not yet — dedupe parameterised URLs and confirm the server processes them</li>
+      <li>Yes — but only the URLs that returned a 200 status</li>
+      <li>No — spider output is never useful for mapping an app</li>
+    </ol>
+    <div class="q-explain">Many of those URLs are the same endpoint with different parameter values, plus decorative routes. Collapse them to distinct entry points and confirm each is really processed before it's attack surface.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.5)</span> Where would you look to find API endpoints a spider can't reach?</p>
+    <ol class="q-options">
+      <li>In the server's TLS certificate details</li>
+      <li>In the HTTP response status line</li>
+      <li>In the bundled JavaScript file, such as main.js</li>
+      <li>In the favicon image's metadata</li>
+    </ol>
+    <div class="q-explain">The SPA bundle lists the <code>/rest/</code> and <code>/api/</code> endpoints the client calls, including ones no page links to — exactly the unlinked entry points a static spider misses.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 1.4)</span> Which tool crawls a JavaScript-heavy app by actually executing its client-side navigation?</p>
+    <ol class="q-options">
+      <li>nmap, by version-scanning every open port</li>
+      <li>katana, which has a headless JS-aware crawl mode</li>
+      <li>subfinder, by enumerating the site's subdomains</li>
+      <li>exiftool, by reading the page's embedded metadata</li>
+    </ol>
+    <div class="q-explain">A JS-aware crawler like <code>katana</code> (headless mode), ZAP's client spider, or Burp's crawler executes the client-side navigation a static spider can't, reaching SPA routes.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What's the difference between an "entry point" and an "execution path," and why map both?</p>
+  <p class="ivsay">"An entry point is anywhere the app takes input — a GET param, a POST field, a header, an API endpoint — so it's the injection surface. An execution path is how the app flows: login, basket, checkout, and everything behind auth or multi-step logic. I map both because entry points tell me <em>what</em> to test, and execution paths tell me <em>how</em> to reach them. Miss either and features go untested."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">Walk me through building a complete entry-point inventory for an app.</p>
+  <p class="ivsay">"I walk the whole app by hand through Burp with history on — that captures every request, every POST body, every hidden field. Then I spider for unlinked resources, pull endpoints from the JS bundle and from archive URLs with gau, and hand-exercise the multi-step and authenticated flows a crawler can't. Everything goes in a spreadsheet: page, parameter, method, auth state. That inventory is my test plan."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your crawler found 500 URLs. How many entry points is that really?</p>
+  <p class="ivsay">"Far fewer. A lot of those are the same endpoint with different parameter values — <code>product?id=1</code>, <code>id=2</code>, <code>id=3</code> are one entry point, not three. Others are static assets or decorative routes. I collapse them to distinct endpoint-plus-parameter combinations, drop the ones the server doesn't actually process, and that deduplicated set is the real attack surface."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an organisation keep track of its own entry points so none go untested?</p>
+  <p class="ivsay">"Maintain an API inventory — OpenAPI/Swagger specs kept in sync with the code — and an attack-surface-management process that flags new or undocumented endpoints. Retire endpoints that aren't used, enforce auth consistently across every method including <code>PUT</code> and <code>DELETE</code>, and gate deploys on the spec so a new route can't ship undocumented. You can't protect an entry point you don't know you expose."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">In <code>main.js</code> you find an <code>/api/admin/</code> endpoint no link points to, and it returns 200 unauthenticated. What do you do?</p>
+  <p class="ivsay">"First I record it as an entry point — unlinked API, method, no auth. Then I confirm: does it actually return admin data or perform an admin action without a session? If so that's a broken-access-control finding, and I feed it straight into authorization testing. I document the request and response as evidence, and I report it — an unauthenticated admin endpoint is high impact."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#recon">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Walk Juice Shop through Burp and paste me a slice of your HTTP history — we'll turn it into a proper entry-point spreadsheet together and spot which params are worth testing first. Or run step 3 and show me the API surface <code>main.js</code> gives up.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/05-Information_Gathering/06-Identify_Application_Entry_Points/">WSTG 5.6 — Identify Application Entry Points</a> and <a href="https://wstg.owasp.org/latest/05-Information_Gathering/07-Map_Execution_Paths_Through_Application/">5.7 — Map Execution Paths</a>. ~12 minutes. Note the spreadsheet columns WSTG lists — copy them for your own engagement notes.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/information-disclosure/exploiting/lab-infoleak-authentication-bypass">Authentication bypass via information disclosure</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/burpsuitebasics">Burp Suite: The Basics</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0005-page-content-leaks.html">← 1.5 · Page content leaks</a>
+  <a href="0007-framework-architecture.html">Next: 1.7 · Framework &amp; architecture →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

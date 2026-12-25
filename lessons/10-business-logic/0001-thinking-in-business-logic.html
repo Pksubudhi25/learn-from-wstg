@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10.1 · WSTG-BUSL-01 · Thinking in business logic</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 10 · Business Logic</a>
+  <span>›</span><span>Lesson 10.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 10 · Business Logic · Lesson 10.1 · Introduction + WSTG-BUSL-01</p>
+<h1>Thinking in business logic</h1>
+<p class="subtitle">The bugs the scanner walks past: where the app works exactly as coded, and that's the problem.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> recognise a business-logic flaw, build abuse cases, and test whether the server re-validates logically invalid data the UI would never send</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/14-Business_Logic/00-Introduction_to_Business_Logic/">WSTG 14.0</a> + <a href="https://wstg.owasp.org/latest/14-Business_Logic/01-Business_Logic_Data_Validation/">14.1</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> business-logic flaws are the findings a scanner never reports and a client never patched, because the app behaves exactly as written — it just lets you abuse its own rules. A negative quantity that credits your basket, or a server that trusts a value the browser was supposed to police, is a high-impact finding you can only reach by thinking like the business.
+  <strong>Interviews:</strong> "How would you test for business-logic flaws?" is the question that separates tool-runners from testers. The answer they want is <em>understand the intended flow, then build abuse and misuse cases</em> — and know that automation can't do it for you.
+  <strong>OSCP / engagements:</strong> logic abuse rarely gives a shell, but it is money, data and trust — and it's where your creativity, not your wordlist, decides the result.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (3.1 &amp; 5.3)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 3.1 you added <code>"role":"admin"</code> to a signup body. What class of bug is that, and when is sending it actually a finding?</li>
+    <li>In 5.3 you changed an <code>id</code> and got another user's record back. What was the root cause of that IDOR?</li>
+    <li>Why can an automated scanner find a reflected XSS but not a "buy items for a negative price" flaw?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Mass assignment — but only a finding if the <em>server honours</em> the extra field and the account really becomes admin. 2. The app authorised the <em>reference</em> (holding the id) instead of checking you owned the <em>object</em>. 3. A scanner has no model of what the app is <em>supposed</em> to do — it can fuzz a parameter, but it can't know that a negative quantity should be impossible. Logic needs human context.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: test the rules, not just the inputs</h2>
+<p>Every other chapter asks "can I make the app do something it was coded to reject?" — an injection, a traversal, a broken check. Business logic asks the opposite: <strong>can I make the app do something it was coded to <em>allow</em>, but the business never meant to permit?</strong> <span class="muted">WSTG puts it as one constant lesson:</span> <em>think outside of conventional wisdom</em>, because this class of bug <em>cannot be detected by a vulnerability scanner and relies upon the skills and creativity of the penetration tester</em>. The method is to learn the intended workflow and its rules, then deliberately build <strong>abuse and misuse cases</strong> that break them. This first lesson covers the mindset (14.0) and its most common concrete form, <strong>data validation</strong> (14.1): the app validates data in the browser for convenience, and an attacker who goes straight to the server with a proxy sends <em>logically invalid</em> data the front end would never allow — a rating of <code>0</code>, a quantity of <code>-1</code>, a value meant for a different user — and sees whether the server re-checks it or just trusts it.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test business-logic data validation — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Make sure only <em>logically valid</em> data is accepted at every input and hand-off point, and that data is not trusted simply because it has already entered the system. Confirm the server re-validates everything the front end restricts.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any parameter the UI constrains but the server consumes: a <code>rating</code> limited to 1–5 radio buttons, a <code>quantity</code> drop-down, a <code>price</code> or <code>total</code> field, a <code>status</code> or <code>role</code> the UI never shows, and hand-off values passed to another system (an email, a URL, a file path). Map them by driving the normal flow through an intercepting proxy first.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Replay one captured request with a value the interface could never produce — a number below the minimum, zero, or negative (for example <code>rating=0</code> or <code>quantity=-1</code>) — and compare the response and the stored result with the valid request.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Walk the variation ladder: range and sign (very large, zero, negative); wrong type (string, array, <code>null</code>, <code>true</code> for <code>1</code>); a value outside the allowed set (a plan, currency or tenant that isn't in the drop-down); inconsistent field relationships (end date before start, discount larger than price); and missing or added parameters (drop a required one, add one the UI never sends — see mass assignment). For hand-off values, plant a unique marker you control and watch where it surfaces.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Record which variations the server <em>accepted and acted on</em> — the review stored a zero rating, the order total dropped, the marker reached your host. The impact depends on how the app uses the value afterwards, so capture the request, the response, and the downstream effect for the report.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A value the front end sent but the server silently normalised or rejected; a field the back end discards; an error page that looks like acceptance but stored nothing; and intentionally flexible fields (an optional note, a free-text search) where any value is valid by design.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You mapped every input and hand-off point, replayed each with out-of-range, wrong-type, out-of-set, inconsistent and missing/extra values, and the server rejected or safely re-validated all of them. Then server-side validation is sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Logically invalid data that the server trusts turns into fraud, free goods, corrupted records or an SSRF pivot — real financial and data-integrity loss, achieved with a legitimate account and no exploit payload.</div></div>
+</div>
+
+<h2><span class="num">03</span>What a business-logic flaw actually looks like</h2>
+<p>WSTG gives three examples that are worth holding in your head, because they teach the shape of the bug rather than a single payload:</p>
+<table>
+  <thead><tr><th>Scenario</th><th>The rule</th><th>The abuse</th></tr></thead>
+  <tbody>
+    <tr><td><b>Lower the price at checkout</b></td><td>The total is calculated once and shown on a summary page.</td><td>Go back to the summary in the same session, inject a lower item cost, and tender — the server trusts the number it's handed.</td></tr>
+    <tr><td><b>Rating out of range</b></td><td>A review offers 1–5 stars as radio buttons.</td><td>Send <code>rating=0</code>, <code>-100</code> or <code>NaN</code>; if the back end only checks "is a number", it stores a value that skews or breaks the page.</td></tr>
+    <tr><td><b>Avatar by URL</b></td><td>The UI always sends the image as a <code>data:</code> URI, so the <code>avatar</code> field is never validated.</td><td>Replace it with <code>http://attacker.example/pixel.png</code>; a server-side fetch becomes an SSRF or a tracking beacon.</td></tr>
+  </tbody>
+</table>
+<p class="muted">The common thread: the front end does the checking, the back end assumes the check happened. Data validation is <em>different</em> from the workflow bugs in the rest of the chapter — here you abuse a single <em>value</em>; later you abuse the <em>order of steps</em>. Both start the same way: drive the intended flow through Burp, then break one assumption at a time.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Client-side validation is a convenience the proxy skips; only server-side validation is a control">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The front end only suggests — the server must decide</text>
+
+  <g>
+    <rect x="24" y="48" width="150" height="54" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="99" y="70" text-anchor="middle" font-weight="700">Browser / UI</text>
+    <text x="99" y="88" text-anchor="middle" fill="var(--muted)" font-size="11">rating 1–5, qty drop-down</text>
+  </g>
+  <text x="196" y="79" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="218" y="48" width="150" height="54" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="293" y="70" text-anchor="middle" font-weight="700">Proxy (you)</text>
+    <text x="293" y="88" text-anchor="middle" fill="var(--muted)" font-size="11">rating=0, qty=-1</text>
+  </g>
+  <text x="390" y="79" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="412" y="48" width="150" height="54" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="487" y="70" text-anchor="middle" font-weight="700">Server logic</text>
+    <text x="487" y="88" text-anchor="middle" fill="var(--muted)" font-size="11">re-validate? or trust?</text>
+  </g>
+  <text x="584" y="79" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="590" y="48" width="44" height="54" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="612" y="72" text-anchor="middle" font-weight="700" font-size="11">DB /</text>
+    <text x="612" y="88" text-anchor="middle" font-size="11">partner</text>
+  </g>
+
+  <g font-size="11">
+    <rect x="218" y="128" width="150" height="56" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="293" y="148" text-anchor="middle" fill="var(--ink)" font-weight="700">Push here</text>
+    <text x="293" y="164" text-anchor="middle" fill="var(--muted)">out of range / set</text>
+    <text x="293" y="178" text-anchor="middle" fill="var(--muted)">wrong type / extra field</text>
+  </g>
+  <text x="293" y="120" text-anchor="middle" fill="var(--muted)" font-size="18">↑</text>
+
+  <rect x="412" y="128" width="150" height="56" rx="6" fill="var(--ok-soft)" stroke="var(--ok)" opacity="0.8"/>
+  <text x="487" y="148" text-anchor="middle" font-weight="700" fill="var(--ink)">The only real gate</text>
+  <text x="487" y="164" text-anchor="middle" fill="var(--muted)" font-size="11">type · range · set</text>
+  <text x="487" y="178" text-anchor="middle" fill="var(--muted)" font-size="11">field relationships</text>
+
+  <rect x="24" y="212" width="610" height="62" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="234" text-anchor="middle" font-weight="700">Client checks are a convenience, not a control</text>
+  <text x="320" y="254" text-anchor="middle" fill="var(--muted)" font-size="11">anything the UI restricts, the proxy ignores — a value is only safe once the server has re-checked it,</text>
+  <text x="320" y="269" text-anchor="middle" fill="var(--muted)" font-size="11">and data from another system is as untrusted as data from a user</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — send a rating the UI can't produce (Juice Shop)</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Run the lab in WSL: open a terminal, type <code>wsl</code>, then <code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code> (Docker Desktop is the alternative if you want a native <code>docker</code> on Windows). <code>curl</code> works in WSL and as <code>curl.exe</code> from PowerShell — the commands below use plain <code>curl</code> inside WSL. Watch the same requests in Burp if you prefer a GUI. This reproduces Juice Shop's <em>Zero Stars</em> challenge: the feedback form offers 1–5 stars, but the API trusts whatever <code>rating</code> you send.</p></div>
+
+<ol class="steps">
+  <li><b>Drive the normal flow and capture the request (beat 2)</b>
+<pre><code><span class="c"># Juice Shop's feedback POST needs a solved captcha. Fetch one first:</span>
+curl -s http://localhost:3000/rest/captcha</code></pre>
+<p class="explain">The captcha endpoint returns JSON like <code>{"captchaId":1,"captcha":"1+1*5","answer":"6"}</code> — the server hands you the answer, which is itself a logic quirk worth noting. You now have the <code>captchaId</code> and the <code>answer</code> you need to post feedback without the browser.</p></li>
+
+  <li><b>Submit a valid baseline review</b>
+<pre><code><span class="c"># rating is 1–5 in the UI; send a legal value first to learn the shape</span>
+curl -s http://localhost:3000/api/Feedbacks -H "Content-Type: application/json" \
+  --data '{"comment":"nice","rating":3,"captchaId":1,"captcha":"6"}'</code></pre>
+<p class="explain">This is the baseline (beat 3): a normal rating of <code>3</code>. The response echoes the created feedback object, confirming the field name and that the request is well-formed. Now you know exactly what to tamper.</p></li>
+
+  <li><b>Send a rating the radio buttons can't produce</b>
+<pre><code><span class="c"># rating=0 is outside the 1–5 set the UI offers — the Zero Stars abuse</span>
+curl -s http://localhost:3000/api/Feedbacks -H "Content-Type: application/json" \
+  --data '{"comment":"zero","rating":0,"captchaId":1,"captcha":"6"}'</code></pre>
+<p class="explain">You changed one value to something the front end would never allow. If the response comes back with <code>"rating":0</code>, the server validated the type but not the <em>range</em> — exactly the 14.1 "range and sign" failure. That is self-service data corruption.</p></li>
+
+  <li><b>Confirm it's real — read it back (beat 5)</b>
+<pre><code><span class="c"># fetch the stored feedback and look for your out-of-range value</span>
+curl -s http://localhost:3000/api/Feedbacks | grep -o '"rating":[0-9-]*'</code></pre>
+<p class="explain">The finding isn't that you <em>sent</em> <code>0</code>; it's that the app <em>stored and will display</em> it. Seeing <code>"rating":0</code> in the persisted list is your evidence. An input the server quietly dropped would be a false positive, not a finding.</p></li>
+
+  <li><b>Climb the variation ladder</b>
+<pre><code><span class="c"># try the rest of the ladder: huge, negative, wrong type</span>
+curl -s http://localhost:3000/api/Feedbacks -H "Content-Type: application/json" \
+  --data '{"comment":"x","rating":99999,"captchaId":1,"captcha":"6"}'</code></pre>
+<p class="explain">Repeat with <code>-1</code>, a string, or <code>null</code>. Each accepted value is another data-validation gap; a value such as <code>NaN</code> can even break the page that averages ratings. Record every variation the server accepted — the impact depends on how the value is used later.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If the server had re-checked type, range and the allowed set on every field, you'd write "server-side validation sound." Here it didn't, so you have a data-validation finding to document in the TCS template with the baseline request, the tampered request, and the response showing the stored out-of-range rating.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="curl -s http://localhost:3000/rest/captcha">
+    <p class="task-text"><b>1.</b> Fetch a captcha from Juice Shop so you can post feedback without the browser.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"/rest/captcha", "ok":"Hits the captcha endpoint", "miss":"Target /rest/captcha"} ]
+    </script>
+    <p class="model-note">The response hands you <code>captchaId</code> and <code>answer</code> — note that the server volunteering the answer is itself a logic smell.</p>
+  </div>
+  <div class="task" data-model='curl http://localhost:3000/api/Feedbacks -H "Content-Type: application/json" --data "{comment:zero,rating:0,captchaId:1,captcha:6}"'>
+    <p class="task-text"><b>2.</b> POST feedback with a <code>rating</code> of <code>0</code> — a value the 1–5 UI can't produce.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"/api/Feedbacks", "ok":"Hits the feedback API", "miss":"Target /api/Feedbacks"},
+        {"re":"rating", "ok":"Sends a rating field", "miss":"Include a rating field"},
+        {"re":"rating[\"']?\\s*[:=]\\s*0", "ok":"Sets it to 0", "miss":"Set rating to 0"} ]
+    </script>
+    <p class="model-note">One out-of-range value is the whole attack — the server checked the type, not the range.</p>
+  </div>
+  <div class="task" data-model="curl -s http://localhost:3000/api/Feedbacks | grep rating">
+    <p class="task-text"><b>3.</b> Read the stored feedback back and confirm your out-of-range value persisted.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"/api/Feedbacks", "ok":"Reads the feedback list", "miss":"GET /api/Feedbacks"},
+        {"re":"grep|Select-String|rating", "ok":"Looks for the rating", "miss":"Filter for the rating value"} ]
+    </script>
+    <p class="model-note">Proof lives in the persisted record, not in the request you sent.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why can't a vulnerability scanner find most business-logic flaws?</p>
+    <ol class="q-options">
+      <li>Because the flaws only appear on pages that use HTTPS</li>
+      <li>Because the tool has no model of what the application is meant to do</li>
+      <li>Because scanners are configured to skip authenticated areas</li>
+      <li>Because the flaws exist only in compiled server binaries</li>
+    </ol>
+    <div class="q-explain">WSTG is explicit: this class can't be detected by a scanner and relies on the tester's understanding of the business process. Context, not a payload, is what finds it.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. The UI limits a rating to 1–5 stars. What makes <code>rating=0</code> a finding?</p>
+    <ol class="q-options">
+      <li>The request was sent over plain HTTP instead of HTTPS</li>
+      <li>The value appears in the browser's developer console</li>
+      <li>Zero is a reserved keyword in most databases</li>
+      <li>The server stored a value the interface could never submit</li>
+    </ol>
+    <div class="q-explain">The front end restricts the range; the finding is that the server accepted and persisted a value outside that range, proving it never re-validated the field.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. What is the right first move when you reach a business-logic target?</p>
+    <ol class="q-options">
+      <li>Drive the intended flow in a proxy and map how each value is used</li>
+      <li>Launch an automated active scan against every parameter</li>
+      <li>Brute-force the login before looking at anything else</li>
+      <li>Report that logic testing is out of scope for web apps</li>
+    </ol>
+    <div class="q-explain">You can only build abuse cases once you understand the intended workflow and which values the server consumes. Mapping the normal flow comes first.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. An app always sends an avatar as a <code>data:</code> URI, so it never validates the field. Why is that dangerous?</p>
+    <ol class="q-options">
+      <li>Base64 data always exceeds the maximum request size</li>
+      <li>Data URIs are blocked by every modern browser by default</li>
+      <li>You can send a real URL and trigger a server-side fetch (SSRF)</li>
+      <li>Avatars are stored in plaintext and therefore insecure</li>
+    </ol>
+    <div class="q-explain">An unvalidated hand-off value can be swapped for an attacker URL; a later server-side or admin fetch of it becomes SSRF or a tracking beacon.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Which value best tests a "field relationships" validation gap?</p>
+    <ol class="q-options">
+      <li>A password that is longer than the maximum length</li>
+      <li>An end date set earlier than the start date</li>
+      <li>A username containing only uppercase letters</li>
+      <li>A search query with no matching results</li>
+    </ol>
+    <div class="q-explain">Each value can be individually valid yet inconsistent together — end-before-start, discount-larger-than-price. The server must check the relationship, not just each field.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 3.1)</span> You add <code>"role":"admin"</code> to a signup body and it's echoed back. Is that automatically a finding?</p>
+    <ol class="q-options">
+      <li>Yes — any extra field in a request is a vulnerability</li>
+      <li>Yes — echoing a field always means it was stored</li>
+      <li>No — admin roles are never assignable at registration</li>
+      <li>No — only if the server honours it and the account truly becomes admin</li>
+    </ol>
+    <div class="q-explain">Mass assignment is a finding only when the back end acts on the field and the elevated account can actually use the power. An ignored field is a false positive.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 5.3)</span> How does the IDOR lesson's core rule carry into logic testing?</p>
+    <ol class="q-options">
+      <li>Authorise and validate on trusted server state, never on client-supplied input</li>
+      <li>Always use unpredictable identifiers as the primary control</li>
+      <li>Hide sensitive fields from the UI so they can't be changed</li>
+      <li>Trust any value that arrived over an authenticated session</li>
+    </ol>
+    <div class="q-explain">IDOR and data-validation share one fix: the decision must rest on server-side state the attacker can't forge, not on what the client happens to send.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a business-logic vulnerability, and why is it different from an injection bug?</p>
+  <p class="ivsay">"It's a flaw where the application works exactly as coded but lets a user abuse its own rules — buying at a negative price, skipping a required step, using a one-time discount twice. It's different from injection because nothing is malformed: there's no payload the app rejects, just a legitimate request the business never intended. That's why a scanner can't find it — it has no model of the intended workflow — and why it needs a human building abuse cases."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an application for business-logic data-validation flaws?</p>
+  <p class="ivsay">"I drive the intended flow through a proxy and map every value the server consumes and where the front end restricts it. Then I replay each request with values the UI could never send: out of range or negative, the wrong type, outside the allowed set, inconsistent field combinations, and missing or extra parameters. For hand-off values I plant a unique marker and watch where it surfaces. I record what the server accepted and acted on — that's the finding — and stop only once every field is re-validated server-side."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You sent <code>rating=0</code> and got a 200 back. How do you know it's a real finding and not noise?</p>
+  <p class="ivsay">"A 200 isn't the proof — the server might normalise, clamp or silently drop the value. I confirm by reading the data back: if the stored review genuinely holds a zero rating and the page will render it, the server validated type but not range, and that's real. If it stored a clamped 1, or nothing, it's a false positive. I always prove the out-of-range value persisted and affects later behaviour before I write it up."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should data validation be built so these flaws can't happen?</p>
+  <p class="ivsay">"Validate every parameter on the server even when the front end restricts it — type, range, length, format and membership in an allow-list — and validate relationships between fields and against the user's state, not each value alone. Reject unknown or unexpected parameters rather than ignoring them, and treat data from other internal systems with the same suspicion as user input. Client-side checks stay for UX, but the server is the only gate that counts."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client's checkout trusts an item price sent from the browser. What do you do?</p>
+  <p class="ivsay">"I confirm it first: intercept the add-to-basket or checkout request, lower the price, and complete the purchase to see whether the server bills the tampered amount. If it does, that's a high-impact data-validation and payment finding — direct financial loss. I measure the blast radius (every item? the shipping and total too?), capture the tampered request and the order confirmation at the lower price, and recommend that the server recompute prices from trusted catalogue data and never trust any amount sent from the client."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#logic">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–4 against your Juice Shop and paste the response that comes back with <code>"rating":0</code> — we'll write it up as a finding together, decide severity, and talk through how "the front end already checks it" becomes a real data-integrity flaw.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/14-Business_Logic/00-Introduction_to_Business_Logic/">WSTG 14.0 — Introduction to Business Logic</a> and <a href="https://wstg.owasp.org/latest/14-Business_Logic/01-Business_Logic_Data_Validation/">14.1 — Business Logic Data Validation</a>. ~12 minutes. The 14.1 "variation ladder" (range, type, allowed set, relationships, missing/extra parameters, hand-off values) is the checklist to keep beside you on every form.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/logic-flaws/examples/lab-logic-flaws-excessive-trust-in-client-side-controls">Excessive trust in client-side controls</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/logic-flaws/examples/lab-logic-flaws-high-level">High-level logic vulnerability</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/guidedpentestweb">Guided Pentest: Web</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-forged-requests-integrity-checks.html">Next: 10.2 · Forged requests &amp; integrity checks →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

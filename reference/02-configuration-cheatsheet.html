@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 2 · Configuration &amp; Deployment — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/02-configuration/index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · WSTG-CONF-01 → 14</p>
+<h1>Configuration &amp; Deployment — cheat sheet</h1>
+<p class="subtitle">All nine lessons on one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The configuration-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>was every piece of this app deployed safely, or left at an insecure default?</b></p>
+<pre><code><span class="c"># 1. Platform: enumerate versions, force an error, probe sample/debug paths</span>
+nmap -sV -p- localhost
+curl.exe -i http://localhost:3000/rest/products/search?q[]=test   <span class="c"># verbose stack trace?</span>
+curl.exe -i http://localhost:3000/metrics                         <span class="c"># leftover operational endpoint?</span>
+
+<span class="c"># 2. Backups &amp; admin: discover files/panels, then confirm content/access</span>
+ffuf -w raft-medium-files.txt -u http://localhost:3000/FUZZ -e .bak,.old,.zip,.env -ac
+curl.exe -s "http://localhost:3000/ftp/package.json.bak%2500.md"  <span class="c"># null-byte filter bypass</span>
+
+<span class="c"># 3. HTTP methods &amp; headers: enumerate verbs, read the security posture</span>
+curl.exe -i -X OPTIONS http://localhost:3000                       <span class="c"># Allow: header</span>
+curl.exe -X POST -H "X-HTTP-Method-Override: DELETE" http://localhost:3000/api/Feedbacks/1
+curl.exe -i http://localhost:3000 | findstr /I "content-security-policy x-frame-options"
+
+<span class="c"># 4. Cloud / DNS: bucket probes and dangling-record detection</span>
+curl.exe -s "https://flaws.cloud.s3.amazonaws.com/"               <span class="c"># list probe</span>
+subfinder -d victim.com | dnsx -cname -ns -mx -silent | subzy run --targets -
+
+<span class="c"># 5. Cache &amp; flags: oracle (verify buster is keyed!), unkeyed input, client flag</span>
+curl.exe -si "https://TARGET/?wstg_cb=probe1" -D - -o NUL           <span class="c"># Age / X-Cache</span>
+curl.exe -s http://localhost:3000/main.js | findstr /I "featureFlag killSwitch"</code></pre>
+<p class="muted"><b>Golden discipline:</b> a scanner flag, a permissive-looking rule, a <code>200</code>, a found panel, a flipped flag, or a fingerprint match is <em>nothing</em> until you confirm it black-box — the port answers, the file returns content, the debug page renders, the bucket lists, the privileged action succeeds, the clean request returns the poison.</p>
+
+<h2><span class="num">02</span>The nine lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/02-configuration/0001-network-platform-config.html">2.1</a><br><span class="muted" style="font-weight:400;">CONF-01/02</span></td>
+      <td>Network &amp; platform configuration</td>
+      <td>Version-check exposed components for CVEs (banner back-ports = false +/-). Force errors → debug page / stack trace. Sample/debug paths (<code>phpinfo.php</code>, <code>/swagger-ui</code>, <code>/actuator/env</code>, <code>.map</code>). Werkzeug debugger = RCE. Cloud net: port to <code>0.0.0.0/0</code>, origin-bypass of CDN, k8s <code>NetworkPolicy</code>. <code>docker history</code> for secrets.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/02-configuration/0002-backup-unreferenced-files.html">2.2</a><br><span class="muted" style="font-weight:400;">CONF-03</span></td>
+      <td>Old backup &amp; unreferenced files</td>
+      <td>Backup served as text (different extension). Find 3 ways: extensions (<code>.bak/.old/~/.env/.inc</code>), naming-scheme inference (<code>/user/view</code>→<code>edit</code>), clues (comments, JS, <code>robots.txt</code>). Confirm content, not status (soft-404). Null-byte / 8.3-shortname bypass. <code>.git/</code> = rebuild repo.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/02-configuration/0003-admin-interfaces.html">2.3</a><br><span class="muted" style="font-weight:400;">CONF-04</span></td>
+      <td>Admin interfaces</td>
+      <td>Discover (paths, source links, framework defaults, alt ports, hidden <code>admin=no</code> params) ≠ access. 3 access checks: default creds, over-exposure, unauth functionality. Modern: Actuator, k8s Dashboard, Jenkins <code>/script</code>, Kong <code>:8001</code> = RCE. Login page existing isn't the finding.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/02-configuration/0004-http-methods.html">2.4</a><br><span class="muted" style="font-weight:400;">CONF-05</span></td>
+      <td>HTTP methods</td>
+      <td><code>OPTIONS</code> <code>Allow</code> can lie — send the verb. Access-control bypass: <code>HEAD</code>/<code>POST</code>/<code>FOO</code> where <code>GET</code> redirects. Override: <code>X-HTTP-Method-Override</code> / <code>_method</code> smuggles a blocked verb. <code>TRACE</code>=un-hardened (XST dead). Legacy <code>PUT</code>=webshell. Edge vs origin.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/02-configuration/0005-security-headers.html">2.5</a><br><span class="muted" style="font-weight:400;">CONF-06/10/12</span></td>
+      <td>Security headers: HSTS, CSP &amp; friends</td>
+      <td>Value, not presence. HSTS: <code>max-age</code>≥1y, <code>includeSubDomains</code>, preload (TOFU gap). CSP: <code>unsafe-inline</code>/wildcards/Report-Only = weak; want nonce + <code>object-src</code>/<code>base-uri</code>/<code>frame-ancestors</code>. <code>frame-ancestors</code>/XFO=clickjacking, <code>nosniff</code>, SRI for 3rd-party scripts (polyfill.io). Empty/typo = ignored.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/02-configuration/0006-file-permissions-cloud-storage.html">2.6</a><br><span class="muted" style="font-weight:400;">CONF-07/09</span></td>
+      <td>File permissions &amp; cloud storage</td>
+      <td>"Who can read/write/list?" Secrets <code>600</code>/<code>400</code>; container non-root; k8s <code>Secret</code> <code>defaultMode</code> (not <code>0644</code>). Cloud 3-probe: list (<code>ListBucketResult</code>), get, write (not <code>AccessDenied</code>). <code>allAuthenticatedUsers</code> ≠ private. Signed-URL expiry/scope; versioning resurrects "deleted". Public-by-design ≠ finding.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/02-configuration/0007-subdomain-takeover.html">2.7</a><br><span class="muted" style="font-weight:400;">CONF-08</span></td>
+      <td>Subdomain takeover</td>
+      <td>Dangling DNS + no provider verification. Enumerate (<code>subfinder</code>) → resolve CNAME/NS/MX (<code>dnsx</code>) → fingerprint (<code>subzy</code>/<code>nuclei -tags takeover</code>) → validate by hand (<code>dig</code>, <code>curl</code>, <code>NXDOMAIN</code> on target). Never claim it. NS = whole zone. Trust impact: cookies/CORS/OAuth/CSP. Broken-link hijacking.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/02-configuration/0008-path-confusion-cache-poisoning.html">2.8</a><br><span class="muted" style="font-weight:400;">CONF-11/14</span></td>
+      <td>Path confusion &amp; web cache poisoning</td>
+      <td>Components disagree on the path (slash/case/encoding) → WCD (<code>/dash/non.js</code>). Unkeyed input changes response but isn't in the key. Oracle (buster, <code>Age</code>/<code>X-Cache</code>) — <b>verify buster is keyed first</b>. Confirm: clean request returns the mutation. Headers: <code>X-Forwarded-Host</code>, overrides, <code>utm_*</code>. Owned/disposable URLs only.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/02-configuration/0009-feature-flag-bypass.html">2.9</a><br><span class="muted" style="font-weight:400;">CONF-13</span></td>
+      <td>Feature flag security bypass</td>
+      <td>Flag = config, not control. Grep bundle (<code>featureFlags</code>/<code>killSwitch</code>). Flip client flag; test back-end independence (call API low-priv). Kill-switch stale assertion (<code>fraud_checked=true</code> replay). Fail-open on service outage. Config payload leaks. Hidden-UI-but-enforced-API = secure (2.3).</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every misconfig test</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every test, in every chapter</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>What insecure default or deployment mistake are you looking for?</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Ports/banners, sample &amp; debug paths, backup extensions, admin panels, HTTP verbs, security headers, file modes, cloud ACLs, DNS records, cache keys, flag payloads.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>The cheap high-yield probe: force an error, request a sample path, append a backup extension, send <code>OPTIONS</code>, run the list probe, enumerate subdomains, establish a cache oracle, grep for flags.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Version-check for CVEs; fuzz wordlists per directory; replay with other verbs / overrides; evaluate each header value; read ACLs/IAM gray-box; fingerprint dangling records; discover the cache key; flip flags &amp; replay stale assertions.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Black-box evidence: port answers · file returns content · debug page renders · panel loads unauth or takes default creds · verb loads protected content · bucket lists/reads · takeover claimable · clean request returns the poison · privileged action succeeds. Prove it.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Back-ported version banners; soft-404 <code>200</code>s; properly-auth'd admin login; REST <code>PUT</code>/<code>DELETE</code>; dead <code>TRACE</code>; empty/typo'd headers; public-by-design objects; GitHub-Pages fingerprint edge case; keyed inputs &amp; unkeyed cache-busters; hidden-UI-but-enforced flags.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "hardened / not applicable"</b>Components patched; sample/debug gone; only needed methods &amp; headers correct; least-privilege files &amp; buckets; no dangling records; consistent path normalization &amp; keyed inputs; security enforced server-side regardless of flags — with black-box confirming no exposure.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>One bad config compromises a sound app: debug console / writable <code>PUT</code> = RCE; leaked backup / public bucket = breach; missing headers = clickjacking/XSS reach; takeover = session/OAuth trust; cache poisoning = stored XSS at scale; trusted flag = control bypass.</div></div>
+</div>
+
+<h2><span class="num">04</span>Quick-reference — verbs, headers &amp; cloud probes</h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>OPTIONS</b></td><td>enumerate verbs</td>
+        <td><b>HSTS</b></td><td><code>max-age=63072000; includeSubDomains; preload</code></td></tr>
+    <tr><td><b>HEAD/FOO</b></td><td>method-based access bypass</td>
+        <td><b>CSP</b></td><td>nonce + <code>object-src/base-uri/frame-ancestors</code>; no <code>unsafe-inline</code></td></tr>
+    <tr><td><b>X-HTTP-Method-Override</b></td><td>smuggle a blocked verb</td>
+        <td><b>XFO / frame-ancestors</b></td><td>clickjacking</td></tr>
+    <tr><td><b>S3 list</b></td><td><code>curl &lt;bucket&gt;.s3.amazonaws.com/</code> → <code>ListBucketResult</code></td>
+        <td><b>X-Content-Type-Options</b></td><td><code>nosniff</code></td></tr>
+    <tr><td><b>S3 write</b></td><td><code>curl -X PUT</code> → not <code>AccessDenied</code> = finding</td>
+        <td><b>SRI</b></td><td><code>integrity="sha384-…" crossorigin</code></td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical command</th></tr></thead>
+  <tbody>
+    <tr><td>nmap</td><td>ports + service versions (CVE lookup)</td><td><code>nmap -sV -p- localhost</code></td></tr>
+    <tr><td>curl.exe</td><td>verbs, headers, errors, bucket &amp; cache probes</td><td><code>curl.exe -i -X OPTIONS URL</code></td></tr>
+    <tr><td>ffuf / dirsearch</td><td>backup &amp; admin-path discovery</td><td><code>ffuf -w list -u URL/FUZZ -e .bak,.env -ac</code></td></tr>
+    <tr><td>subfinder + dnsx</td><td>enumerate &amp; resolve dangling-prone records</td><td><code>subfinder -d d | dnsx -cname -ns -mx -silent</code></td></tr>
+    <tr><td>subzy / nuclei</td><td>subdomain-takeover fingerprinting</td><td><code>nuclei -l hosts -tags takeover</code></td></tr>
+    <tr><td>dig</td><td>manual CNAME/NS validation</td><td><code>dig CNAME sub.victim.com +short</code></td></tr>
+    <tr><td>openssl</td><td>compute SRI hash</td><td><code>openssl dgst -sha384 -binary | openssl base64 -A</code></td></tr>
+    <tr><td>Burp / Param&nbsp;Miner</td><td>method/header tamper, cache-key discovery</td><td>repeat request, mutate header, watch cache</td></tr>
+    <tr><td>docker</td><td>image layer &amp; run-as-user checks</td><td><code>docker inspect --format '{{.Config.User}}' img</code></td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>A sound app still falls on one bad config</b> — the stack is only as secure as its weakest deployed element (2.1).</li>
+  <li><b>A debug mode is RCE, not a leak</b> — a reachable Werkzeug console or Actuator is critical, not informational (2.1, 2.3).</li>
+  <li><b>Confirm content, not status</b> — a <code>200</code> can be a soft-404; read the body before calling a backup a finding (2.2).</li>
+  <li><b>Discovery ≠ access</b> — a found admin panel is only a finding on default creds, over-exposure, or unauth functionality (2.3).</li>
+  <li><b>The verb is an input</b> — a control that only watched <code>GET</code> waves <code>HEAD</code>/<code>FOO</code>/overrides through (2.4).</li>
+  <li><b>Header value &gt; header presence</b> — Report-Only blocks nothing; empty/typo'd is ignored; read the value (2.5).</li>
+  <li><b>Public-by-design isn't a finding; intent decides</b> — a static-asset bucket is fine, a backup bucket isn't (2.6).</li>
+  <li><b>Prove the takeover, never claim it</b> — and rate it by the parent's cookie/CORS/OAuth/CSP trust (2.7).</li>
+  <li><b>Verify the cache-buster is keyed first</b> — or your "isolated" probe poisons the live URL (2.8).</li>
+  <li><b>Never trust the client to enforce</b> — a flag is configuration; security is re-checked server-side (2.9).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/02-configuration/0009-feature-flag-bypass.html">← 2.9 · Feature flag security bypass</a>
+  <span class="muted">Chapter 2 complete · Next: Chapter 3 · Identity Management</span>
+</div>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>13.1 · WSTG §18 · Writing a finding the client acts on</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 13 · Reporting</a>
+  <span>›</span><span>Lesson 13.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 13 · Reporting · Lesson 13.1 · WSTG §18 — Reporting</p>
+<h1>Writing a finding the client acts on</h1>
+<p class="subtitle">The report is the deliverable. A bug you can't explain, rate and justify is a bug the client won't fix.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> turn a raw bug into a complete, rated, client-ready finding in the TCS VAPT template — severity, CVSS, business impact, reproducible steps and a real fix</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/18-Reporting/01-Reporting_Structure/">WSTG 18.1 — Reporting Structure</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> this is the skill the client actually pays for. Your testing has no value if the report doesn't land — WSTG says it plainly: "technical testing loses its value if the client cannot understand the findings." A finding that names the risk in business terms, rates it defensibly, and gives an engineer exact steps and a real fix is what gets patched; a vague one gets argued down or ignored.
+  <strong>Interviews:</strong> VAPT-role panels push on this because juniors can find bugs but can't communicate them — "how do you rate severity?", "business vs technical impact?", "a client disputes your finding — now what?" are standard.
+  <strong>OSCP:</strong> the exam is graded on your report. Clear, reproducible write-ups with evidence are points; a root shell you can't document is not.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (3.1 &amp; 8.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 3.1 you minted an admin account by adding a <code>role</code> field to a signup. If you wrote that up, what one-word severity would you reach for, and why?</li>
+    <li>In 8.1 a verbose error leaked a framework version. Is "a verbose error appeared" the finding — or is it something else?</li>
+    <li>Why does the client act on your <em>report</em>, not on the testing you actually did?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Critical (or High) — an unauthenticated user granting themselves admin is a full compromise with no exploit chain required. 2. Not quite — the finding is the <em>sensitive disclosure</em> (the exact version, which maps to a CVE), not the existence of an error page. Precision is what makes it actionable. 3. Because they weren't in the room: the report is the only artefact they see, so it has to carry the whole story — risk, proof and fix — on its own.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: a finding has to survive without you in the room</h2>
+<p>A penetration test has two halves, and the technical half is only the first. The deliverable is the report, and within it the unit of work is the <strong>finding</strong>. A good finding does three jobs at once, for two different readers. For the <strong>executive</strong>, it answers "so what?" — the <em>business impact</em> in plain language (money, data, compliance, reputation) and a <em>risk rating</em> they can compare against every other finding. For the <strong>engineer</strong>, it gives everything needed to <em>reproduce</em> the issue (exact steps, the affected URL and parameter, request/response evidence) and <em>fix</em> it (specific, actionable remediation — not "sanitize input"). The rating is where juniors wobble: rate consistently with a model — <strong>likelihood × impact</strong>, and a <strong>CVSS</strong> score/vector where the engagement calls for it — so the number is defensible, not a gut feel. WSTG's structure (version control, scope, executive summary, findings, appendices) is the frame; your TCS VAPT template is the house style that fills it. Everything in this lesson is about turning one raw bug into one finding that a stranger can read, believe, and act on.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure — here it's "how to turn a finding into a report entry". Walk it top to bottom for every bug you write up.</p>
+<div class="method">
+  <div class="mhead">Turn a bug into a client-ready finding — in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Produce a finding that a non-technical reader can grasp the risk of, and an engineer can reproduce and fix — rated on a consistent, defensible scale, with the evidence to back it.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The TCS VAPT finding template, section by section: a <em>header block</em> (title, severity, CVSS score + vector, CWE, OWASP category, affected asset), then <em>Observation &amp; Description</em>, <em>Impact</em> (technical), <em>Business Impact</em>, <em>Exploit Scenario &amp; Screenshots</em>, <em>Affected URLs &amp; Parameters</em>, <em>Tactical Recommendations</em>, and <em>References</em> (WSTG test ID, CWE, cheat sheet). Each raw bug maps onto exactly these slots.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Before any prose, write the one-line <em>title</em> and pick a <em>severity</em>. State the vulnerability as a plain claim — "Privilege escalation via mass assignment on user registration" — and a provisional rating. If you can't title it in a line, you don't understand it well enough to report it yet.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate (deepen it)</b>Fill the template out: compute the <em>CVSS vector</em> from the facts (attack vector, privileges required, the C/I/A impact); split <em>technical impact</em> ("an attacker gains an admin account") from <em>business impact</em> ("anyone can take over the application and all its customer data"); add numbered <em>reproducible steps</em> with the request/response as evidence; list the exact <em>affected URLs and parameters</em>; map the <em>WSTG test ID and CWE</em>; and write a <em>specific</em> remediation tied to the root cause.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Re-read the finding as the client. Can an engineer who wasn't there reproduce it from your steps alone? Does the evidence actually show what the title claims? Does the CVSS vector match the facts you wrote down? Mask secrets, tokens, passwords and PII in the screenshots. If any answer is no, it isn't finished.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>The report anti-patterns: a raw scanner dump pasted as findings; severity inflation (everything "Critical") that destroys your credibility; a technical description with no business impact (the exec can't act); "sanitize the input" or "apply best practices" as the entire remediation (the engineer can't act); unredacted secrets; and a finding that's really just informational dressed up as a vulnerability.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "finding complete"</b>A non-technical reader gets the risk from the title + business impact; an engineer can reproduce it from the steps and fix it from the remediation; the rating is justified by a CVSS vector or likelihood × impact; the evidence supports the claim and is redacted; and the references tie it to the WSTG test and CWE. Then the finding is done — move to the next.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>The report <em>is</em> the engagement's output. A clear, well-rated finding gets fixed, protects the client, and reflects the quality of your testing; a muddled one gets disputed or ignored, and the risk it described stays live. Writing findings well is the difference between a test that changed something and one that didn't.</div></div>
+</div>
+
+<h2><span class="num">03</span>Rate it defensibly — severity, CVSS and the matrix</h2>
+<table>
+  <thead><tr><th>Rating</th><th>CVSS 3.1 band</th><th>What it means in a report</th></tr></thead>
+  <tbody>
+    <tr><td><b>Critical</b></td><td>9.0 – 10.0</td><td>Full compromise, little effort — fix now (unauth RCE, self-service admin)</td></tr>
+    <tr><td><b>High</b></td><td>7.0 – 8.9</td><td>Serious impact or easy exploitation — fix soon</td></tr>
+    <tr><td><b>Medium</b></td><td>4.0 – 6.9</td><td>Real but limited or conditional — plan the fix</td></tr>
+    <tr><td><b>Low</b></td><td>0.1 – 3.9</td><td>Minor exposure or hard to exploit — fix when convenient</td></tr>
+    <tr><td><b>Informational</b></td><td>0.0</td><td>No direct risk; hardening or good-practice note</td></tr>
+  </tbody>
+</table>
+<p class="muted">CVSS gives a number and a shareable <em>vector</em> (<code>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N</code>); CVSS 4.0 adds finer real-world modelling. But WSTG's reminder holds: define your rating scale in an appendix, and where CVSS isn't required, judge whether it adds clarity or just noise. Under the number sits the simple engine — <strong>likelihood × impact</strong>:</p>
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A risk matrix: likelihood on the horizontal axis and impact on the vertical axis combine to a severity, from Low in green to Critical in red">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Risk = Likelihood × Impact</text>
+
+  <text x="36" y="150" text-anchor="middle" font-weight="700" transform="rotate(-90 36 150)">Impact →</text>
+  <text x="320" y="292" text-anchor="middle" font-weight="700">Likelihood →</text>
+
+  <!-- column headers -->
+  <text x="180" y="54" text-anchor="middle" fill="var(--muted)" font-size="11">Low</text>
+  <text x="330" y="54" text-anchor="middle" fill="var(--muted)" font-size="11">Medium</text>
+  <text x="480" y="54" text-anchor="middle" fill="var(--muted)" font-size="11">High</text>
+  <!-- row headers -->
+  <text x="96" y="90" text-anchor="end" fill="var(--muted)" font-size="11">High</text>
+  <text x="96" y="155" text-anchor="end" fill="var(--muted)" font-size="11">Medium</text>
+  <text x="96" y="220" text-anchor="end" fill="var(--muted)" font-size="11">Low</text>
+
+  <!-- row: High impact -->
+  <rect x="106" y="64" width="148" height="52" rx="4" fill="var(--hl)" opacity="0.5" stroke="var(--rule)"/><text x="180" y="94" text-anchor="middle" font-weight="700">Medium</text>
+  <rect x="256" y="64" width="148" height="52" rx="4" fill="var(--bad-soft)" stroke="var(--bad)"/><text x="330" y="94" text-anchor="middle" font-weight="700" fill="var(--bad)">High</text>
+  <rect x="406" y="64" width="148" height="52" rx="4" fill="var(--bad-soft)" stroke="var(--bad)"/><text x="480" y="94" text-anchor="middle" font-weight="700" fill="var(--bad)">Critical</text>
+
+  <!-- row: Medium impact -->
+  <rect x="106" y="128" width="148" height="52" rx="4" fill="var(--ok-soft)" stroke="var(--ok)"/><text x="180" y="158" text-anchor="middle" font-weight="700" fill="var(--ok)">Low</text>
+  <rect x="256" y="128" width="148" height="52" rx="4" fill="var(--hl)" opacity="0.5" stroke="var(--rule)"/><text x="330" y="158" text-anchor="middle" font-weight="700">Medium</text>
+  <rect x="406" y="128" width="148" height="52" rx="4" fill="var(--bad-soft)" stroke="var(--bad)"/><text x="480" y="158" text-anchor="middle" font-weight="700" fill="var(--bad)">High</text>
+
+  <!-- row: Low impact -->
+  <rect x="106" y="192" width="148" height="52" rx="4" fill="var(--ok-soft)" stroke="var(--ok)"/><text x="180" y="222" text-anchor="middle" font-weight="700" fill="var(--ok)">Low</text>
+  <rect x="256" y="192" width="148" height="52" rx="4" fill="var(--ok-soft)" stroke="var(--ok)"/><text x="330" y="222" text-anchor="middle" font-weight="700" fill="var(--ok)">Low</text>
+  <rect x="406" y="192" width="148" height="52" rx="4" fill="var(--hl)" opacity="0.5" stroke="var(--rule)"/><text x="480" y="222" text-anchor="middle" font-weight="700">Medium</text>
+
+  <text x="320" y="268" text-anchor="middle" fill="var(--muted)" font-size="11">Likelihood = how easy + how motivated the attacker is · Impact = damage to system and business</text>
+</svg>
+</div>
+<p class="muted">The admin-registration bug from 3.1: likelihood <em>High</em> (unauthenticated, one extra field), impact <em>High</em> (full control) → <b>Critical</b>. The matrix and the CVSS vector should tell the same story.</p>
+
+<h2><span class="num">04</span>Hands-on — turn a Juice Shop bug into a finding block</h2>
+<div class="callout ask"><span class="label">Where to write this (any editor)</span><p>This one's at the keyboard, not the terminal. Take the <b>admin-registration mass-assignment</b> bug from lesson 3.1 (adding <code>"role":"admin"</code> to <code>POST /api/Users</code> created an admin) and build it up, slot by slot, in the TCS VAPT template. Keep it human-written — plain, direct, no filler.</p></div>
+
+<ol class="steps">
+  <li><b>Title it in one line, pick a provisional severity</b>
+<pre><code>Title:    Privilege escalation via mass assignment on user registration
+Severity: Critical</code></pre>
+<p class="explain">State the vulnerability as a claim and commit to a rating before writing prose (beat 3). "Privilege escalation via mass assignment" names the <em>mechanism</em>, not just the symptom — an engineer already knows roughly what's coming.</p></li>
+
+  <li><b>Fill the header block — rating, CVSS, CWE, asset</b>
+<pre><code>Severity:  Critical
+CVSS 3.1:  9.1  —  AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N
+CWE:       CWE-915 Improperly Controlled Modification of Object Attributes
+           (mass assignment); CWE-269 Improper Privilege Management
+OWASP:     A01:2021 Broken Access Control
+Asset:     POST https://juice-shop.example.com/api/Users  (parameter: role)</code></pre>
+<p class="explain">The header is the scannable summary. The CVSS <em>vector</em> shows your working: network-reachable, no privileges or interaction, high confidentiality and integrity loss. Mapping CWE + OWASP + the WSTG test ID (IDNT-02) ties your finding to recognised standards the client already tracks.</p></li>
+
+  <li><b>Observation &amp; Description — what, and how</b>
+<pre><code>Observation &amp; Description:
+The registration endpoint accepts a client-supplied "role" field and
+assigns it verbatim to the new account. Sending {"email":...,"password":...,
+"role":"admin"} to POST /api/Users returns a user object with "role":"admin".
+The server does not restrict which attributes a registrant may set
+(mass assignment), so any anonymous user can self-provision an administrator.</code></pre>
+<p class="explain">Describe the mechanism precisely and technically, but still in sentences a reader can follow. This is the engineer's "what happened" — the root cause (mass assignment), not just the outcome.</p></li>
+
+  <li><b>Split technical Impact from Business Impact</b>
+<pre><code>Impact (technical):
+An unauthenticated attacker obtains a fully privileged administrator
+account and can reach all admin functionality (user management, order
+and product data).
+
+Business Impact:
+Anyone on the internet can take complete control of the application and
+every customer's data, enabling fraud, data theft and service disruption
+— a direct financial, regulatory (data-protection) and reputational risk.</code></pre>
+<p class="explain">Two readers, two sentences. The technical impact is for the engineer; the business impact is the exec's "so what?" in money/data/compliance terms, with no jargon. Keep them separate — collapsing them loses one of your two audiences.</p></li>
+
+  <li><b>Exploit Scenario, reproducible steps &amp; evidence</b>
+<pre><code>Exploit Scenario &amp; Steps (redact tokens in screenshots):
+1. POST to /api/Users with a normal body  -> response "role":"customer".
+2. Re-send with "role":"admin" added      -> response "role":"admin".   [Fig 1]
+3. Log in as that user; call /rest/user/whoami -> role: admin.           [Fig 2]
+4. Load /#/administration -> admin panel renders.                        [Fig 3]
+Affected URLs &amp; Parameters: POST /api/Users  (JSON body param: role)</code></pre>
+<p class="explain">Numbered steps anyone can replay, each tied to a figure, plus the exact URL and parameter. WSTG calls these "reproducible test artifacts" — a curl command or request/response is better evidence than prose. Redact the JWT and any PII in the screenshots (beat 5).</p></li>
+
+  <li><b>Tactical Recommendations + References, then re-read as the client</b>
+<pre><code>Tactical Recommendations:
+- Assign roles strictly server-side from trusted state; never from request input.
+- Reject or ignore any role/privilege field in the registration body
+  (allow-list the writable attributes).
+- Add an authorization check so only existing admins can grant the admin role.
+References: WSTG-IDNT-02; CWE-915; OWASP Mass Assignment Cheat Sheet.</code></pre>
+<p class="explain">A remediation an engineer can act on today — it names the fix (server-side assignment, field allow-list), not "sanitize input". Then apply the stop rule: read the whole block as someone who wasn't there. If they can grasp the risk, reproduce it, and fix it, the finding is complete.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the finding</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="Severity: High | CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N (7.5)">
+    <p class="task-text"><b>1.</b> A login form is served and submitted over plain HTTP, exposing credentials. Write its <b>header rating line</b>: a severity plus a CVSS 3.1 vector.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"severity\\s*[:=]|critical|high|medium|low", "ok":"States a severity", "miss":"Give a severity (Critical/High/Medium/Low)"},
+        {"re":"cvss:?\\s*3", "ok":"Uses CVSS 3.x", "miss":"Add a CVSS 3.1 reference"},
+        {"re":"AV:[NALP].*(C:[HLN]|I:[HLN])", "ok":"Has a CVSS vector", "miss":"Write the vector, e.g. AV:N/.../C:H/..."} ]
+    </script>
+    <p class="model-note">Plaintext credential exposure is network-reachable, no privileges/interaction, high confidentiality loss → High, ~7.5.</p>
+  </div>
+  <div class="task" data-model="Business Impact: anyone on the network path can capture a user's login credentials and take over their account, exposing personal and payment data — a direct financial, regulatory and reputational risk to the business.">
+    <p class="task-text"><b>2.</b> Write a one-sentence <b>Business Impact</b> for that same bug — plain language, for a non-technical executive.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"business impact", "ok":"Labelled as business impact", "miss":"Label it 'Business Impact'"},
+        {"re":"account|credential|password|login|take ?over|data", "ok":"Names what's lost", "miss":"Say what the attacker gains (credentials/account/data)"},
+        {"re":"financial|fraud|reputation|regulat|compliance|customer", "ok":"Ties to business consequence", "miss":"Connect it to money, data, compliance or reputation"} ]
+    </script>
+    <p class="model-note">No jargon, no "TLS" or "HTTP" — an exec needs the consequence, not the mechanism.</p>
+  </div>
+  <div class="task" data-model="Recommendation: serve the entire site over HTTPS and redirect all HTTP to HTTPS; set HSTS and the Secure flag on cookies so credentials are never sent over an unencrypted channel.">
+    <p class="task-text"><b>3.</b> Write a <b>specific</b> Tactical Recommendation for the plaintext-login bug (not "use encryption" or "sanitize input").</p>
+    <script type="application/json" class="checks">
+      [ {"re":"recommend|remediat|fix", "ok":"Framed as a recommendation", "miss":"Label it a recommendation/remediation"},
+        {"re":"https|tls|redirect|hsts|secure flag", "ok":"Names the concrete control", "miss":"Name the actual fix (HTTPS/redirect/HSTS/Secure flag)"},
+        {"re":"http|cookie|credential|channel|encrypt", "ok":"Ties the fix to the root cause", "miss":"Connect the fix to the plaintext transport"} ]
+    </script>
+    <p class="model-note">Specific and testable beats "apply best practices" — the engineer should know exactly what to change.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Who is the Executive Summary written for, and what should it focus on?</p>
+    <ol class="q-options">
+      <li>The engineers, with full payloads and raw tool output</li>
+      <li>Executives, on business impact and strategic recommendations, in non-technical terms</li>
+      <li>Other pentesters, with the exact exploitation commands</li>
+      <li>Auditors, as a raw list of every HTTP request made</li>
+    </ol>
+    <div class="q-explain">WSTG frames it as the "elevator pitch": the objective, key findings in a business context, and strategic recommendations — jargon-free. Technical detail belongs in the findings section.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. What's the difference between technical impact and business impact?</p>
+    <ol class="q-options">
+      <li>They're the same thing written twice</li>
+      <li>Technical impact is the CVSS score; business impact is the CWE</li>
+      <li>Business impact is always lower than technical impact</li>
+      <li>Technical impact is what it does to the system; business impact is what it costs the business</li>
+    </ol>
+    <div class="q-explain">"Gains an admin account" is technical; "anyone can take over the app and all customer data, risking fines and reputation" is business. You need both because you're writing for two different readers.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. What must a finding include to be genuinely reproducible?</p>
+    <ol class="q-options">
+      <li>Numbered steps, the exact affected URL/parameter, and request/response evidence</li>
+      <li>A single sentence saying the bug exists</li>
+      <li>The tester's personal opinion that it's serious</li>
+      <li>A screenshot of the tool's splash screen</li>
+    </ol>
+    <div class="q-explain">An engineer who wasn't there must be able to replay it from your steps alone. WSTG recommends reproducible artifacts — curl commands, PoC requests, HAR files — over prose.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. Why rate findings with CVSS or a likelihood × impact matrix rather than by gut feel?</p>
+    <ol class="q-options">
+      <li>Because clients legally require a CVSS score on every finding</li>
+      <li>Because it makes every finding come out as Critical</li>
+      <li>So ratings are consistent, comparable and defensible when challenged</li>
+      <li>Because gut feel always underrates vulnerabilities</li>
+    </ol>
+    <div class="q-explain">A model gives you a shareable vector and a repeatable method, so findings can be compared and you can defend the number. Define your scale in an appendix so the reader knows how each rating was reached.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Which is a <em>bad</em> remediation to write?</p>
+    <ol class="q-options">
+      <li>"Assign roles server-side; reject any role field in the request body"</li>
+      <li>"Sanitize the input and follow security best practices"</li>
+      <li>"Serve the site over HTTPS, redirect HTTP, and set HSTS"</li>
+      <li>"Use parameterised queries for this database call"</li>
+    </ol>
+    <div class="q-explain">"Sanitize the input / best practices" is a non-remediation — the engineer can't act on it. Good remediation names the specific control tied to the root cause, like the other three.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 9.1)</span> You found the login submitted over HTTP. How do you phrase the business impact for an executive?</p>
+    <ol class="q-options">
+      <li>"The TLS handshake omits an AEAD cipher suite on port 443"</li>
+      <li>"The Set-Cookie header lacks the Secure attribute flag"</li>
+      <li>"Anyone on the network can capture users' passwords and take over their accounts and data"</li>
+      <li>"The HSTS max-age directive is set below the recommended value"</li>
+    </ol>
+    <div class="q-explain">The exec needs the consequence in plain terms — captured credentials, account takeover, exposed data — not the protocol mechanism. The technical phrasing belongs in the Impact and Description sections.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 3.1)</span> You confirmed self-service admin registration via mass assignment. What severity, and why?</p>
+    <ol class="q-options">
+      <li>Critical — an unauthenticated user gains full control with trivial effort</li>
+      <li>Low — it only adds one field to a request</li>
+      <li>Informational — roles existing isn't a vulnerability</li>
+      <li>Medium — admin panels are usually monitored anyway</li>
+    </ol>
+    <div class="q-explain">High likelihood (unauthenticated, one extra field) × high impact (full compromise) lands on Critical. The CVSS vector and the matrix should tell the same story — that's a defensible rating.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What makes a good penetration-test finding?</p>
+  <p class="ivsay">"It does three jobs for two readers. For the executive it answers 'so what?' — the business impact in plain terms and a risk rating they can compare. For the engineer it gives everything to reproduce the issue — steps, affected URL and parameter, request/response evidence — and to fix it with a specific remediation. And it's rated consistently with a model so the severity is defensible. If a stranger can read it, believe it, and act on it without me in the room, it's a good finding."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you decide the severity of a finding?</p>
+  <p class="ivsay">"I rate likelihood against impact: how easy and how motivated the attacker is, versus the damage to the system and the business. Where the engagement wants it, I compute a CVSS score and keep the vector so the working is visible — attack vector, privileges and interaction needed, and the confidentiality, integrity and availability loss. An unauthenticated, trivial bug with full-control impact is Critical; a hard-to-reach, limited one is Low. I define the scale in an appendix so the client knows exactly how each rating was reached, and I make sure the matrix and the CVSS vector tell the same story."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">A client pushes back and says your High finding is really a Low. How do you handle it?</p>
+  <p class="ivsay">"I don't dig in or cave — I go back to the evidence and the rating method. I walk them through the CVSS vector and the likelihood × impact reasoning, and ask what in their environment changes it: is there a compensating control, is the asset not internet-facing, is exploitation harder than I assumed? If they're right, I adjust the rating and document why — that's good faith, not weakness. If the facts still support High, I hold it and show the reproducible steps. A defensible, model-based rating is exactly what lets me have that conversation calmly instead of arguing opinions."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">What makes a remediation actually useful, and what's a bad one?</p>
+  <p class="ivsay">"A useful remediation is specific and tied to the root cause, so an engineer can act on it today — 'assign roles server-side and reject any role field in the request', or 'use parameterised queries here'. A bad one is 'sanitize the input' or 'follow best practices' — true but useless, because it doesn't tell anyone what to change. I name the control, point to where it goes, and link the relevant cheat sheet or standard so the fix is unambiguous and verifiable on retest."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">An executive reads your XSS finding and asks "so what — it's just a popup?" What do you say?</p>
+  <p class="ivsay">"I translate it out of the technical frame. The popup is just my proof; the real point is that an attacker can run code in a logged-in user's browser — steal their session, act as them, change what they see, or harvest what they type. On a customer-facing app that means account takeover and data theft at scale, with the regulatory and reputational fallout that follows. So I'd reframe my finding's business-impact sentence in exactly those terms, keep the technical mechanism in the Description for the engineers, and make sure the executive summary never leans on a word like 'XSS' to carry the risk."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#reporting">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Write up one real bug you found earlier in the course — the admin registration (3.1), the TLS/plaintext issue (9.1), or the padding oracle (9.2) — as a full finding in the TCS template, and paste it. We'll rate it together with the CVSS calculator, tighten the business-impact sentence, and red-pen any "sanitize input" remediation into something an engineer can actually ship.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/18-Reporting/01-Reporting_Structure/">WSTG 18.1 — Reporting Structure</a> and <a href="https://wstg.owasp.org/latest/18-Reporting/02-Naming_Schemes/">18.2 — Vulnerability Naming Schemes</a>. ~12 minutes. Read "3.2 Findings Details" and "Reproducible Test Artifacts" closely — they're the WSTG backbone your TCS template fills in, and the "Human Factors" section is a modern addition worth knowing.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice — no lab, use these instead</span>
+  <p class="muted" style="margin:.2rem 0 .5rem;">Reporting has no exploit lab — the practice is <em>writing</em>. Build the muscle with these:</p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">CVSS</span> <a href="https://www.first.org/cvss/calculator/3.1">FIRST CVSS 3.1 calculator</a> · <a href="https://www.first.org/cvss/calculator/4.0">CVSS 4.0 calculator</a> — rate every bug you found this course and save the vector.</p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">Sample reports</span> <a href="https://github.com/juliocesarfort/public-pentesting-reports">Public pentesting reports (juliocesarfort)</a> — read how real teams phrase findings, impact and remediation.</p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">Template</span> Your TCS VAPT finding template — rewrite each sample finding in the house sections (header · Observation &amp; Description · Impact · Business Impact · Exploit Scenario · Affected URLs · Tactical Recommendations · References), human-written and business-focused.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <span class="muted">Course complete 🎉</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Course complete — all 13 chapters</span>
+  <p>That's the whole course. You've walked the WSTG from <strong>Reconnaissance</strong> through Configuration, Identity, Authentication, Authorization, Session, Injection, Error Handling, Cryptography, Business Logic &amp; File Upload, Client-side and API Testing — and finished where every engagement really ends, in <strong>Reporting</strong>: turning a bug into a finding the client acts on. You can now find it, confirm it, rate it, and write it up for both the boardroom and the engineer. Next steps: revise with the <a href="../../reference/interview-bank.html#reporting">interview bank</a> (run the five-angle drills cold) and the per-chapter <a href="../../index.html">cheat sheets</a>, then write up a real finding end to end in your TCS template. Go get the role. 🚀</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

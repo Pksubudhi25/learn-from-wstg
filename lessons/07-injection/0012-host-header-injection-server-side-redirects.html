@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.12 · WSTG-INPV-16/23 · Host header injection &amp; server-side redirects</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.12</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.12 · WSTG-INPV-16 + 23</p>
+<h1>Host header injection &amp; server-side redirects</h1>
+<p class="subtitle">When the app trusts the <code>Host</code> you send, or redirects to the URL you choose, you steer where links and requests go.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> exploit a trusted Host header (password-reset poisoning, cache poisoning, auth bypass) and bypass redirect validation</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/11-Injection/21-Host_Header_Injection/">WSTG Host Header Injection</a> + <a href="https://wstg.owasp.org/latest/11-Injection/24-Server-side_URL_Redirect/">Server-side URL Redirect</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> both bugs come from the app trusting a value an attacker fully controls — the <code>Host</code> header, or a <code>redirect</code> parameter. Host-header poisoning of a password-reset email is a clean account-takeover chain to demonstrate; an open redirect is low on its own but becomes serious when it launders an OAuth token or defeats an SSRF allow-list. These are high-signal findings a report reviewer immediately understands.
+  <strong>Interviews:</strong> "How would password-reset poisoning work?" is a classic chain question; the Host-header answer shows you think in attack paths, not single bugs.
+  <strong>OSCP / chaining:</strong> an open redirect on a trusted domain is the glue that turns a half-finished SSRF or OAuth flaw into a full exploit.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.6 &amp; 7.8)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.6 you learned headers are entry points. Why is the <code>Host</code> header input the server <em>reads and acts on</em>, not just metadata?</li>
+    <li>In SSRF (7.8) the server fetched a URL you supplied. What made an allow-list of "our domain only" bypassable?</li>
+    <li>Why does a redirect to a URL you control matter even when the app "only" sends a 302?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Apps use <code>Host</code> to pick the virtual host and to build absolute URLs (reset links, canonical tags) — if it's unvalidated, your value flows into those. 2. A redirect on the allowed domain can bounce the server onward to an internal target, so "our domain" isn't a real boundary. 3. Because the browser follows it; a 302 to <code>attacker.example</code> is a phishing primitive, and if a token rides along it's account takeover.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: trusting attacker-controlled destinations</h2>
+<p>Both tests are about the app trusting a value that names a <em>destination</em>. <strong>Host header injection</strong> (11.16) exploits the fact that the HTTP <code>Host</code> header is fully attacker-controlled, yet apps use it to pick a virtual host and to build absolute URLs — the link in a password-reset email, a canonical tag, a cache key. If the app reflects or trusts an unvalidated <code>Host</code>, you make it build a link to your domain (password-reset poisoning), serve another virtual host, poison a shared cache, or bypass a "localhost-only" check. <strong>Server-side URL redirect</strong> (11.23) exploits a destination the app takes from the request — <code>?next=</code>, <code>redirect_uri</code>, <code>returnTo</code> — and sends the browser (or itself) there without proper validation. Alone it's phishing; chained, it launders an OAuth token or slips an SSRF allow-list. The habit: find where the app takes a destination from you, then prove you can point it somewhere it shouldn't go.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test Host header injection &amp; server-side redirects — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether the app parses the <code>Host</code> header dynamically and trusts it (for links, routing, caching, or access decisions), and whether a redirect/forward destination taken from the request can be pointed at an external or internal target you choose.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Host-header issues surface wherever the app emits an absolute URL it didn't hard-code: password-reset and verification emails, <code>&lt;link&gt;</code>/<code>&lt;script&gt;</code> tags, canonical tags, and cache behaviour. Redirect issues live in login/logout, language switchers, "continue" buttons, OAuth/SAML endpoints and checkout returns — parameters named <code>next</code>, <code>url</code>, <code>redirect</code>, <code>redirect_uri</code>, <code>return</code>, <code>returnTo</code>, <code>continue</code>, <code>goto</code>, <code>callback</code>, <code>RelayState</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Host: change the <code>Host</code> header to a domain you control and watch for a redirect to it or your domain reflected in the body. Redirect: set the destination parameter to an external domain you own and check for a <code>302</code> with <code>Location</code> pointing at it, or a meta-refresh in the body.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Host: if <code>Host</code> is validated, try <code>X-Forwarded-Host</code>, a duplicate <code>Host</code>, a port-appended value, or an absolute request line; then target the chains — trigger a password reset and read where the emailed link points, or poison a cache. Redirect: defeat weak validation with scheme-relative (<code>//attacker.example</code>), backslash (<code>/\attacker.example</code>), credential (<code>https://good.example@attacker.example</code>), substring (<code>https://good.example.attacker.example</code>) and encoded variants; then chain into OAuth <code>redirect_uri</code> or an SSRF allow-list.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Show the consequence, not just the reflection: the reset email contains a link to <em>your</em> host, the cache serves your poisoned response to a second request, the admin page loads with <code>Host: localhost</code>, or the browser actually lands on your external domain. Capture the request and the resulting email/response. Verify redirect bypasses in a real browser, since parsers differ.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A <code>Host</code> that is reflected but never used to build a security-relevant URL. A redirect that only ever goes to a same-site path. A cache that keys on the full URL so your poison never gets served. A <code>302</code> to your domain that carries no token and reaches no one but you — phishing-only, lower severity. And a dev environment that behaves differently from production.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The app validates <code>Host</code> against an allow-list (and ignores forwarded variants), builds absolute URLs from server config rather than the request, and every redirect/forward either stays same-site or validates the destination against an allow-list you couldn't bypass. Then record both vectors as tested and sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Host-header password-reset poisoning is account takeover; cache poisoning can hit every user of a page; a trusted-Host access bypass exposes admin functions. An open redirect is a phishing and brand-abuse vector on its own, and a token-laundering or SSRF-bypass primitive when chained — each carries real reputational and account-security liability.</div></div>
+</div>
+
+<h2><span class="num">03</span>The attack shapes</h2>
+<p>Host-header injection has four distinct payoffs; redirect bypass is a family of validation evasions. Keep both tables handy.</p>
+<table>
+  <thead><tr><th>Host-header attack</th><th>How you test it</th></tr></thead>
+  <tbody>
+    <tr><td><b>Auth / routing bypass</b></td><td>Set <code>Host: localhost</code> (or an internal vhost) on a request to <code>/admin</code>; a "local users only" gate that trusts the header lets you in.</td></tr>
+    <tr><td><b>Password-reset poisoning</b></td><td>Send the reset request with <code>Host: attacker.example</code>; if the emailed link uses that host, the victim's click leaks the token to you.</td></tr>
+    <tr><td><b>Web cache poisoning</b></td><td>Inject via <code>Host</code> or <code>X-Forwarded-Host</code>; if the cache stores the poisoned response under a normal URL, other users get it.</td></tr>
+    <tr><td><b>X-Forwarded-Host bypass</b></td><td>When <code>Host</code> is validated, try <code>X-Forwarded-Host: attacker.example</code> — many apps trust it as a fallback.</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead><tr><th>Redirect-bypass trick</th><th>Payload (good.example = allowed, attacker.example = yours)</th></tr></thead>
+  <tbody>
+    <tr><td><b>Scheme-relative</b></td><td><code>//attacker.example/</code> — browser treats it as absolute</td></tr>
+    <tr><td><b>Backslash</b></td><td><code>/\attacker.example/</code> or <code>\/attacker.example/</code></td></tr>
+    <tr><td><b>Credentials</b></td><td><code>https://good.example@attacker.example/</code></td></tr>
+    <tr><td><b>Substring / suffix</b></td><td><code>https://good.example.attacker.example/</code></td></tr>
+    <tr><td><b>Encoding</b></td><td><code>%2F%2Fattacker.example</code>, double-encoded <code>%252F%252F…</code></td></tr>
+  </tbody>
+</table>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Password-reset poisoning via a trusted Host header, step by step">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Password-reset poisoning — the Host header builds the link</text>
+
+  <g>
+    <rect x="20" y="42" width="150" height="54" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="95" y="62" text-anchor="middle" font-weight="700">1 · Attacker</text>
+    <text x="95" y="78" text-anchor="middle" fill="var(--muted)" font-size="10">POST /reset for victim</text>
+    <text x="95" y="90" text-anchor="middle" font-family="var(--mono)" font-size="9">Host: attacker.example</text>
+  </g>
+  <text x="182" y="72" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="195" y="42" width="150" height="54" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="270" y="62" text-anchor="middle" font-weight="700">2 · App</text>
+    <text x="270" y="78" text-anchor="middle" fill="var(--muted)" font-size="10">builds reset link</text>
+    <text x="270" y="90" text-anchor="middle" font-family="var(--mono)" font-size="8.5">https://{Host}/reset?t=…</text>
+  </g>
+  <text x="357" y="72" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="370" y="42" width="150" height="54" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="445" y="62" text-anchor="middle" font-weight="700">3 · Victim</text>
+    <text x="445" y="78" text-anchor="middle" fill="var(--muted)" font-size="10">gets email, clicks</text>
+    <text x="445" y="90" text-anchor="middle" font-family="var(--mono)" font-size="8.5">→ attacker.example</text>
+  </g>
+  <text x="532" y="72" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="545" y="42" width="80" height="54" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="585" y="66" text-anchor="middle" font-weight="700" fill="var(--bad)" font-size="11">4 · Token</text>
+    <text x="585" y="82" text-anchor="middle" fill="var(--muted)" font-size="9">leaks to you</text>
+  </g>
+
+  <text x="320" y="128" text-anchor="middle" fill="var(--accent)" font-weight="700">Open redirect — defeating a naïve allow-list</text>
+
+  <g font-size="11">
+    <rect x="40" y="146" width="250" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="165" y="164" text-anchor="middle" font-weight="700">Check: "starts with good.example?"</text>
+    <text x="165" y="179" text-anchor="middle" fill="var(--muted)" font-size="10">allows good.example...</text>
+  </g>
+  <text x="305" y="169" text-anchor="middle" fill="var(--muted)">✗</text>
+  <g font-size="11">
+    <rect x="320" y="146" width="290" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="465" y="163" text-anchor="middle" font-weight="700">...so does good.example.attacker.example</text>
+    <text x="465" y="178" text-anchor="middle" fill="var(--muted)" font-size="10">and //attacker.example and @attacker.example</text>
+  </g>
+
+  <rect x="40" y="200" width="570" height="34" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="325" y="221" text-anchor="middle" fill="var(--muted)" font-size="11">the browser's URL parser and the app's string check disagree — that gap is the bypass</text>
+
+  <rect x="40" y="244" width="570" height="44" rx="6" fill="none" stroke="var(--accent)" opacity="0.6"/>
+  <text x="325" y="263" text-anchor="middle" font-weight="700">Confirm the consequence</text>
+  <text x="325" y="280" text-anchor="middle" fill="var(--muted)" font-size="11">read the poisoned email / land on your domain in a real browser — reflection alone isn't the finding</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — Host-header chains on PortSwigger, redirect bypass with curl</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>The Host-header steps use the PortSwigger <em>Host header authentication bypass</em> and <em>Basic password reset poisoning</em> labs in Burp Repeater (you need to edit the <code>Host</code> header by hand, which a browser won't let you do). The redirect checks run from <code>curl.exe</code> against any target with a redirect parameter — spin up a small app in <code>wsl</code> or use the labs. Payloads are shown as text; send them only in authorised labs.</p></div>
+
+<ol class="steps">
+  <li><b>Host — prove the header is trusted (beat 3)</b>
+<pre><code><span class="c"># in Burp Repeater, change the Host on a GET / and see the app still serve you</span>
+GET / HTTP/1.1
+Host: anything.attacker.example</code></pre>
+<p class="explain">If the home page still loads with an arbitrary <code>Host</code>, the app isn't validating it — your first signal. Now look at <code>/robots.txt</code> for an admin path, as the PortSwigger lab does, to find somewhere the header is used for an access decision.</p></li>
+
+  <li><b>Host — auth bypass with <code>Host: localhost</code></b>
+<pre><code><span class="c"># the admin panel is "local users only" but trusts the Host header to decide</span>
+GET /admin HTTP/1.1
+Host: localhost</code></pre>
+<p class="explain">Changing <code>Host</code> to <code>localhost</code> makes the app believe the request is internal, and the admin panel loads. That's a trusted-Host access bypass — confirm by performing an admin action (deleting the user <code>carlos</code> in the lab).</p></li>
+
+  <li><b>Host — password-reset poisoning</b>
+<pre><code><span class="c"># request a reset for the victim, but set the Host to your collaborator domain</span>
+POST /forgot-password HTTP/1.1
+Host: attacker.example
+
+csrf=...&username=carlos</code></pre>
+<p class="explain">If the reset link in the resulting email is built from the <code>Host</code> header, it now points at <code>attacker.example</code>. When the victim clicks, the one-time token lands in your logs — account takeover. Prove it by reading the emailed link's host; the token in <em>your</em> access log is the evidence.</p></li>
+
+  <li><b>Redirect — find and confirm the destination (beat 3)</b>
+<pre><code><span class="c"># -D - prints headers; look for a 302 Location pointing at your domain</span>
+curl.exe -s -o NUL -D - "http://localhost:3000/login?next=https://attacker.example/"</code></pre>
+<p class="explain"><code>-D -</code> dumps the response headers so you can read the <code>Location</code>. A <code>302</code> with <code>Location: https://attacker.example/</code> confirms an unvalidated redirect. Also grep the body for a <code>&lt;meta http-equiv="refresh"&gt;</code>, which some apps use instead of a header.</p></li>
+
+  <li><b>Redirect — defeat a naïve allow-list</b>
+<pre><code><span class="c"># if "must contain good.example" is the check, these slip past it:</span>
+curl.exe -s -o NUL -D - "http://localhost:3000/login?next=//attacker.example/"
+curl.exe -s -o NUL -D - "http://localhost:3000/login?next=https://good.example.attacker.example/"</code></pre>
+<p class="explain">A scheme-relative <code>//attacker.example</code> is read by the browser as an absolute URL to your host, and <code>good.example.attacker.example</code> satisfies a substring check while actually being your domain. Always confirm the bypass in a real browser — the app's string check and the browser's URL parser disagree, and only the browser's view matters.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You proved the <code>Host</code> is trusted, chained it into an access bypass and a poisoned reset link, and bypassed the redirect allow-list — each confirmed by its real consequence. If <code>Host</code> had been validated against an allow-list, absolute URLs built from config, and redirects locked to same-site or a strict allow-list, you'd write "tested, not vulnerable". Here they weren't — document each with the request and the resulting email/response in the TCS template.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the request</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="Host: localhost">
+    <p class="task-text"><b>1.</b> Write the <code>Host</code> header value you'd set to bypass a "local users only" admin gate.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"Host\\s*:", "ok":"Sets the Host header", "miss":"Write a Host: header"},
+        {"re":"localhost|127\\.0\\.0\\.1", "ok":"Claims to be local", "miss":"Point it at localhost (or 127.0.0.1)"} ]
+    </script>
+    <p class="model-note">The gate trusts the header to decide the request is internal.</p>
+  </div>
+  <div class="task" data-model="X-Forwarded-Host: attacker.example">
+    <p class="task-text"><b>2.</b> The <code>Host</code> header is validated. Write the fallback header you'd try to inject your domain.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"X-Forwarded-Host", "ok":"Uses the forwarded-host header", "miss":"Try X-Forwarded-Host"},
+        {"re":":", "ok":"Formats it as a header", "miss":"Write it as a header: name: value"},
+        {"re":"attacker|evil|collaborator|\\.", "ok":"Points at your domain", "miss":"Point it at a domain you control"} ]
+    </script>
+    <p class="model-note">Many apps trust <code>X-Forwarded-Host</code> as a fallback when <code>Host</code> is checked.</p>
+  </div>
+  <div class="task" data-model="curl.exe -D - http://localhost:3000/login?next=//attacker.example/">
+    <p class="task-text"><b>3.</b> Write the curl probe for a scheme-relative open-redirect bypass on the <code>next</code> parameter.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-D |--dump-header|-i", "ok":"Shows response headers", "miss":"Print headers with -D - (or -i) to read Location"},
+        {"re":"next=", "ok":"Targets the redirect parameter", "miss":"Set the next= parameter"},
+        {"re":"//attacker|//evil|//[a-z]", "ok":"Scheme-relative payload", "miss":"Use a scheme-relative //yourdomain payload"} ]
+    </script>
+    <p class="model-note">Confirm the bypass in a real browser — the parser's view is the one that counts.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Why is the <code>Host</code> header a dangerous thing to trust?</p>
+    <ol class="q-options">
+      <li>It is encrypted end-to-end so the app can't read it</li>
+      <li>Browsers set it to a random value each request</li>
+      <li>It is fully attacker-controlled, yet apps use it to build absolute URLs and make decisions</li>
+      <li>It is only present on HTTPS requests</li>
+    </ol>
+    <div class="q-explain">The client chooses the <code>Host</code> value, so any app that builds reset links, canonical tags or access decisions from it is trusting attacker input.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. How does password-reset poisoning lead to account takeover?</p>
+    <ol class="q-options">
+      <li>The reset link is built from the attacker's <code>Host</code>, so the victim's click leaks the token to the attacker</li>
+      <li>It brute-forces the victim's password offline</li>
+      <li>It disables the victim's email account</li>
+      <li>It changes the victim's password directly without any token</li>
+    </ol>
+    <div class="q-explain">If the emailed link uses the attacker-supplied <code>Host</code>, the one-time token is sent to the attacker's domain when the victim follows it.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. A validator requires the redirect to "contain good.example". Which payload slips past it to your site?</p>
+    <ol class="q-options">
+      <li><code>https://unrelated.example/</code></li>
+      <li><code>https://good.example/path</code></li>
+      <li><code>/account</code></li>
+      <li><code>https://good.example.attacker.example/</code></li>
+    </ol>
+    <div class="q-explain">The string contains <code>good.example</code> but the real host is <code>attacker.example</code> — a substring check is defeated because the browser parses the rightmost label as the domain.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. When should you try <code>X-Forwarded-Host</code>?</p>
+    <ol class="q-options">
+      <li>Only on HTTP/2 connections</li>
+      <li>When the <code>Host</code> header itself is validated — many apps trust it as a fallback</li>
+      <li>Never; it is ignored by all servers</li>
+      <li>Only to speed up the response</li>
+    </ol>
+    <div class="q-explain">If the primary <code>Host</code> is checked, the forwarded-host header is the common second door — apps behind proxies often read it instead.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">5. An open redirect sends the browser to your domain but carries no token and reaches no one. Severity?</p>
+    <ol class="q-options">
+      <li>Critical — it is remote code execution</li>
+      <li>None — redirects are never a finding</li>
+      <li>Lower — a phishing primitive on its own; it rises when it launders a token or bypasses SSRF</li>
+      <li>Critical — it always leaks the session cookie</li>
+    </ol>
+    <div class="q-explain">A plain open redirect is mainly phishing/brand abuse. Its severity jumps when chained — leaking an OAuth code or defeating an SSRF allow-list.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 7.8)</span> How does an open redirect help an SSRF attack?</p>
+    <ol class="q-options">
+      <li>The server's allow-list permits its own domain, and the redirect bounces the fetch onward to an internal target</li>
+      <li>It encrypts the SSRF payload</li>
+      <li>It disables the server's firewall</li>
+      <li>It converts the SSRF into a SQL injection</li>
+    </ol>
+    <div class="q-explain">If the SSRF filter only allows the app's own domain, an open redirect on that domain forwards the server's request to an internal host — the allow-list was never a real boundary.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 1.6)</span> Why do we call the <code>Host</code> header an "entry point"?</p>
+    <ol class="q-options">
+      <li>Because it is the first header alphabetically</li>
+      <li>Because the server reads and acts on it, so you can send any value and the app may trust it</li>
+      <li>Because it is required for TLS to work</li>
+      <li>Because browsers display it in the address bar</li>
+    </ol>
+    <div class="q-explain">Entry points are anything the server consumes — including headers. The server uses <code>Host</code> to route and build URLs, so a value you control becomes an input that drives behaviour.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is Host header injection?</p>
+  <p class="ivsay">"It's when an app trusts the HTTP <code>Host</code> header, which the client fully controls, for something security-relevant — building the link in a password-reset email, a canonical tag, a cache key, or an access decision. Because I choose the <code>Host</code>, I can make the app point those at my domain. The headline chains are password-reset poisoning for account takeover, cache poisoning that hits every user, and bypassing a 'local only' gate with <code>Host: localhost</code>."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for these two bugs?</p>
+  <p class="ivsay">"For the Host header, I set it to a domain I control and watch for a redirect or a reflection, then try <code>X-Forwarded-Host</code> if it's validated, and go after the chains — trigger a reset and read where the link points, or probe caching. For redirects, I find the destination parameter — <code>next</code>, <code>redirect_uri</code>, <code>returnTo</code> — point it at my domain, and if there's validation I bypass it with scheme-relative, backslash, credential and substring tricks. I confirm every redirect bypass in a real browser because parsers differ."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You get a 302 to your domain. When is that actually worth reporting as more than low?</p>
+  <p class="ivsay">"On its own a redirect to my domain is a phishing primitive — real, but low. It becomes serious when it carries something or enables something: if an OAuth <code>code</code> or token rides to my domain in the query, fragment or Referer, that's account takeover; if it lets me bypass an SSRF allow-list by bouncing the server's fetch to an internal host, that's the SSRF's severity. I rate it by what it unlocks, and I prove the chain, not just the hop."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are these fixed?</p>
+  <p class="ivsay">"For the Host header, validate it against an allow-list of known hostnames and reject anything else, including forwarded variants, and build absolute URLs from server-side config rather than the incoming header. For redirects, prefer not taking a destination from the request at all; if you must, validate it against an allow-list of paths or hosts, use relative paths, and canonicalise before comparing so scheme-relative and substring tricks don't pass. For OAuth, match <code>redirect_uri</code> exactly against the registered value."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client's reset email link is built from the <code>Host</code> header. Walk me through the exploit and report.</p>
+  <p class="ivsay">"I request a reset for a test account I control but set <code>Host</code> to my collaborator domain. If the emailed link uses that host, I've proven the app trusts the header. To show impact without touching a real user, I use my own two accounts — attacker-controlled <code>Host</code>, victim-role mailbox — and capture the token arriving at my domain. I report it as Host-header password-reset poisoning leading to account takeover, with the request, the poisoned link and the captured token, and recommend an allow-list plus building the link from config."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the two PortSwigger Host-header labs and paste the Repeater request that bypassed the admin gate and the one that poisoned the reset link. We'll turn the reset-poisoning chain into a TCS account-takeover finding and rate it together.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/11-Injection/21-Host_Header_Injection/">WSTG Host Header Injection</a> and <a href="https://wstg.owasp.org/latest/11-Injection/24-Server-side_URL_Redirect/">Server-side URL Redirect</a>. ~12 minutes. Read the Host password-reset-poisoning and cache-poisoning sections, and the redirect "bypass validation" list — the scheme-relative and credential tricks are the ones you'll reach for most.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/host-header/exploiting/lab-host-header-authentication-bypass">Host header authentication bypass</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/host-header/exploiting/password-reset-poisoning/lab-host-header-basic-password-reset-poisoning">Basic password reset poisoning</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">No dedicated TryHackMe room maps cleanly to Host-header / redirect testing — the PortSwigger Host-header labs are the best fit. A free Academy account is required.</p>
+</div>
+
+<div class="next">
+  <a href="0011-parameter-pollution-mass-assignment.html">← 7.11 · Parameter pollution &amp; mass assignment</a>
+  <a href="0013-response-splitting-request-smuggling.html">Next: 7.13 · Response splitting &amp; request smuggling →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

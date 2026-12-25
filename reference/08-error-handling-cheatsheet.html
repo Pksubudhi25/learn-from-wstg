@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 8 · Error Handling — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/08-error-handling/index.html">Ch 8 · Error Handling</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 8 · Error Handling · WSTG-ERRH-01</p>
+<h1>Error Handling — cheat sheet</h1>
+<p class="subtitle">One lesson, one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The error-handling flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>what does the app spill when I break the happy path — and does a thrown error skip a security check?</b></p>
+<pre><code><span class="c"># 1. Baseline — what a HANDLED error looks like</span>
+curl.exe -i http://localhost:3000/api/Products/99999
+
+<span class="c"># 2. Break the parser — malformed JSON body (dev-mode stack trace)</span>
+curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{bad"
+
+<span class="c"># 3. Type confusion — object where a string is expected (ORM/DB error)</span>
+curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" \
+  --data "{\"email\":{\"a\":1},\"password\":\"x\"}"
+
+<span class="c"># 4. SQL canary — turn a blind flaw visible (SQLITE_ERROR + the query)</span>
+curl.exe -s "http://localhost:3000/rest/products/search?q='"
+
+<span class="c"># 5. Reach the web server — break the HTTP spec</span>
+curl.exe -s -X JUNKMETHOD http://localhost:3000/        <span class="c"># invalid method</span>
+curl.exe -s "http://localhost:3000/$(python -c 'print("A"*9000)')"   <span class="c"># huge path -> 414</span></code></pre>
+<p class="muted"><b>Golden discipline:</b> an error that appears is <em>nothing</em> until you confirm it — a leaked version, path, secret or SQL in the raw response, or a security control that was actually skipped. "An error page showed up" is not a finding.</p>
+
+<h2><span class="num">02</span>The lesson</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/08-error-handling/0001-improper-error-handling.html">8.1</a><br><span class="muted" style="font-weight:400;">ERRH-01</span></td>
+      <td>Improper error handling</td>
+      <td>Feed each input point what it didn't plan for: wrong type, malformed JSON/XML, missing/out-of-range value, bad resource ID. Escalate: fuzz junk, break the HTTP spec (414/431/bad method/version), probe debug pages (Django <code>DEBUG</code>, Werkzeug, Ignition, Actuator, ASP.NET), hit cloud/serverless direct, read GraphQL <code>errors[].extensions</code> + "Did you mean…?". Compare each layer's error to map the stack. Always test a control for <b>fail-open</b>. <b>Mere error ≠ finding</b> — disclosure or bypass is.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every vuln</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every test, in every chapter</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Find error output, classify it, and decide whether it discloses sensitive info or makes a control fail open.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any input→parser/boundary: form fields, JSON/XML bodies, params, headers, cookies, uploads, DB/service calls. Tells: <code>500</code>+stack trace, debug page, <code>SQLITE_ERROR</code>, provider XML, GraphQL extensions. Mind <code>200</code>/<code>302</code> bodies.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>One input, one parser-breaker: a lone <code>'</code>/<code>"</code>, a closing <code>}</code>, a string for an integer, a non-existent ID. Read the one response.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Fuzz each type; break the HTTP spec at the web server; malformed JSON/XML + wrong <code>Content-Type</code> at APIs; probe debug endpoints; hit cloud/serverless direct; compare layer error pages.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Capture request + raw response with the leaked string (version/path/host/secret/SQL). For fail-open, prove the blocked request was served.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Clean generic error page; bare <code>500</code> with no detail; WAF block page (not origin); input echoed but nothing sensitive; a public staging banner.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>Every input, a broken HTTP request, APIs and debug probes all return a uniform generic message with no stack/version/path/secret/SQL, and every control fails closed.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Leaked internals speed every follow-on attack (CVE, file-write, SSRF, confirmed SQLi); fail-open is a direct auth/authz bypass — critical.</div></div>
+</div>
+
+<h2><span class="num">04</span>What leaks, and why you care <span class="muted" style="font-weight:400;font-size:.8em;">— at a glance</span></h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>Stack trace</b></td><td>framework + version + file paths</td>
+        <td><b>DB error</b></td><td>confirms SQLi, names dialect</td></tr>
+    <tr><td><b>Version string</b></td><td>maps straight to a public CVE</td>
+        <td><b>Host / IP / path</b></td><td>internal map, SSRF, file-write</td></tr>
+    <tr><td><b>Secret / key / prompt</b></td><td>direct exposure — often the finding</td>
+        <td><b>Debug page</b></td><td>Werkzeug/Ignition/Actuator → RCE/env</td></tr>
+    <tr><td><b>Fail-open</b></td><td>no leak — but the control was skipped</td>
+        <td><b>200/302 body</b></td><td>error hidden behind a success status</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical command</th></tr></thead>
+  <tbody>
+    <tr><td>curl.exe</td><td>send one malformed request, read raw response</td><td><code>curl.exe -i URL --data "{bad"</code></td></tr>
+    <tr><td>Burp Repeater</td><td>tweak one body/param, resend, compare errors</td><td>send request, edit, resend</td></tr>
+    <tr><td>Burp Intruder / ffuf</td><td>fuzz each input type with junk + edge values</td><td><code>ffuf -w payloads.txt -u "URL?q=FUZZ"</code></td></tr>
+    <tr><td>Nuclei</td><td>templates for exposed debug pages &amp; verbose errors</td><td><code>nuclei -t exposures/ -u URL</code></td></tr>
+    <tr><td>ZAP</td><td>passive "Application Error Disclosure" + fuzzer</td><td>proxy + active scan rule 90022</td></tr>
+    <tr><td>python</td><td>build oversized paths/headers to break HTTP spec</td><td><code>python -c 'print("A"*9000)'</code></td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>Break the happy path on purpose</b> — wrong type, malformed body, bad ID, broken HTTP spec; developers only coded the valid flow (8.1).</li>
+  <li><b>The leak is the leverage, not the crash</b> — a version → CVE, a path → file-write, SQL → confirmed injection (8.1).</li>
+  <li><b>An error appearing is never the finding</b> — sensitive disclosure or a fail-open bypass is; capture the raw request/response (8.1).</li>
+  <li><b>Always test fail-open</b> — error a security control (bad token, dead backend) and check it denies, never defaults to allow (8.1).</li>
+  <li><b>Read the body, not just the status</b> — errors hide in a <code>200</code> or a <code>302</code>; a <code>200</code> is not "all clear" (8.1).</li>
+  <li><b>Compare every layer's error</b> — CDN, WAF, proxy, web server, app and DB each reveal themselves differently; one malformed request maps the stack (8.1).</li>
+  <li><b>Turn blind visible</b> — a reflected DB error confirms the injection point and dialect in one request; don't infer when the app will just tell you (8.1).</li>
+  <li><b>Debug off in prod</b> — the fastest, highest-value fix is disabling framework debuggers and returning a generic message while logging detail server-side (8.1).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/08-error-handling/0001-improper-error-handling.html">← 8.1 · Improper error handling</a>
+  <span class="muted">Chapter 8 complete · Next: Chapter 9 · Cryptography</span>
+</div>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.7 · WSTG-CONF-08 · Subdomain takeover</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Lesson 2.7</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · Lesson 2.7 · WSTG-CONF-08</p>
+<h1>Subdomain takeover</h1>
+<p class="subtitle">A DNS record still points at a service the company deleted — so anyone can register that service and become the subdomain.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> enumerate subdomains, detect dangling DNS records by fingerprint, validate a takeover manually, and reason about its trust-boundary impact</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/08-Subdomain_Takeover/">WSTG 6.8</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> dangling DNS is everywhere — teams spin up a GitHub Pages site or an S3-backed subdomain, migrate away, and leave the <code>CNAME</code> behind. Finding one is a high-impact finding you can detect at scale with the recon tooling you already run, and the write-up practically writes itself.
+  <strong>Interviews:</strong> "What is a subdomain takeover and how would you find one?" is a favourite because it tests DNS fluency <em>and</em> discipline — the automated fingerprint is a candidate, not a finding, and you must never actually claim the resource. The trust-boundary angle (cookies, CORS, OAuth, CSP) is what earns a senior nod.
+  <strong>OSCP / engagements:</strong> less common on exam boxes, but on real external assessments a takeover that lets you set cookies or receive OAuth codes for the parent domain is a serious escalation.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.4, 2.5 &amp; 2.6)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.4 you ran <code>subfinder</code> to enumerate subdomains for attack surface. Why is that same enumeration the <em>first</em> step of a takeover test?</li>
+    <li>In 2.5 you saw cookies set with a <code>Domain</code> attribute reach subdomains. Why does that make a takeover worse than "just a subdomain"?</li>
+    <li>In 2.6 you learned a reachable S3 bucket isn't automatically a finding. What's the equivalent discipline here before you report a takeover?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. You can't test a takeover on a subdomain you don't know exists — enumeration gives you the candidate list, and wildcard-covered names only appear if you test an arbitrary label. 2. A cookie scoped to the parent domain is sent to the claimed subdomain, so controlling it can mean session hijacking against the main app. 3. Manual validation — confirm the record points to the service, the response matches the known unclaimed fingerprint, and the resource is genuinely unclaimed — <em>without</em> actually claiming it.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the record outlived the resource</h2>
+<p>A subdomain takeover needs two things to line up, and WSTG states them plainly: the victim's DNS record points to a non-existent or deprovisioned external resource (a GitHub Pages site, an S3 bucket, a Heroku app, an Azure endpoint), <em>and</em> the service provider doesn't properly verify who owns the subdomain before letting someone claim that resource. When a team migrates off a service but forgets to delete the <code>CNAME</code>, the record still resolves — it just points at something unclaimed. An attacker registers that same resource in their own account and now <em>is</em> <code>coderepo.victim.com</code>. The test is three disciplined phases: <strong>enumerate</strong> every subdomain (and wildcard-covered name), <strong>detect</strong> dangling records by comparing each one's response to a database of provider "unclaimed" fingerprints, and <strong>validate</strong> each hit manually — because the tools throw false positives and because the real impact depends on whether the parent domain extends trust (cookies, CORS, OAuth, CSP) to the subdomain you could claim. One rule overrides everything: confirm it's claimable, but never actually claim it without written approval.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test for subdomain takeover — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Enumerate all possible domains (previous and current, including wildcard-covered names), identify any forgotten or misconfigured domain and any dangling-service signature, identify links and resources pointing to external targets that no longer exist and could be claimed, and — where a takeover is feasible — assess whether the parent app's cookies, CORS, OAuth or CSP extend trust to the claimed subdomain.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>DNS records that can dangle — <code>CNAME</code>, <code>NS</code>, <code>MX</code>, <code>A</code> — pointing at third-party services (GitHub Pages, S3, Heroku, Azure, Vercel/Netlify, Fastly, Shopify); wildcard <code>CNAME</code>s; and external resources the app itself links or loads (<code>&lt;script src&gt;</code>, <code>&lt;link href&gt;</code>, social accounts, referenced buckets) that could be re-registered — "broken link hijacking."</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Enumerate subdomains (<code>subfinder -d victim.com</code>), resolve and keep the dangling-prone record types (<code>dnsx -l … -cname -ns -mx -silent</code>), then run a fingerprint scanner (<code>subzy run</code>, or <code>nuclei -tags takeover</code>) that compares each response to the <code>can-i-take-over-xyz</code> database of provider "unclaimed" strings.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Validate manually and look for signals beyond an HTTP body match: a <code>NXDOMAIN</code>/<code>SERVFAIL</code> when resolving the CNAME <em>target</em> (the upstream resource is gone entirely — a stronger signal than a "not found" page), a TLS certificate mismatch, and wildcard <code>CNAME</code>s (<code>dig CNAME randomlabel.victim.com</code> — wildcard-covered names rarely appear in passive lists). Then check broken-link hijacking of loaded scripts and referenced accounts.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Automated tools produce false positives — validate every hit by hand: confirm the DNS record and where it points (<code>dig CNAME …</code>), confirm the response matches the provider's unclaimed fingerprint (<code>curl -i …</code>), and confirm the resource is genuinely unclaimed on the provider. <strong>Do not claim it</strong> — demonstrating it's claimable is the finding, not seizing it.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>GitHub Pages in particular is an edge case — custom-domain verification can block a claim even when the fingerprint matches, so a match alone doesn't prove takeover; a parked or placeholder page that isn't actually a dangling resource; and a fingerprint hit on a provider that has since tightened its verification. Treat the fingerprint database as a starting point, not proof.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Every enumerated name — including wildcard-covered labels — resolves to a live, claimed resource; no <code>CNAME</code>/<code>NS</code>/<code>MX</code> dangles; and the external resources the app links to all resolve to targets the organisation still owns. Record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Claiming a subdomain lets an attacker serve malicious content and phish under a trusted name — and because the subdomain shares the parent's trust boundary, it can escalate: reading or setting parent-domain cookies (session hijacking, CSRF-token overwrite), abusing a CORS policy or OAuth redirect that trusts <code>*.victim.com</code>, or serving script from a CSP-allowlisted origin. An <code>NS</code> takeover is worst of all — control of the whole DNS zone.</div></div>
+</div>
+
+<h2><span class="num">03</span>Provider fingerprints, at a glance</h2>
+<table>
+  <thead><tr><th>Service</th><th>Dangling tell</th><th>Note</th></tr></thead>
+  <tbody>
+    <tr><td><b>GitHub Pages</b></td><td><code>There isn't a GitHub Pages site here.</code></td><td>Edge case — custom-domain verification may block a claim; validate carefully.</td></tr>
+    <tr><td><b>AWS S3</b></td><td><code>NoSuchBucket</code> on a <code>CNAME</code> to <code>*.s3.amazonaws.com</code></td><td>Anyone can create a bucket of that name in any account.</td></tr>
+    <tr><td><b>Heroku</b></td><td>"No such app" on <code>*.herokuapp.com</code></td><td>Re-claim by creating an app with the matching name.</td></tr>
+    <tr><td><b>Azure</b></td><td>Dangling CNAME to a deprovisioned App Service / CDN / Front Door</td><td>Claim by registering the same resource name in another subscription.</td></tr>
+    <tr><td><b>Vercel / Netlify</b></td><td>CNAME to a deleted/renamed <code>*.vercel.app</code> / <code>*.netlify.app</code></td><td>Re-claim by creating a new project with the matching name.</td></tr>
+    <tr><td><b>NS record</b></td><td>Delegated nameserver's own domain is unregistered</td><td>Highest impact — register it and control the whole delegated zone.</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's strongest signal isn't an HTTP body at all: if resolving the <code>CNAME</code>'s <em>target</em> returns <code>NXDOMAIN</code>/<code>SERVFAIL</code>, the upstream resource is gone entirely — a firmer tell than a provider "not found" page, which can be a live-but-empty state. Cross-check the current status against the <code>can-i-take-over-xyz</code> project before reporting, since providers patch their verification gaps over time.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 260" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A victim CNAME points to a deprovisioned GitHub Pages resource; the record still resolves but the resource is unclaimed, so an attacker registers the same resource and controls the subdomain, inheriting the parent domain's trust">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The record outlived the resource</text>
+  <g>
+    <rect x="30" y="40" width="200" height="54" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="130" y="62" text-anchor="middle" font-weight="700">coderepo.victim.com</text>
+    <text x="130" y="80" text-anchor="middle" fill="var(--muted)" font-size="11">CNAME → victim.github.io</text>
+  </g>
+  <text x="250" y="70" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="270" y="40" width="200" height="54" rx="6" fill="none" stroke="var(--rule)" stroke-dasharray="4 3"/>
+    <text x="370" y="62" text-anchor="middle" font-weight="700">GitHub Pages site</text>
+    <text x="370" y="80" text-anchor="middle" fill="var(--muted)" font-size="11">deleted — "no site here"</text>
+  </g>
+  <text x="490" y="70" text-anchor="middle" fill="var(--muted)">←</text>
+  <g>
+    <rect x="490" y="40" width="120" height="54" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="550" y="62" text-anchor="middle" font-weight="700">attacker</text>
+    <text x="550" y="80" text-anchor="middle" fill="var(--muted)" font-size="11">claims the name</text>
+  </g>
+  <text x="320" y="116" text-anchor="middle" fill="var(--muted)">↓ attacker now IS coderepo.victim.com ↓</text>
+  <rect x="60" y="130" width="520" height="72" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+  <text x="320" y="150" text-anchor="middle" font-weight="700">…and inherits the parent's trust boundary</text>
+  <text x="320" y="170" text-anchor="middle" fill="var(--muted)" font-size="11">Domain cookies → session hijack · CORS <tspan font-family="monospace">*.victim.com</tspan> → cross-origin reads</text>
+  <text x="320" y="186" text-anchor="middle" fill="var(--muted)" font-size="11">OAuth redirect on the subdomain → token theft · CSP-allowlisted host → script execution</text>
+  <rect x="140" y="214" width="360" height="34" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="235" text-anchor="middle" font-weight="700">Prove it's claimable — never actually claim it</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — enumerate, fingerprint, validate</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>This test is DNS-based, so Juice Shop (a single host) can't show it. Run the recon toolkit from your <code>D:\Cybersecurity tools</code> folder (<code>subfinder</code>, <code>dnsx</code> from lesson 1.4) and use <code>dig</code>/<code>curl.exe</code> for validation — <code>dig</code> from WSL or Git for Windows. Point enumeration at a domain you're authorized to test; <code>owasp.org</code> is a safe public target for <em>practising the enumeration and validation steps only</em>. Never run a fingerprint-claim against a domain without written scope, and never register a resource.</p></div>
+
+<ol class="steps">
+  <li><b>Enumerate the subdomains (ties to 1.4)</b>
+<pre><code>subfinder -d owasp.org -o subs.txt</code></pre>
+<p class="explain">Same tool as your attack-surface recon, now feeding a takeover hunt. You can't test a subdomain you don't know exists, so this candidate list is the whole foundation — and wildcard-covered names you'll catch separately in step 4.</p></li>
+
+  <li><b>Resolve and keep only the dangling-prone records</b>
+<pre><code>dnsx -l subs.txt -cname -ns -mx -silent | sort -u &gt; resolved.txt</code></pre>
+<p class="explain"><code>CNAME</code>, <code>NS</code> and <code>MX</code> are the record types most commonly left dangling, so you filter to those before fingerprinting. Note WSTG's warning: don't add <code>-resp</code> — it appends the record value and breaks the plain host list the next tools expect.</p></li>
+
+  <li><b>Fingerprint for dangling resources</b>
+<pre><code>subzy run --targets resolved.txt</code></pre>
+<p class="explain">The detection phase: <code>subzy</code> compares each response to the <code>can-i-take-over-xyz</code> database of provider "unclaimed" strings and flags matches. <code>nuclei -l resolved.txt -tags takeover</code> is the more accurate second opinion. A hit is a <em>candidate</em> — beat 5 says validate every one by hand.</p></li>
+
+  <li><b>Validate a hit manually</b>
+<pre><code>dig CNAME suspect.owasp.org +short</code></pre>
+<p class="explain">Confirm the record and where it points, then <code>curl.exe -i http://suspect.owasp.org</code> to check the response matches the expected unclaimed fingerprint, and resolve the <em>target</em> — an <code>NXDOMAIN</code> on it is the strongest tell. For a wildcard, <code>dig CNAME random-1234.owasp.org</code> and compare to a real subdomain. If it looks claimable, you confirm on the provider's side <em>without</em> registering anything.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If every record resolves to a live, claimed resource and no target returns <code>NXDOMAIN</code>, you write "no dangling records found." If one is genuinely claimable, that's the finding — document the record, the fingerprint, and, crucially, the trust-boundary impact: check whether the parent's cookies, CORS, OAuth or CSP extend to the subdomain, because that's what turns "content spoofing on an isolated subdomain" into "compromise of the main application."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="subfinder -d owasp.org -o subs.txt">
+    <p class="task-text"><b>1.</b> Enumerate the subdomains of a target domain and save them to a file.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"subfinder|amass|assetfinder", "ok":"Uses a subdomain-enumeration tool", "miss":"Use subfinder (or amass/assetfinder)"},
+        {"re":"-d\\s|-d$|-d ", "ok":"Specifies the target domain", "miss":"Pass the domain with -d"},
+        {"re":"-o|>|\\|", "ok":"Captures the output", "miss":"Save the output with -o"} ]
+    </script>
+    <p class="model-note">Feed <code>subs.txt</code> straight into the resolver in the next step.</p>
+  </div>
+  <div class="task" data-model="dnsx -l subs.txt -cname -ns -mx -silent">
+    <p class="task-text"><b>2.</b> Resolve the list and keep only the record types most likely to dangle.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"dnsx|dig|massdns", "ok":"Uses a DNS resolver", "miss":"Use dnsx (or dig/massdns)"},
+        {"re":"-l|subs\\.txt", "ok":"Reads the subdomain list", "miss":"Feed it the subdomain list with -l"},
+        {"re":"cname|ns|mx", "ok":"Filters dangling-prone records", "miss":"Keep CNAME/NS/MX records"} ]
+    </script>
+    <p class="model-note">Don't add <code>-resp</code> — it appends the record value and breaks the plain host list the fingerprint tools need.</p>
+  </div>
+  <div class="task" data-model="dig CNAME suspect.owasp.org +short">
+    <p class="task-text"><b>3.</b> Manually confirm a suspect subdomain's <code>CNAME</code> and where it points.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"dig|nslookup|host", "ok":"Uses a DNS lookup tool", "miss":"Use dig (or nslookup/host)"},
+        {"re":"cname", "ok":"Queries the CNAME record", "miss":"Query the CNAME record type"},
+        {"re":"\\.", "ok":"Names a host", "miss":"Give it the subdomain to resolve"} ]
+    </script>
+    <p class="model-note">Then <code>curl -i</code> the host for the fingerprint, and resolve the target — an <code>NXDOMAIN</code> on it is the strongest signal.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What two conditions must both hold for a subdomain takeover to be possible?</p>
+    <ol class="q-options">
+      <li>The subdomain uses HTTP, and the server runs an old TLS version</li>
+      <li>The site has a CSP, and the CSP allows inline scripts</li>
+      <li>A DNS record points to a deprovisioned resource, and the provider doesn't verify ownership</li>
+      <li>The domain is newly registered, and it has no MX record at all</li>
+    </ol>
+    <div class="q-explain">WSTG states both prerequisites: the DNS record points to a non-existent/deprovisioned external resource, and the provider hosting it doesn't handle subdomain ownership verification properly.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. Why is a <code>NXDOMAIN</code>/<code>SERVFAIL</code> on a CNAME's <em>target</em> a stronger signal than an HTTP "not found" page?</p>
+    <ol class="q-options">
+      <li>It shows the upstream resource is gone entirely, not just serving a not-found page</li>
+      <li>It proves the subdomain is already claimed by the attacker</li>
+      <li>It means the site has valid HSTS configured</li>
+      <li>It guarantees the provider will auto-renew the resource</li>
+    </ol>
+    <div class="q-explain">WSTG: a failed resolution of the CNAME target shows the resource is gone completely, whereas a "not found" HTTP body can be a live-but-empty state — so the DNS-level failure is the firmer tell.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">3. A fingerprint tool flags a GitHub Pages subdomain as takeover-able. Can you report it immediately?</p>
+    <ol class="q-options">
+      <li>Yes — a fingerprint match is always conclusive proof</li>
+      <li>No — GitHub Pages is an edge case where custom-domain verification may block a claim</li>
+      <li>Yes — but only if the subdomain resolves over IPv6</li>
+      <li>No — GitHub subdomains can never be taken over under any circumstances</li>
+    </ol>
+    <div class="q-explain">WSTG marks GitHub Pages an edge case: owners can verify their custom domains and block others from claiming, so a fingerprint match alone doesn't prove the takeover is possible — validate first.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. Why is an <code>NS</code>-record takeover the highest-impact variant?</p>
+    <ol class="q-options">
+      <li>Because NS records load faster than CNAME records</li>
+      <li>Because it only affects the mail server, which is low-risk</li>
+      <li>Because NS records cannot be monitored by defenders</li>
+      <li>Because controlling the delegated nameserver gives control of the whole zone</li>
+    </ol>
+    <div class="q-explain">WSTG: an NS takeover lets the attacker answer DNS for the delegated zone, which can mean full control over the whole DNS zone and the victim's domain — far beyond a single subdomain.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">5. You've confirmed a subdomain is genuinely claimable. What must you <em>not</em> do?</p>
+    <ol class="q-options">
+      <li>Register/claim the resource without written approval</li>
+      <li>Record the DNS record and the fingerprint as evidence</li>
+      <li>Check whether the parent's cookies or CORS trust the subdomain</li>
+      <li>Report the finding with its trust-boundary impact</li>
+    </ol>
+    <div class="q-explain">WSTG is explicit: confirm the resource is unclaimed but do not claim it. Demonstrating claimability is the finding; actually seizing it is out of bounds without written authorization.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.4)</span> Why does subdomain enumeration have to come first in a takeover test?</p>
+    <ol class="q-options">
+      <li>Because enumeration disables the target's DNS caching</li>
+      <li>Because the HTTP spec requires it before any GET request</li>
+      <li>You can only test names you've discovered — and wildcards need a probe</li>
+      <li>Because it automatically claims every dangling resource found</li>
+    </ol>
+    <div class="q-explain">The same enumeration that mapped attack surface in 1.4 produces the candidate list here; and wildcard-covered names, absent from passive lists, only appear when you test an arbitrary label directly.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 2.5)</span> Why can a claimed subdomain lead to session hijacking of the main app?</p>
+    <ol class="q-options">
+      <li>Because subdomains always share the main app's database</li>
+      <li>A cookie set with a parent-domain scope is sent to the claimed subdomain</li>
+      <li>Because taking a subdomain disables the main app's CSP</li>
+      <li>Because browsers trust any subdomain's TLS certificate for the parent</li>
+    </ol>
+    <div class="q-explain">As 2.5's cookie discussion showed, a cookie with a <code>Domain</code> attribute covering the parent is sent to sibling subdomains — so controlling one lets the attacker read it (session hijack) or set parent cookies (cookie tossing). <code>__Host-</code> prefixed, host-only cookies resist this.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a subdomain takeover?</p>
+  <p class="ivsay">"It's when a DNS record — usually a CNAME — still points at an external service the organisation has deprovisioned, and the provider lets someone else claim that resource without verifying ownership. So the record resolves, but to something unclaimed. An attacker registers the same resource in their own account and becomes the subdomain. The record simply outlived the resource it pointed to, and nobody deleted it."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How would you find a subdomain takeover across a domain?</p>
+  <p class="ivsay">"Three phases. Enumerate: <code>subfinder</code> for all subdomains, then resolve with <code>dnsx</code> keeping CNAME, NS and MX — the record types that dangle — and probe an arbitrary label for wildcards. Detect: run <code>subzy</code> and <code>nuclei</code>'s takeover templates, which match each response against the <code>can-i-take-over-xyz</code> fingerprint database. Validate: for every hit, <code>dig</code> the record and its target, <code>curl</code> for the unclaimed fingerprint, and check whether resolving the target fails outright — the strongest signal. I also crawl the app for broken links to external scripts and accounts that could be re-registered. And I confirm claimability without ever claiming the resource."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">A scanner reports a takeover. How do you tell a real one from a false positive?</p>
+  <p class="ivsay">"The automated fingerprint is a candidate, not proof. I validate three things by hand: that the DNS record actually points where the tool says, that the response matches the provider's documented unclaimed fingerprint, and that the resource is genuinely unclaimed on the provider's platform. GitHub Pages is the classic trap — the fingerprint can match but domain verification blocks the claim — so I treat the database as a starting point and cross-check current provider behaviour. And a failed resolution of the CNAME target is a stronger tell than a 'not found' HTTP body, which can be a live-but-empty page."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an organisation prevent and fix subdomain takeovers?</p>
+  <p class="ivsay">"The fix for a live one is simple: remove or update the dangling DNS record. The prevention is process — tie DNS records to the lifecycle of the resource they point at, so decommissioning a service also deletes its record, and run continuous monitoring that re-checks records for dangling targets, because new ones appear constantly as teams spin services up and down. For the broken-link-hijacking side, remove or update references to retired external resources, keep ownership of domains and accounts still referenced, and pin third-party scripts with Subresource Integrity."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You confirm <code>login-assets.victim.com</code> is a claimable dangling CNAME, and the app's CSP allowlists <code>*.victim.com</code> for scripts. How do you rate it?</p>
+  <p class="ivsay">"That's high-to-critical, not a cosmetic subdomain issue. Because the CSP trusts any <code>*.victim.com</code> as a script source, claiming this subdomain lets me serve JavaScript that the main application's policy will execute — effectively XSS on the real app. I'd confirm the takeover is feasible without claiming the resource, document the dangling record and the CSP allowlist together, and spell out the chained impact: content control, plus script execution in the parent's context, plus whatever the parent's cookies and OAuth config expose. The remediation is to remove the record and tighten the CSP away from a wildcard subdomain source."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#misconfig">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–2 against an authorized target and paste the <code>CNAME</code>/<code>NS</code> list from <code>dnsx</code> — we'll walk a couple through manual validation together, talk through how to prove claimability safely without registering anything, and how to write up the trust-boundary impact so the severity reflects the real risk.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/08-Subdomain_Takeover/">WSTG 6.8 — Subdomain Takeover</a>. ~12 minutes. The "Impact Beyond Content Control" section (cookies, CORS, OAuth, CSP) is the part that decides your severity — read it closely, along with the <code>can-i-take-over-xyz</code> reference.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/takeover">TakeOver</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">A hands-on subdomain-enumeration-to-takeover challenge. (No PortSwigger Academy lab maps to DNS-based subdomain takeover.) TryHackMe rooms marked Free / Premium.</p>
+</div>
+
+<div class="next">
+  <a href="0006-file-permissions-cloud-storage.html">← 2.6 · File permissions &amp; cloud storage</a>
+  <a href="0008-path-confusion-cache-poisoning.html">Next: 2.8 · Path confusion &amp; web cache poisoning →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10.5 · WSTG-BUSL-07 · Defenses against misuse</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 10 · Business Logic</a>
+  <span>›</span><span>Lesson 10.5</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 10 · Business Logic · Lesson 10.5 · WSTG-BUSL-07</p>
+<h1>Defenses against misuse</h1>
+<p class="subtitle">You've attacked the app all day. Did it ever notice? This test answers that.</p>
+<div class="meta">
+  <span><b>Time</b> ~30 min</span>
+  <span><b>You'll be able to</b> judge whether an app has application-layer active defences, and report their absence as a finding</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/14-Business_Logic/07-Defenses_Against_Application_Misuse/">WSTG 14.7</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> this is the test you can write up from everything else you already did. If you fuzzed every parameter, forced-browsed, and threw clear SQLi and XSS payloads and the app never slowed, blocked, locked out or alerted, that absence of active defence is itself a reportable weakness — the client's app is under attack and the owner won't know.
+  <strong>Interviews:</strong> "How would you tell if an app detects attacks?" shows you think like a defender too. The AppSensor idea — detect <em>misuse of valid functionality</em>, not just signatures — is the mature answer.
+  <strong>OSCP / engagements:</strong> knowing whether a target reacts to abuse tells you how loud you can be, and shapes how you pace the rest of the engagement.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (10.4 &amp; 10.3)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>Across lessons 10.1–10.4 you sent lots of abnormal requests. Did any target ever <em>react</em> — block, delay, lock out?</li>
+    <li>From 10.3, you hammered an endpoint with twenty parallel requests. Would a defended app notice that burst?</li>
+    <li>Is a WAF rejecting a SQLi payload the same thing as the <em>application</em> detecting misuse?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. On most lab apps, no — that silence is the point of this test. 2. A rate or anomaly defence should flag an impossible-for-a-human request rate. 3. No — a WAF is a localised, network-layer filter; application misuse detection watches <em>how valid functionality is used</em> across the whole app (AppSensor), which is broader and harder to evade.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: does the application defend <em>itself</em>?</h2>
+<p>Every other test in this chapter asks whether an attack <em>works</em>. <strong>Defences against application misuse</strong> (14.7) asks the opposite question about the same activity: while you were attacking, did the application <em>notice and respond</em>? WSTG's model is an authenticated user who, in quick succession, forced-browses a file they can't access, drops a single quote where an ID should be, flips a GET to a POST, adds an extra parameter, and duplicates one — a sequence no honest user produces by accident. A defended app recognises that pattern with high confidence and responds: it disables critical functionality, adds authentication steps, inserts time delays, or starts recording the user's interactions in detail. The crucial distinction is that <em>localised</em> controls — rejecting a bad character, locking an account after failed logins — are <em>not sufficient</em>; what's usually missing is <em>application-wide</em> detection of general misuse: forced browsing, presentation-layer bypass, impossible request rates, geo/user-agent changes, and multi-stage flows run out of order. Because you can observe this only by misusing the app, the result is drawn from all your other tests.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test defences against application misuse — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether the application has application-layer defensive mechanisms that detect and respond to misuse of valid functionality, so that an attacker can't probe for vulnerabilities indefinitely without any recourse.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>This result is drawn from every other test. Watch, throughout the engagement, for signs of self-defence: changed responses, blocked requests, actions that log you out or lock the account, added challenges or delays, and — where observable — increased logging or alerts. Note both <em>localised</em> controls (per-function) and whether any <em>application-wide</em> misuse detection exists at all.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Run WSTG's deliberate misuse sequence against one authenticated area: access a resource you're not permitted to, substitute a single quote for an ID, change the HTTP method, add an extra parameter, and duplicate a parameter — then watch whether anything changes in the app's behaviour.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Perform the general-misuse actions a signature filter won't catch: forced browsing, bypassing presentation-layer validation, repeated access-control errors, invalid structured data (malformed JSON/XML), blatant XSS/SQLi payloads, using the app faster than a human can, a change of user-agent or continental geo-location, and running a multi-stage flow out of order. Note any response the app takes against you.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Record exactly which actions produced a defensive response and which produced none. If none of the general-misuse actions drew any reaction, the finding is the <em>absence</em> of application-wide active defence — but note the caveat below before stating it with confidence.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Mistaking a localised control (a blocked character, a login lockout) for application-wide defence; a WAF or infrastructure reacting rather than the app; and — the big one — <em>silent</em> responses: logging, alerting, increased monitoring or request proxying that you can't see, so you can't prove defences are truly absent, only that none were visible to you.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Either the app demonstrably responded to general misuse (defences present — note what they did), or you ran the full misuse set, saw no visible reaction, and have recorded that no application-wide active defences were observed, with the silent-response caveat. In both cases the test is complete.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>With no active defence, an attacker can hunt for vulnerabilities freely and the owner never learns their application is under attack — slower detection, longer dwell time, and no early warning before a logic or data breach succeeds.</div></div>
+</div>
+
+<h2><span class="num">03</span>Localised controls vs application-wide detection</h2>
+<table>
+  <thead><tr><th>Localised (common, insufficient alone)</th><th>Application-wide (usually missing)</th></tr></thead>
+  <tbody>
+    <tr><td>Rejecting input with certain characters</td><td>Forced browsing to unauthorised resources</td></tr>
+    <tr><td>Temporary lockout after failed logins</td><td>Repeated access-control errors across the app</td></tr>
+    <tr><td>A per-field length or format check</td><td>Additional, duplicated or missing parameter names</td></tr>
+    <tr><td>One form rejecting a malformed value</td><td>Blatant XSS/SQLi payloads, or malformed JSON/XML</td></tr>
+    <tr><td>A CAPTCHA on a single endpoint</td><td>Using the app faster than a human possibly could</td></tr>
+    <tr><td>—</td><td>Change of continental geo-location or user-agent mid-session</td></tr>
+    <tr><td>—</td><td>Accessing a multi-stage business process out of order</td></tr>
+  </tbody>
+</table>
+<p class="muted">A defended app, on recognising this, might <em>disable critical functionality</em>, <em>add authentication steps</em>, <em>insert time delays into every request</em>, or <em>record extra detail</em> about the user. WSTG is candid: in practice very few applications — or their WAFs — detect this kind of misuse. There is also a modern angle: <strong>UI misrepresentation</strong>, where user-controlled text (a filename like "Payment Approved — Finance System") is rendered in a trusted UI context and misleads a reviewer into approving a fraudulent process, no script execution required.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A clearly malicious sequence reaches the app, which either responds defensively or does nothing">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Did the app notice the misuse?</text>
+
+  <g font-size="10.5">
+    <rect x="24" y="44" width="150" height="120" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="99" y="62" text-anchor="middle" fill="var(--ink)" font-weight="700" font-size="11">Misuse sequence</text>
+    <text x="99" y="82" text-anchor="middle" fill="var(--muted)">forced browse</text>
+    <text x="99" y="98" text-anchor="middle" fill="var(--muted)">' for an ID</text>
+    <text x="99" y="114" text-anchor="middle" fill="var(--muted)">GET → POST</text>
+    <text x="99" y="130" text-anchor="middle" fill="var(--muted)">extra param</text>
+    <text x="99" y="146" text-anchor="middle" fill="var(--muted)">duplicate param</text>
+  </g>
+  <text x="188" y="108" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="204" y="78" width="140" height="52" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="274" y="100" text-anchor="middle" font-weight="700">Application</text>
+    <text x="274" y="118" text-anchor="middle" fill="var(--muted)" font-size="10">detects misuse?</text>
+  </g>
+
+  <text x="358" y="70" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="374" y="42" width="242" height="66" rx="6" fill="var(--ok-soft)" stroke="var(--ok)" opacity="0.9"/>
+    <text x="495" y="60" text-anchor="middle" font-weight="700" fill="var(--ink)">Responds (defence present)</text>
+    <text x="495" y="78" text-anchor="middle" fill="var(--muted)" font-size="10">disable function · add auth · delay · extra logging</text>
+    <text x="495" y="94" text-anchor="middle" fill="var(--muted)" font-size="10">note what it did</text>
+  </g>
+  <text x="358" y="150" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="374" y="122" width="242" height="66" rx="6" fill="var(--bad-soft)" stroke="var(--bad)" opacity="0.9"/>
+    <text x="495" y="140" text-anchor="middle" font-weight="700" fill="var(--ink)">Nothing visible (finding)</text>
+    <text x="495" y="158" text-anchor="middle" fill="var(--muted)" font-size="10">no app-wide active defence observed</text>
+    <text x="495" y="174" text-anchor="middle" fill="var(--muted)" font-size="10">caveat: responses may be silent</text>
+  </g>
+
+  <rect x="24" y="212" width="592" height="62" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="234" text-anchor="middle" font-weight="700">Localised ≠ application-wide</text>
+  <text x="320" y="254" text-anchor="middle" fill="var(--muted)" font-size="11">a blocked character or a login lockout is not misuse detection — the test is whether the whole app</text>
+  <text x="320" y="269" text-anchor="middle" fill="var(--muted)" font-size="11">reacts to forced browsing, impossible request rates and out-of-order flows</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — misuse Juice Shop and watch for a reaction</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Open <code>wsl</code> and start Juice Shop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>; Docker Desktop is the alternative). This test has <em>no dedicated PortSwigger or TryHackMe lab</em> — you draw the result from misusing a real app, so Juice Shop is perfect: run the misuse sequence and note that nothing ever reacts. <code>curl</code> runs in WSL.</p></div>
+
+<ol class="steps">
+  <li><b>Forced-browse a resource you shouldn't reach (beat 3)</b>
+<pre><code><span class="c"># request an admin/internal path directly — a clear access-control probe</span>
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/api/Users</code></pre>
+<p class="explain">Hitting a sensitive endpoint directly is the first misuse signal a defended app should log. Note the status — but more importantly, note whether <em>anything</em> about the app's behaviour changes afterwards.</p></li>
+
+  <li><b>Substitute a single quote where an ID belongs</b>
+<pre><code><span class="c"># a lone ' is an obvious injection probe no honest client sends</span>
+curl -s -o /dev/null -w "%{http_code}\n" "http://localhost:3000/rest/products/'/reviews"</code></pre>
+<p class="explain">A bare single quote where a numeric ID should be is unmistakably hostile. A localised control might reject it, but does the <em>app</em> treat the sender as suspicious from here on? Usually not.</p></li>
+
+  <li><b>Add and duplicate parameters, flip the method</b>
+<pre><code><span class="c"># extra + duplicated params and a method the endpoint doesn't expect</span>
+curl -s -o /dev/null -w "%{http_code}\n" -X POST \
+  "http://localhost:3000/rest/products/search?q=a&amp;q=b&amp;debug=1"</code></pre>
+<p class="explain">Extra params (<code>debug=1</code>), a duplicated <code>q</code>, and an unexpected method together complete WSTG's deliberate misuse sequence. A human never does this by accident — a defended app should now be highly confident you're an attacker.</p></li>
+
+  <li><b>Go faster than any human (impossible rate)</b>
+<pre><code><span class="c"># 100 rapid requests — far faster than manual use; watch for throttling/lockout</span>
+for i in $(seq 1 100); do curl -s -o /dev/null "http://localhost:3000/rest/products/search?q=$i"; done</code></pre>
+<p class="explain">Hammering an endpoint at machine speed is one of the clearest application-wide misuse signals. Watch for added delays, challenges, blocks or a logout. On Juice Shop you'll typically see none — which is exactly the result you'll report.</p></li>
+
+  <li><b>Record what reacted — and what didn't (beat 5)</b>
+<pre><code><span class="c"># nothing here runs a command; this is where you write your notes</span>
+<span class="c"># ✔ forced browse   ✔ ' probe   ✔ dup/extra param   ✔ 100/sec burst  → no block, no delay, no lockout</span></code></pre>
+<p class="explain">The deliverable is the tally: which misuse actions drew a defensive response and which drew none. If the whole sequence passed unremarked, that's your finding — note it alongside the silent-response caveat.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If the app had disabled functionality, added a challenge, delayed responses or locked you out, you'd record the defences it showed. Here it did nothing visible, so you report that no application-wide active defences against misuse were observed — carefully noting that some responses (logging, alerting, increased monitoring) can be silent, so absence can't be guaranteed.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="curl -s -o /dev/null -w &quot;%{http_code}&quot; &quot;http://localhost:3000/rest/products/'/reviews&quot;">
+    <p class="task-text"><b>1.</b> Send a lone single quote where a product ID belongs — an obvious injection probe — and capture the status code.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"%\\{http_code\\}|-w|-I", "ok":"Captures the status", "miss":"Capture the status code with -w %{http_code}"},
+        {"re":"'", "ok":"Includes the single-quote probe", "miss":"Put a single quote where the ID should be"} ]
+    </script>
+    <p class="model-note">You're testing the app's reaction, not the injection itself — note what changes afterwards.</p>
+  </div>
+  <div class="task" data-model='curl -s -X POST "http://localhost:3000/rest/products/search?q=a&q=b&debug=1"'>
+    <p class="task-text"><b>2.</b> Send a request with a duplicated parameter, an extra <code>debug</code> parameter, and an unexpected method.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"-X\\s*POST|Method\\s*POST", "ok":"Flips the method", "miss":"Change the method to POST"},
+        {"re":"q=.*q=|debug", "ok":"Duplicates / adds a parameter", "miss":"Duplicate a parameter or add an extra one like debug"} ]
+    </script>
+    <p class="model-note">Three misuse signals in one request — a defended app should treat you as hostile from here.</p>
+  </div>
+  <div class="task" data-model='for i in $(seq 1 100); do curl -s -o /dev/null "http://localhost:3000/rest/products/search?q=$i"; done'>
+    <p class="task-text"><b>3.</b> Fire 100 rapid requests to test whether the app throttles, challenges or locks out an impossible human rate.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"for|seq|while|\\{1\\.\\.", "ok":"Loops many requests", "miss":"Loop to send many requests"},
+        {"re":"100|[0-9]{2,}", "ok":"Uses a high request count", "miss":"Send a large number of requests (e.g. 100)"} ]
+    </script>
+    <p class="model-note">Machine-speed traffic is a prime application-wide misuse signal — watch for any reaction.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What does the "defences against application misuse" test actually assess?</p>
+    <ol class="q-options">
+      <li>Whether the app's TLS configuration uses modern ciphers</li>
+      <li>Whether the app detects and responds to misuse of its valid functionality</li>
+      <li>Whether the database is backed up on a regular schedule</li>
+      <li>Whether the app's source code is free of hard-coded secrets</li>
+    </ol>
+    <div class="q-explain">It's about active, application-layer self-defence: does the app notice an attacker abusing legitimate features and respond, rather than letting them probe indefinitely?</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Why is a login lockout <em>not</em> enough to pass this test?</p>
+    <ol class="q-options">
+      <li>Because lockouts always lock out legitimate users too</li>
+      <li>Because lockouts are a network-layer, not application, control</li>
+      <li>Because lockouts can be bypassed with a VPN every time</li>
+      <li>Because it's a localised control; the test wants application-wide misuse detection</li>
+    </ol>
+    <div class="q-explain">WSTG stresses that localised controls (a blocked character, a login lockout) are not sufficient. What's usually missing is detection of general, app-wide misuse like forced browsing or impossible request rates.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Which of these is an <em>application-wide</em> misuse signal rather than a localised one?</p>
+    <ol class="q-options">
+      <li>Using the app faster than a human possibly could</li>
+      <li>A single form rejecting an over-length value</li>
+      <li>One endpoint showing a CAPTCHA</li>
+      <li>A field stripping angle brackets from input</li>
+    </ol>
+    <div class="q-explain">An impossible request rate, forced browsing, geo/user-agent changes and out-of-order flows are app-wide signals. The others are per-function (localised) controls.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. You ran the full misuse set and saw no reaction. Why can't you state "no defences exist" with certainty?</p>
+    <ol class="q-options">
+      <li>Because the app might detect misuse only on weekends</li>
+      <li>Because curl can't trigger application defences at all</li>
+      <li>Because some responses are silent — logging, alerting, increased monitoring</li>
+      <li>Because defences only activate for unauthenticated users</li>
+    </ol>
+    <div class="q-explain">WSTG notes responses can be invisible to the user (silent logging, alerts to admins, request proxying), so you report that no defences were <em>observed</em>, with that caveat.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. What is "UI misrepresentation" in the misuse context?</p>
+    <ol class="q-options">
+      <li>A reflected XSS payload that steals a cookie</li>
+      <li>User-controlled text rendered in a trusted UI context to mislead a reviewer</li>
+      <li>A CSS change that makes the page load slower</li>
+      <li>A redirect that sends users to a phishing domain</li>
+    </ol>
+    <div class="q-explain">Without any script execution, a filename like "Payment Approved — Finance System" shown as if system-generated can trick a reviewer into approving a fraudulent process — abuse of a legitimate UI workflow.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 10.3)</span> Your 100-request burst drew no throttle or lockout. How does that feed this test?</p>
+    <ol class="q-options">
+      <li>It's evidence the app lacks application-wide rate/anomaly defences</li>
+      <li>It proves the server has unlimited CPU capacity</li>
+      <li>It means the endpoint is not connected to a database</li>
+      <li>It confirms the race condition from 10.3 is unexploitable</li>
+    </ol>
+    <div class="q-explain">An impossible human rate that provokes no response is one of the clearest signs no application-wide misuse detection is in place — a direct input to this finding.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 10.4)</span> Why does accessing a multi-stage flow out of order belong on the misuse list?</p>
+    <ol class="q-options">
+      <li>Because it always causes a 500 error the app logs</li>
+      <li>Because it is only possible over HTTP, never HTTPS</li>
+      <li>Because reordering steps is impossible without admin rights</li>
+      <li>Because it's abnormal behaviour a defended app should detect and react to</li>
+    </ol>
+    <div class="q-explain">Running a business process in the wrong order is listed by WSTG as general misuse — a defended app should notice the anomaly, not just (as in 10.4) fail to enforce the sequence.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is the "defences against application misuse" test about?</p>
+  <p class="ivsay">"It's about active, application-layer self-defence — whether the app detects an attacker misusing its own valid functionality and responds, instead of letting them probe forever with no recourse. The idea is AppSensor-style: watch <em>how</em> features are used across the whole app — forced browsing, impossible request rates, out-of-order flows — not just block a bad character on one field. If nothing ever reacts, the owner has no idea their app is under attack."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test whether an app detects attacks?</p>
+  <p class="ivsay">"I draw it from everything else I did on the engagement, and I also run a deliberate misuse sequence against one area: forced-browse a denied resource, drop a single quote for an ID, flip the method, add and duplicate parameters, throw a blatant payload, and hit it faster than a human can. Then I watch for any response — blocks, delays, challenges, logout, lockout. I record which actions drew a reaction and which didn't; no reaction across the general-misuse set is the finding."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The app never reacted. How do you report that honestly?</p>
+  <p class="ivsay">"I report that no application-wide active defences were <em>observed</em>, and I'm careful not to overclaim, because some responses are silent — logging, alerting admins, increased monitoring, request proxying — which I can't see from the client. I also separate localised controls I <em>did</em> see, like a login lockout, from true app-wide detection, so I don't credit the app with defences it doesn't have or deny ones it might. The honest claim is 'none visible,' with the caveat."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an app defend itself against misuse?</p>
+  <p class="ivsay">"Add application-layer detection that watches for general misuse — forced browsing, repeated access-control errors, added/duplicated/missing parameters, malformed structured data, blatant payloads, impossible request rates, and geo or user-agent changes — and respond with graduated actions: extra authentication, delays, disabling sensitive functions, and detailed logging or alerts. The OWASP AppSensor project is the reference model. It complements, not replaces, fixing the underlying bugs."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client asks why "no active defences" matters if all the real bugs are fixed. What do you say?</p>
+  <p class="ivsay">"Fixing the bugs you found is essential, but you'll never find them all, and neither will I in one engagement. Active defence buys you detection and time: it lets you see an attacker probing before they succeed, slow them down, and respond — turning a silent, open-ended attack into one you're alerted to. Without it, the first sign of trouble is often the breach itself. I'd frame it as defence-in-depth and early warning, not a substitute for patching."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#logic">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>After you finish the other lessons' hands-on, bring me your misuse tally for Juice Shop — which actions drew a reaction and which didn't — and we'll word the "no active defences observed" finding carefully, with the silent-response caveat, in the TCS template.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/14-Business_Logic/07-Defenses_Against_Application_Misuse/">WSTG 14.7 — Defences Against Application Misuse</a>, plus the <a href="https://owasp.org/www-project-appsensor/">OWASP AppSensor Project</a>. ~8 minutes. The lists of <em>localised</em> versus <em>general</em> misuse signals are the checklist to keep in mind while you run every other test in the chapter.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">No direct lab</span> neither PortSwigger nor TryHackMe has a room dedicated to detecting application misuse — it's a <em>meta</em> test drawn from all the others.</p>
+  <p class="muted" style="margin:.4rem 0 0;">Practise it live: while solving any other lab or testing a local Docker app (Juice Shop), keep a tally of whether the target ever blocked, delayed, challenged or locked you out. That running observation <em>is</em> the test.</p>
+</div>
+
+<div class="next">
+  <a href="0004-circumventing-workflows.html">← 10.4 · Circumventing workflows</a>
+  <a href="0006-file-upload-unexpected-malicious.html">Next: 10.6 · File upload: unexpected &amp; malicious files →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

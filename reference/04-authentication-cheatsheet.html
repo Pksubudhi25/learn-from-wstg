@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 4 · Authentication — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/04-authentication/index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · WSTG-ATHN-01 → 13</p>
+<h1>Authentication — cheat sheet</h1>
+<p class="subtitle">All ten lessons on one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The authentication-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>is there any way to be, or be recovered as, a user I'm not — guessing, skipping, or going around the control?</b></p>
+<pre><code><span class="c"># 1. Default / weak creds + lockout (8.1/8.2) — try the obvious, then measure the counter</span>
+curl.exe -s -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{email:admin@juice-sh.op,password:admin123}"
+ffuf -w pw.txt -X POST -H "Content-Type: application/json" -d "{email:admin@juice-sh.op,password:FUZZ}" -u .../login -fr "Invalid email or password"
+
+<span class="c"># 2. Bypass the schema (8.3) — forced browse, param tamper, SQLi login bypass</span>
+curl.exe -s -i .../login --data "{email:admin@juice-sh.op'--,password:x}"   <span class="c"># comment out the password check</span>
+
+<span class="c"># 3. Remember-me / cache (8.4/8.5) — decode the token, check no-store</span>
+echo "&lt;cookie&gt;" | base64 -d          <span class="c"># user:md5(pass)? crack offline</span>
+curl.exe -s -D - -o nul .../whoami -H "Authorization: Bearer T"   <span class="c"># Cache-Control: no-store?</span>
+
+<span class="c"># 4. Password reset (8.8) — token, host-header poison, userid swap</span>
+POST /forgot-password  Host: evil.test   <span class="c"># reset link points at attacker</span>
+
+<span class="c"># 5. MFA (8.10) — finish step 1, skip step 2; brute the OTP</span>
+curl.exe -s -i .../whoami -H "Authorization: Bearer &lt;step1-token&gt;"   <span class="c"># OTP page shown but enforced?</span>
+
+<span class="c"># 6. Federated identity (8.11/8.13) — verify what you trust</span>
+echo "&lt;SAMLResponse&gt;" | base64 -d    <span class="c"># strip sig / wrap / tamper NameID</span>
+python jwt_tool.py &lt;id_token&gt; -T       <span class="c"># mutate iss/aud/exp/nonce — each must reject</span></code></pre>
+<p class="muted"><b>Golden discipline:</b> a weak password accepted, a step you clicked past, a token that decodes, a signature that verifies, a reset link you poisoned — each is <em>nothing</em> until you confirm it: reach the authenticated account and <em>use</em> it as that identity, and capture the request + the session.</p>
+
+<h2><span class="num">02</span>The ten lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr><td><a href="../lessons/04-authentication/0001-default-credentials-lockout.html">4.1</a><br><span class="muted" style="font-weight:400;">ATHN-01/02</span></td>
+      <td>Default credentials &amp; lockout</td>
+      <td>Identify product → look up default creds (CIRT.net, SecLists, DefaultCreds). Try <code>admin</code>/blank/<code>Password1</code>. App-generated = predictable (<code>md5(user)</code>). Lockout: step ladder 3/4/5; <b>per-account vs per-IP</b> (stuffing/spraying beat IP-only); silent Cognito <code>2^(n-5)</code>; client-side lockout; one-time unlock link.</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0002-bypassing-authentication-schema.html">4.2</a><br><span class="muted" style="font-weight:400;">ATHN-03</span></td>
+      <td>Bypassing the authentication schema</td>
+      <td>Forced browse (direct page, read body before redirect). Param tamper (<code>authenticated=yes</code> in URL/form/cookie). Session-ID prediction (linear/partial). SQLi login (<code>admin'-- -</code>, <code>admin'#</code>). PHP loose <code>==</code> (<code>token:true</code>), magic hashes (<code>0e…</code>), same-length password.</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0003-remember-me-browser-cache.html">4.3</a><br><span class="muted" style="font-weight:400;">ATHN-04/05</span></td>
+      <td>Remember-me &amp; browser cache</td>
+      <td>No creds on client (encoded ≠ safe); opaque server-mapped token, expiring, revoked on logout. Decode cookie → <code>user:md5(pass)</code> cracks offline. Token lifetime (never-expiring = permanent). <code>Cache-Control: no-store</code> on sensitive pages; Back-button after logout; mobile UA differs.</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0004-weak-methods-security-questions.html">4.4</a><br><span class="muted" style="font-weight:400;">ATHN-06/07</span></td>
+      <td>Weak methods &amp; security questions</td>
+      <td>Policy: length/complexity, block common (<code>Password1</code>), no username-in-pw, history (5× change trick); <b>NIST/NCSC: no forced expiry</b>. Security Qs: NIST/ASVS say <b>don't use KBA — presence is a finding</b>; guessable/OSINT/brute; case-insensitive match; recovery downgrade (Q replaces MFA/link).</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0005-password-change-reset.html">4.5</a><br><span class="muted" style="font-weight:400;">ATHN-08</span></td>
+      <td>Password change &amp; reset</td>
+      <td>Reset ≥ login, no MFA bypass. Token: CSPRNG ≥128-bit, single-use, expiring, hashed, bound (not <code>md5($email)</code>). <b>Host-header poisoning</b>; <code>userid</code> swap; <code>Referer</code> token leak; SMS 6-digit ~20-bit brute. Change form: current-pw check (CSRF). "Email new/existing password" = reversible storage.</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0006-weaker-alternative-channels.html">4.6</a><br><span class="muted" style="font-weight:400;">ATHN-09</span></td>
+      <td>Weaker alternative channels</td>
+      <td>Same accounts, other doors: <code>m.</code>/<code>api.</code>/<code>staging.</code>, mobile/desktop app, partner SSO, call centre, IVR. Find via subdomain enum (Ch1), site content, proxy logs, search. Build the <b>channel grid</b> (function × channel); weaker/extra cell = finding. Document even out-of-scope.</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0007-multi-factor-authentication.html">4.7</a><br><span class="muted" style="font-weight:400;">ATHN-10</span></td>
+      <td>Multi-factor authentication</td>
+      <td>2 <b>different</b> factors (pw+PIN ≠ MFA). Bypass families: enforcement gap (API/SSO skips), flow bypass (finish step1, force-browse), OTP brute (no lockout / multiple valid codes — wide window kills it), recovery downgrade (backup codes, reset, Q), factor-specific (<code>X-Forwarded-For</code> IP, back-end direct, cert CA). Mgmt: re-auth, CSRF, IDOR.</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0008-saml-authentication.html">4.8</a><br><span class="muted" style="font-weight:400;">ATHN-11</span></td>
+      <td>SAML authentication</td>
+      <td>SP must verify what it trusts. Decode <code>SAMLResponse</code> (SAML Raider). Strip sig / re-sign own cert / signed≠read. <b>XML signature wrapping</b> (move signed, inject fake). <b>Parser differential</b> (ruby-saml 2025); <code>NameID</code> comment trick. Conditions: audience, validity, recipient, <b>replay</b>, issuer, <code>InResponseTo</code>.</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0009-passkeys-webauthn.html">4.9</a><br><span class="muted" style="font-weight:400;">ATHN-12</span></td>
+      <td>Passkeys &amp; WebAuthn</td>
+      <td>Crypto sound → test RP checks + detours. Virtual authenticator (DevTools). Challenge single-use (replay); origin/RP-ID (for login, signed — use signed cross-origin resp); credential↔account / <code>userHandle</code> swap; counter (zero/zero normal). <b>Recovery/fallback</b> ≥ passkey; mgmt IDOR; <code>excludeCredentials</code> server-side.</td></tr>
+    <tr><td><a href="../lessons/04-authentication/0010-openid-connect-relying-party.html">4.10</a><br><span class="muted" style="font-weight:400;">ATHN-13</span></td>
+      <td>OpenID Connect relying party</td>
+      <td>OIDC = authn on OAuth. ID-token matrix: wrong <code>iss</code>/<code>aud</code>, expired <code>exp</code>, replayed/missing <code>nonce</code>, substituted token → reject. Key on <b><code>(iss, sub)</code> not email</b>. Issuer exact-match + pin; OP mix-up; confused-deputy linking (bind to UA/session). Step-up: <code>acr</code>/<code>amr</code>/<code>auth_time</code>. (<code>alg=none</code>/sig = JWT, Ch6.)</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every vuln</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every authentication test, in every chapter</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>What are you actually looking for — a guessable/skippable/recoverable path to an identity you shouldn't hold?</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Login, change &amp; reset forms; every channel/API; the OTP step; the token (cookie/JWT/SAML/ID-token); the recovery and credential-management flows.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Try the obvious weak credential, or capture the baseline failure / the ceremony, then probe one check (strip sig, skip OTP, wrong <code>iss</code>).</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Brute/ spray; forced browse &amp; param tamper; host-header poison &amp; <code>userid</code> swap; OTP brute &amp; recovery downgrade; signature wrapping / claim matrix; find the weaker channel.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Reach the account and act as that identity. Capture the request that did it + the authenticated session. A rejection of a signed-value edit only proves the signature is checked.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Silent/scaling lockout; client-side lockout; opaque random token; pw+PIN ≠ MFA; zero/zero counter; IdP-initiated SAML; <code>alg=none</code> is a JWT finding; <code>iat</code>/<code>nbf</code> optional in OIDC.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>No default/weak creds; lockout per-account; schema enforced server-side; no creds on client + <code>no-store</code>; strong policy, no KBA; reset strong/bound; consistent across channels; MFA enforced everywhere; SAML/WebAuthn/OIDC verify &amp; bind everything.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Default creds / schema bypass / SSO flaw = unauthenticated takeover (often admin). Weak lockout/policy = mass takeover via spraying &amp; stuffing. Weak reset/MFA/recovery = targeted takeover around the strong control.</div></div>
+</div>
+
+<h2><span class="num">04</span>Bypass patterns <span class="muted" style="font-weight:400;font-size:.8em;">— at a glance</span></h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>Brute vs stuff vs spray</b></td><td>1 user × many pw · many user:pw pairs · many users × 1 pw</td>
+        <td><b>Lockout fix</b></td><td>count per <b>account</b>, not per IP</td></tr>
+    <tr><td><b>Schema bypass</b></td><td>force-browse · <code>auth=yes</code> · session guess · <code>admin'-- -</code> · <code>==</code></td>
+        <td><b>Reset attacks</b></td><td>weak token · Host poison · <code>userid</code> swap · Referer leak · replay</td></tr>
+    <tr><td><b>MFA bypass</b></td><td>enforcement gap · flow skip · OTP brute · recovery · XFF/back-end</td>
+        <td><b>OTP brute</b></td><td>multiple valid codes = far higher hit rate</td></tr>
+    <tr><td><b>SAML</b></td><td>strip sig · signed≠read · wrapping · parser diff · bad conditions</td>
+        <td><b>OIDC</b></td><td>wrong <code>iss</code>/<code>aud</code>/<code>exp</code>/<code>nonce</code> · email-keyed merge · link CSRF</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical command</th></tr></thead>
+  <tbody>
+    <tr><td>curl.exe</td><td>login / tamper / probe / dump headers</td><td><code>curl.exe -s -D - .../login --data "{…}"</code></td></tr>
+    <tr><td>ffuf</td><td>brute passwords, filter the failure</td><td><code>ffuf -w pw.txt -d "{…FUZZ}" -u URL -fr "Invalid"</code></td></tr>
+    <tr><td>hydra</td><td>login brute (OSCP muscle memory)</td><td><code>hydra -l user -P pw.txt host http-post-form "…^PASS^…:fail"</code></td></tr>
+    <tr><td>Burp Intruder</td><td>OTP / credential / cookie brute</td><td>mark field, numbers payload, watch length</td></tr>
+    <tr><td>hashcat / john</td><td>crack a cookie / token hash offline</td><td><code>hashcat -m 0 hash.txt rockyou.txt</code></td></tr>
+    <tr><td>SAML Raider</td><td>decode / strip / wrap / re-sign SAML</td><td>Burp extension — edit the assertion, resend</td></tr>
+    <tr><td>DevTools WebAuthn</td><td>virtual authenticator, repeatable ceremony</td><td>Enable virtual authenticator → add (ctap2)</td></tr>
+    <tr><td>jwt_tool</td><td>decode / tamper ID tokens &amp; JWTs</td><td><code>python jwt_tool.py &lt;id_token&gt; -T</code></td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>Try the obvious credential first</b> — a default or <code>admin123</code> is often one request to full compromise (4.1).</li>
+  <li><b>Count failures per account, not per IP</b> — IP-only lockout falls to distributed stuffing and spraying (4.1).</li>
+  <li><b>A redirect is not enforcement</b> — read the body; if the protected content returns, the check was cosmetic (4.2).</li>
+  <li><b>Nothing identity-bearing on the client</b> — encoded ≠ safe; a <code>user:hash</code> cookie cracks offline, free of lockout (4.3).</li>
+  <li><b>Report the presence of security questions</b> — NIST/ASVS say don't use KBA; and don't flag missing password expiry (4.4).</li>
+  <li><b>Recovery must be ≥ the login</b> — a weak reset, backup code, or security question becomes the real attack surface (4.5, 4.7).</li>
+  <li><b>Build the channel grid</b> — the same accounts via a weaker <code>m.</code>/API/call-centre door is a finding, even out of scope (4.6).</li>
+  <li><b>MFA is only as strong as its least-protected path</b> — one login method or API that skips it defeats the whole control (4.7).</li>
+  <li><b>Verify what you trust, read only what you verified</b> — SAML signature coverage, WebAuthn origin, OIDC claims (4.8, 4.9, 4.10).</li>
+  <li><b>Key federated accounts on <code>(iss, sub)</code>, never email</b> — an email claim isn't proof of ownership (4.4, 4.10).</li>
+  <li><b>Confirm the takeover, don't claim the tamper</b> — reach the account and act as that identity before you write it up (all).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/04-authentication/0010-openid-connect-relying-party.html">← 4.10 · OpenID Connect relying party</a>
+  <span class="muted">Chapter 4 complete · Next: Chapter 5 · Authorization</span>
+</div>
+
+</main>
+</body>
+</html>

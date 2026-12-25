@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11.1 · WSTG-CLNT-01/02 · DOM-based XSS &amp; JavaScript execution</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 11 · Client-side</a>
+  <span>›</span><span>Lesson 11.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 11 · Client-side · Lesson 11.1 · WSTG-CLNT-01 + 02</p>
+<h1>DOM-based XSS &amp; JavaScript execution</h1>
+<p class="subtitle">The payload never touches the server — the bug is in the browser's own JavaScript.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> trace a DOM source to a dangerous sink, prove execution, and tell a real DOM XSS from a reflection the server already handled</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/15-Client-side/01-Cross_Site_Scripting/">WSTG 15.1</a> + <a href="https://wstg.owasp.org/latest/15-Client-side/01.3-DOM-based_Cross_Site_Scripting/">15.1.3</a> + <a href="https://wstg.owasp.org/latest/15-Client-side/01.4-Self_DOM_Based_Cross_Site_Scripting/">15.1.4</a> + <a href="https://wstg.owasp.org/latest/15-Client-side/02-JavaScript_Execution/">15.2</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> modern targets are SPAs — Angular, React, Vue — so the server reflects almost nothing, yet the front end takes the URL, <code>postMessage</code> and storage and writes them straight into the page. DOM XSS is where the high-severity client-side findings now live, and a scanner that only diffs server responses walks right past them.
+  <strong>Interviews:</strong> "What's the difference between reflected and DOM-based XSS, and how do you test for DOM XSS?" is the standard client-side opener. The <em>source → sink</em> model is the answer they're listening for.
+  <strong>OSCP / engagements:</strong> an XSS that steals an admin's JWT or session is often the pivot from a low-privilege account to the admin panel — the first real foothold inside the app.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (7.2 &amp; 1.7)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In the Injection chapter you tested <strong>reflected</strong> XSS: the payload went to the server and came back in the response. Where does a <em>DOM-based</em> payload get processed instead?</li>
+    <li>You fingerprinted Juice Shop as an Angular SPA on Node/Express (1.7). Why does that make server-side XSS detection unreliable here?</li>
+    <li>What is a "sink" in programming, and why is finding sinks the first move for this bug?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Entirely in the browser — client-side JavaScript reads a <em>source</em> (the URL, <code>location.hash</code>, <code>postMessage</code>…) and writes it to a dangerous <em>sink</em> without the server seeing the payload. 2. An Angular app ships one <code>main.js</code> bundle and renders client-side, so a tool that only diffs the server response sees nothing — the execution happens after the response. 3. A sink is a function or property that <em>receives</em> data and acts on it (<code>innerHTML</code>, <code>eval</code>, <code>document.write</code>); it's where injected data becomes code, so you identify sinks first, then find which sources reach them.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: data flows from a source to a sink, in the browser</h2>
+<p>Reflected and stored XSS (covered in the Injection chapter) describe <em>where the payload comes from</em> — the request, or the database. <strong>DOM-based XSS describes where it is inserted</strong>: client-side JavaScript takes attacker-controlled data from a <em>source</em> and passes it to a <em>sink</em>, and the server may never include the payload in its response at all. <a href="https://wstg.owasp.org/latest/15-Client-side/01.3-DOM-based_Cross_Site_Scripting/">WSTG 15.1.3</a> puts it plainly: DOM XSS is the result of active browser-side content obtaining user input through a source and using it in a sink, leading to code execution. Because nothing distinctive crosses the wire, <a href="https://wstg.owasp.org/latest/15-Client-side/01.3-DOM-based_Cross_Site_Scripting/">the general server-side XSS filters and detection techniques are impotent against it</a>. <strong>JavaScript Execution</strong> (15.2) is the same family — injecting code that the app runs, for example through a sink like <code>eval()</code> — and <strong>Self DOM XSS</strong> (15.1.4) is the special case where the victim has to paste the payload themselves, so it only matters with social engineering. The recurring question for the whole chapter: <em>can I get my data treated as code in someone else's browser?</em></p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test for DOM-based XSS &amp; JavaScript execution — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify the DOM sinks the application writes to and the sources an attacker controls, then build a payload for each sink type and prove it executes script in the victim's browser context.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Sources are attacker-controlled inputs read by JavaScript: <code>location</code> (<code>.href</code>, <code>.search</code>, <code>.hash</code>), <code>document.URL</code>, <code>document.referrer</code>, <code>window.name</code>, <code>postMessage</code> data, and values read back from <code>localStorage</code> or an API. Sinks are what turn data into markup or code: <code>innerHTML</code>, <code>outerHTML</code>, <code>document.write</code>, <code>eval</code>, <code>setTimeout</code>/<code>setInterval</code> with a string, <code>Function()</code>, jQuery <code>$()</code>/<code>.html()</code>, and framework escapes such as Angular <code>bypassSecurityTrustHtml</code> or React <code>dangerouslySetInnerHTML</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Drop a unique canary into every source and watch where it lands. Put a marker such as <code>clnt1ZZ</code> in the fragment and the query, then search the live DOM for it; where it appears inside markup rather than as text, a sink is in play. <em>DOM Invader</em> (Burp's browser) automates exactly this — it seeds a canary into the sources and reports which sinks it reaches.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Read the client code top-down for sources and sinks — WSTG recommends top-down because huge libraries make bottom-up analysis impractical. Set a DevTools breakpoint on the sink and follow the value back to its source. Then tailor the payload to the context: <code>&lt;img src=x onerror=alert()&gt;</code> for an HTML sink, <code>'-alert()-'</code> or <code>javascript:</code> for a string/URL sink, a sandbox-escape for a template sink. Try other sources — <code>window.name</code>, <code>postMessage</code>, stored values — not just the URL.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Make the script actually run in the target's origin — an <code>alert(document.domain)</code> that fires on the victim site, not a payload that only sits in the page as inert text. Capture the URL or message that triggers it and the resulting execution. A Content Security Policy may block the proof of concept; WSTG says to <em>still report the injection</em>, because CSP is defence in depth, not a fix for the flaw.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A reflection the server already HTML-encoded (that's handled, not DOM XSS); a value that reaches a sink but is passed through a sanitizer such as DOMPurify first; a framework that auto-escapes interpolation so your marker renders as text; and <em>Self</em>-XSS, where only the victim can enter the payload into their own field — low severity unless you can chain social engineering.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You enumerated the sinks the app writes to, traced each controllable source into them, and every path is either auto-escaped by the framework, routed through a vetted sanitizer, or uses safe DOM APIs (<code>textContent</code>, <code>setAttribute</code>) — with no sink taking raw source data. Then DOM XSS is not present on the paths you tested; record the sinks you checked and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Script in the user's session can read and act as that user — steal the JWT or session cookie, submit requests on their behalf, deface the page, or harvest credentials with a fake prompt. Against an admin it is often full application compromise, and it needs no server-side bug at all.</div></div>
+</div>
+
+<h2><span class="num">03</span>Sources, sinks, and the two cousins</h2>
+<p>Every DOM XSS is one controllable <strong>source</strong> reaching one dangerous <strong>sink</strong>. Learn the common ones and you can read a bug straight out of the JavaScript:</p>
+<table>
+  <thead><tr><th>Sources (attacker controls)</th><th>Sinks (data becomes code)</th></tr></thead>
+  <tbody>
+    <tr><td><code>location.search</code> · <code>location.hash</code> · <code>location.href</code></td><td><code>element.innerHTML</code> · <code>outerHTML</code></td></tr>
+    <tr><td><code>document.URL</code> · <code>document.documentURI</code></td><td><code>document.write()</code> · <code>document.writeln()</code></td></tr>
+    <tr><td><code>document.referrer</code></td><td><code>eval()</code> · <code>Function()</code> · <code>setTimeout("…")</code></td></tr>
+    <tr><td><code>window.name</code> · <code>postMessage</code> <code>event.data</code></td><td>jQuery <code>$(x)</code> · <code>.html()</code> · <code>.append()</code></td></tr>
+    <tr><td><code>localStorage</code> / API value read back into JS</td><td>Angular <code>bypassSecurityTrustHtml</code> · React <code>dangerouslySetInnerHTML</code></td></tr>
+  </tbody>
+</table>
+<p class="muted">Not every sink needs a <code>&lt;script&gt;</code> tag. The classic DOM example is <code>document.write("Site is at: " + document.location.href)</code> — appending <code>#&lt;script&gt;alert('xss')&lt;/script&gt;</code> to the URL executes in the browser, and the fragment after <code>#</code> is never sent to the server.</p>
+
+<h3>The two cousins: JavaScript Execution and Self-XSS</h3>
+<p><strong>JavaScript Execution (15.2)</strong> is DOM XSS through a code sink rather than a markup sink — for example <code>var cc = eval('(' + location.hash.substr(…) + ')')</code>, where the fragment is parsed as code, or <code>window.location = location.search.substring(1)</code>, which a <code>javascript:</code> URL turns into script execution. <strong>Self DOM XSS (15.1.4)</strong> fires only when the victim pastes the payload into a field themselves — WSTG's example is a "strip HTML" helper that sets <code>innerHTML</code> on the user's own input — so its severity hinges on whether you can convince a user to paste it, with no technical skill required.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Attacker-controlled data flows from a DOM source through client-side JavaScript into a dangerous sink, where it executes">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">DOM XSS: the data flow the server never sees</text>
+
+  <g>
+    <rect x="24" y="48" width="150" height="58" rx="6" fill="none" stroke="var(--accent)" opacity="0.8"/>
+    <text x="99" y="70" text-anchor="middle" font-weight="700">Source</text>
+    <text x="99" y="86" text-anchor="middle" fill="var(--muted)" font-size="10.5">location.hash</text>
+    <text x="99" y="99" text-anchor="middle" fill="var(--muted)" font-size="10.5">#&lt;img onerror=…&gt;</text>
+  </g>
+  <text x="188" y="80" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="202" y="48" width="170" height="58" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="287" y="70" text-anchor="middle" font-weight="700">Client-side JS</text>
+    <text x="287" y="86" text-anchor="middle" fill="var(--muted)" font-size="10.5">reads source,</text>
+    <text x="287" y="99" text-anchor="middle" fill="var(--muted)" font-size="10.5">no validation / encoding</text>
+  </g>
+  <text x="386" y="80" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="400" y="48" width="150" height="58" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="475" y="70" text-anchor="middle" font-weight="700">Sink</text>
+    <text x="475" y="86" text-anchor="middle" fill="var(--muted)" font-size="10.5">el.innerHTML = …</text>
+    <text x="475" y="99" text-anchor="middle" fill="var(--muted)" font-size="10.5">⚡ executes</text>
+  </g>
+
+  <rect x="24" y="140" width="526" height="40" rx="6" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="287" y="156" text-anchor="middle" fill="var(--muted)" font-size="11">The browser does all of this. The payload in the fragment (after #) is never sent to the server,</text>
+  <text x="287" y="171" text-anchor="middle" fill="var(--muted)" font-size="11">so a scanner that diffs server responses sees nothing.</text>
+
+  <g>
+    <rect x="24" y="206" width="250" height="68" rx="6" fill="none" stroke="var(--ok)" opacity="0.7"/>
+    <text x="149" y="226" text-anchor="middle" font-weight="700" fill="var(--ok)">Safe path</text>
+    <text x="149" y="243" text-anchor="middle" fill="var(--muted)" font-size="10.5">textContent / setAttribute,</text>
+    <text x="149" y="257" text-anchor="middle" fill="var(--muted)" font-size="10.5">framework auto-escape,</text>
+    <text x="149" y="271" text-anchor="middle" fill="var(--muted)" font-size="10.5">DOMPurify before the sink</text>
+  </g>
+  <g>
+    <rect x="300" y="206" width="250" height="68" rx="6" fill="none" stroke="var(--bad)" opacity="0.7"/>
+    <text x="425" y="226" text-anchor="middle" font-weight="700" fill="var(--bad)">Confirm, don't assume</text>
+    <text x="425" y="243" text-anchor="middle" fill="var(--muted)" font-size="10.5">a marker reaching a sink is a lead;</text>
+    <text x="425" y="257" text-anchor="middle" fill="var(--muted)" font-size="10.5">the finding is alert(document.domain)</text>
+    <text x="425" y="271" text-anchor="middle" fill="var(--muted)" font-size="10.5">firing in the target's origin</text>
+  </g>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — DOM XSS in Juice Shop's search</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Open <code>wsl</code> and start Juice Shop inside it — your Windows CMD/PowerShell can't run the Linux tooling, and you installed Docker in WSL. Then drive the browser with DevTools open. The search box is Juice Shop's built-in <em>DOM XSS</em> challenge: the search term is rendered as trusted HTML, so a source (the <code>q</code> parameter) reaches an <code>innerHTML</code>-style sink.</p></div>
+
+<ol class="steps">
+  <li><b>Start the target in WSL</b>
+<pre><code><span class="c"># open a WSL shell, then run Juice Shop in Docker (-p maps the port to Windows)</span>
+docker run --rm -p 3000:3000 bkimminich/juice-shop</code></pre>
+<p class="explain">Browse to <code>http://localhost:3000</code> in Windows. <code>--rm</code> throws the container away on exit so you start clean each time; the app is now reachable from your Windows browser even though it runs inside WSL.</p></li>
+
+  <li><b>Baseline the sink with a harmless marker</b>
+<pre><code><span class="c"># use the search box, or hit the route directly</span>
+http://localhost:3000/#/search?q=clnt1ZZ</code></pre>
+<p class="explain">Search for the unique marker <code>clnt1ZZ</code>, then in DevTools press Ctrl+F in the <em>Elements</em> panel and find it. It appears inside the results heading — that tells you the <code>q</code> value is written into the DOM, so a sink is handling it. This is beat 3: seed a canary, see where it lands.</p></li>
+
+  <li><b>Find the sink in the bundle (ties to 1.5)</b>
+<pre><code><span class="c"># pull the SPA bundle and grep for dangerous sinks</span>
+curl.exe -s http://localhost:3000/main.js | Select-String "innerHTML","bypassSecurityTrust","document.write"</code></pre>
+<p class="explain">Recon carries over — the search result is bound with Angular's <code>bypassSecurityTrustHtml</code>, which switches off Angular's built-in escaping for that value. That's the sink: whatever you type in <code>q</code> is trusted as raw HTML.</p></li>
+
+  <li><b>Fire the payload</b>
+<pre><code><span class="c"># an iframe whose src is a javascript: URL — runs when the result renders</span>
+http://localhost:3000/#/search?q=&lt;iframe src="javascript:alert(`xss`)"&gt;</code></pre>
+<p class="explain">A bare <code>&lt;script&gt;</code> set via innerHTML doesn't run, so you pick a tag that executes on insertion — an <code>&lt;iframe&gt;</code> with a <code>javascript:</code> source (or <code>&lt;img src=x onerror=alert(\`xss\`)&gt;</code>). The alert firing on <code>localhost:3000</code> is the proof: your data became code in the app's origin.</p></li>
+
+  <li><b>Confirm it's really in the target's context</b>
+<pre><code><span class="c"># swap the proof for the origin so there's no doubt whose context ran it</span>
+http://localhost:3000/#/search?q=&lt;iframe src="javascript:alert(document.domain)"&gt;</code></pre>
+<p class="explain">Beat 5: <code>document.domain</code> prints <code>localhost</code> (the target), proving the script runs as the site, not in some sandbox. Capture the full URL and the alert — that URL <em>is</em> the exploit a victim would be sent.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You found the sink (<code>bypassSecurityTrustHtml</code>), traced the source (<code>q</code> in the fragment), tailored a payload to that HTML sink, and proved execution in the target origin. That's a confirmed DOM XSS to write up in the TCS template with the trigger URL and the <code>document.domain</code> screenshot. Had every binding used Angular's default escaping or <code>textContent</code>, you'd record "sinks checked, auto-escaped — not vulnerable."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the payload / command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='http://localhost:3000/#/search?q=&lt;iframe src="javascript:alert(`xss`)"&gt;'>
+    <p class="task-text"><b>1.</b> Write the Juice Shop search URL that triggers DOM XSS through the trusted-HTML search sink.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"search\\?q=|q=", "ok":"Targets the search source", "miss":"Put the payload in the q parameter"},
+        {"re":"&lt;iframe|<iframe|onerror", "ok":"Uses an executing tag", "miss":"innerHTML won't run a bare script — use an iframe/javascript: or img onerror"},
+        {"re":"alert", "ok":"Proves execution", "miss":"Call alert() so execution is visible"} ]
+    </script>
+    <p class="model-note">A bare <code>&lt;script&gt;</code> set via innerHTML does not execute; an <code>&lt;img src=x onerror=alert(1)&gt;</code> works too.</p>
+  </div>
+  <div class="task" data-model='http://victim.site/page#&lt;img src=x onerror=alert(document.domain)&gt;'>
+    <p class="task-text"><b>2.</b> For a <code>document.write(location.hash)</code> sink, write a URL that injects an <code>onerror</code> handler via the fragment.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"#", "ok":"Uses the fragment source (never sent to the server)", "miss":"Carry the payload in the # fragment"},
+        {"re":"onerror", "ok":"Event handler fires on insertion", "miss":"Use an onerror handler so it runs without a script tag"},
+        {"re":"alert|document\\.domain", "ok":"Proves execution in context", "miss":"Call alert(document.domain) to prove the origin"} ]
+    </script>
+    <p class="model-note">The fragment (after <code>#</code>) stays in the browser, which is exactly why the server never sees this payload.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/main.js | Select-String "innerHTML","eval","document.write","bypassSecurityTrust"'>
+    <p class="task-text"><b>3.</b> Write a command that pulls the SPA bundle and searches it for dangerous DOM sinks.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Fetches the bundle", "miss":"Use curl.exe to pull the JS"},
+        {"re":"\\.js", "ok":"Targets a JavaScript file", "miss":"Point it at the .js bundle (e.g. main.js)"},
+        {"re":"innerHTML|eval|document\\.write|bypassSecurityTrust", "ok":"Greps for sinks", "miss":"Search for sink names like innerHTML / eval / document.write"} ]
+    </script>
+    <p class="model-note">In Git Bash use <code>grep -E "innerHTML|eval|document.write"</code> instead of <code>Select-String</code>.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What makes an XSS "DOM-based" rather than reflected or stored?</p>
+    <ol class="q-options">
+      <li>The payload is always stored in a database before it runs</li>
+      <li>Client-side JavaScript takes it from a source and writes it to a sink, often without the server seeing it</li>
+      <li>It can only ever execute inside an iframe element</li>
+      <li>The server returns it with a special content type</li>
+    </ol>
+    <div class="q-explain">Reflected/stored describe where the payload comes from; DOM-based describes where it's inserted — by client JS, from a source into a sink, frequently with no distinctive payload on the wire.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. Which of these is a DOM <em>sink</em> (where data becomes code), not a source?</p>
+    <ol class="q-options">
+      <li><code>document.referrer</code></li>
+      <li><code>location.hash</code></li>
+      <li><code>element.innerHTML</code></li>
+      <li><code>window.name</code></li>
+    </ol>
+    <div class="q-explain">The other three are sources an attacker can influence. <code>innerHTML</code> is a sink: assigning attacker data to it parses that data as HTML.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why does automated scanning often miss DOM-based XSS?</p>
+    <ol class="q-options">
+      <li>The payload can execute entirely in the browser without appearing in the server's response</li>
+      <li>Scanners cannot send URLs containing a <code>#</code> character</li>
+      <li>DOM XSS only affects browsers released before 2015</li>
+      <li>The vulnerability requires valid admin credentials to detect</li>
+    </ol>
+    <div class="q-explain">WSTG notes the payload in a fragment is never sent to the server, so general server-side detection is impotent — you must analyse the client-side code.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. You put <code>&lt;script&gt;alert(1)&lt;/script&gt;</code> into a value assigned to <code>innerHTML</code> and nothing runs. Best next move?</p>
+    <ol class="q-options">
+      <li>Conclude the sink is safe and stop testing it</li>
+      <li>Report it anyway as a confirmed XSS with that payload</li>
+      <li>Switch to testing a completely different application</li>
+      <li>Use a tag that executes on insertion, like <code>&lt;img src=x onerror=alert(1)&gt;</code></li>
+    </ol>
+    <div class="q-explain">HTML parsed via <code>innerHTML</code> won't run a bare <code>&lt;script&gt;</code>; an element with an event handler such as <code>onerror</code> fires when the browser inserts it.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A CSP blocks your <code>alert()</code> proof of concept on a value you proved reaches a sink. What should you do?</p>
+    <ol class="q-options">
+      <li>Mark it a false positive because the CSP stopped execution</li>
+      <li>Report the injection anyway — CSP is defence in depth, not a fix for the flaw</li>
+      <li>Delete the finding and test a different parameter</li>
+      <li>Treat the CSP header itself as the vulnerability</li>
+    </ol>
+    <div class="q-explain">WSTG is explicit: a CSP can limit exploitation but does not fix the underlying flaw, so report the injection even when CSP blocks the PoC.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 7.x)</span> How does Self DOM-based XSS differ from ordinary DOM XSS?</p>
+    <ol class="q-options">
+      <li>It executes on the server rather than the client</li>
+      <li>It cannot use event handlers, only script tags</li>
+      <li>It only triggers when the victim enters the payload themselves, so it needs social engineering</li>
+      <li>It is automatically higher severity than any other XSS</li>
+    </ol>
+    <div class="q-explain">"Self" means the user must paste the payload into their own field; exploitation depends on convincing them to, which caps its severity unless chained.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 1.7)</span> Why is reading <code>main.js</code> the natural first step for DOM XSS on an Angular SPA?</p>
+    <ol class="q-options">
+      <li>The whole front end ships in that bundle, so its sources and sinks are right there to read</li>
+      <li>The bundle contains the server's database password in plaintext</li>
+      <li>Angular refuses to run unless <code>main.js</code> is edited first</li>
+      <li>It is the only file the browser will execute</li>
+    </ol>
+    <div class="q-explain">An SPA renders client-side from its bundle; WSTG recommends top-down code review, and the bundle is where you read the source→sink flows the server never reveals.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is DOM-based XSS, and how is it different from reflected XSS?</p>
+  <p class="ivsay">"Both run attacker script in the victim's browser, but reflected XSS is about the payload travelling through the server and coming back in the response, whereas DOM-based XSS is about where it's inserted: client-side JavaScript reads a source — the URL, <code>location.hash</code>, <code>postMessage</code> — and writes it to a dangerous sink like <code>innerHTML</code> or <code>eval</code>, often without the server ever seeing the payload. That's why it's a source-to-sink problem you find by reading the client code, not by diffing server responses."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an SPA for DOM-based XSS?</p>
+  <p class="ivsay">"I enumerate the sinks the app writes to — <code>innerHTML</code>, <code>document.write</code>, <code>eval</code>, framework escapes like <code>bypassSecurityTrustHtml</code> — then I seed a unique canary into every source I control, the fragment, query, <code>window.name</code>, <code>postMessage</code>, and watch the live DOM for where it lands inside markup. DOM Invader automates that seeding. When a marker reaches a sink I set a breakpoint, confirm the flow, and tailor the payload to the context, then prove it with <code>alert(document.domain)</code> firing in the target's origin."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your marker reaches a sink but the alert doesn't fire. Is there a bug or not?</p>
+  <p class="ivsay">"Maybe — reaching a sink is a lead, not a finding. I check whether the framework auto-escaped it so it rendered as text, whether it went through a sanitizer like DOMPurify, and whether the context needs a different payload — a string-breakout for a JS sink, an <code>onerror</code> tag for an <code>innerHTML</code> sink. If a CSP is what's blocking execution, I still report the injection, because CSP is defence in depth, not the fix. It's only 'not vulnerable' once the data is genuinely escaped or sanitized on every path into that sink."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is DOM XSS fixed, and why does the fix work?</p>
+  <p class="ivsay">"Stop passing untrusted data to code/markup sinks. Use safe DOM APIs — <code>textContent</code> and <code>setAttribute</code> — and let the framework's default escaping do its job instead of overriding it with <code>bypassSecurityTrustHtml</code> or <code>dangerouslySetInnerHTML</code>. Where HTML genuinely has to be accepted, sanitize it with a vetted library like DOMPurify. Add Trusted Types and a CSP as defence in depth. It works because the untrusted value is never interpreted as code — it's inserted as inert text or a cleaned subset."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">An AI chat widget renders the model's Markdown reply as HTML in the browser. What do you test?</p>
+  <p class="ivsay">"That's a live DOM XSS surface — WSTG calls it out now. I check which Markdown/HTML renderer runs client-side and whether its output passes through a sanitizer before reaching a sink like <code>innerHTML</code>. Then I get the model to emit raw HTML or a dangerous link — <code>&lt;img src=x onerror=alert(document.domain)&gt;</code> or <code>[x](javascript:alert(document.domain))</code> — including via indirect prompt injection if it summarises an external page I control, and I test Markdown variants to beat weak filters. If it executes in the app's origin, that's DOM XSS with no stored payload, and I report it with the prompt and the trigger."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#clientside">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–5 against your Juice Shop and paste the trigger URL plus the <code>alert(document.domain)</code> you get. We'll write it up as a finding together, decide its severity, and talk through how a DOM XSS that steals a JWT becomes an account-takeover chain.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/15-Client-side/01-Cross_Site_Scripting/">WSTG 15.1 — Cross Site Scripting (overview)</a>, <a href="https://wstg.owasp.org/latest/15-Client-side/01.3-DOM-based_Cross_Site_Scripting/">15.1.3 — DOM-Based XSS</a>, <a href="https://wstg.owasp.org/latest/15-Client-side/01.4-Self_DOM_Based_Cross_Site_Scripting/">15.1.4 — Self DOM-Based XSS</a> and <a href="https://wstg.owasp.org/latest/15-Client-side/02-JavaScript_Execution/">15.2 — JavaScript Execution</a>. ~15 minutes. The 15.1.3 "Client-Side Rendering of AI-Generated Responses" section is the newest, most engagement-relevant part — read it closely.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/cross-site-scripting/dom-based/lab-document-write-sink">DOM XSS in <code>document.write</code> sink using source <code>location.search</code></a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/cross-site-scripting/dom-based/lab-innerhtml-sink">DOM XSS in <code>innerHTML</code> sink using source <code>location.search</code></a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/dombasedattacks">DOM-Based Attacks</a> <span class="tier tier-P">Premium</span> &nbsp;·&nbsp; <a href="https://tryhackme.com/room/xss">Intro to Cross-site Scripting</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-html-css-injection-client-side-redirects.html">Next: 11.2 · HTML &amp; CSS injection, client-side redirects →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 7 · Injection — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .9rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .8rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print { .no-print { display: none !important; } body { font-size: 10pt; } h2 { page-break-after: avoid; } table, .panel, .method { page-break-inside: avoid; } }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/07-injection/index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · WSTG-INPV / INJT · the biggest chapter</p>
+<h1>Injection — cheat sheet</h1>
+<p class="subtitle">All 18 lessons on one page. The core of OSCP web footholds — print it and keep it close.</p>
+
+<h2><span class="num">01</span>The injection-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through every lesson: <b>does my input cross from data into an interpreter — and can I prove and escalate it?</b></p>
+<pre><code><span class="c"># 1. Map every input: params, headers, cookies, JSON fields, file contents, filenames</span>
+<span class="c"># 2. Send a benign marker that would only change output if it is parsed</span>
+'  &quot;  &lt;b&gt;  ${7*7}  {{7*7}}  `id`  http://127.0.0.1  &amp;lt;!ENTITY  <span class="c"># one family at a time</span>
+<span class="c"># 3. Confirm: an error, a reflected 49, a time delay, a callback hit — not just a 200</span>
+<span class="c"># 4. Escalate to impact: read data, run a command, reach internal hosts, get a shell</span>
+<span class="c"># 5. Stop at proof-of-impact on an authorised target — don&#39;t dump the whole DB</span></code></pre>
+<p class="muted"><b>Golden discipline:</b> a reflected payload, a <code>500</code>, or a weird response is <em>a signal, not a finding</em> — confirm the interpreter actually executed it (out-of-band callback, time delay, exact echoed math) before you call it injection.</p>
+
+<h2><span class="num">02</span>The 18 lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Topic</th><th>The crossing</th></tr></thead>
+  <tbody>
+  <tr><td><a href="../lessons/07-injection/0001-reflected-stored-xss.html">7.1</a></td><td>Reflected and stored XSS</td><td class="muted">Input reflected/stored into HTML runs as script</td></tr>
+  <tr><td><a href="../lessons/07-injection/0002-sql-injection-fundamentals.html">7.2</a></td><td>SQL injection fundamentals</td><td class="muted">Input breaks out of a SQL string into the query</td></tr>
+  <tr><td><a href="../lessons/07-injection/0003-sql-injection-by-database.html">7.3</a></td><td>SQL injection by database</td><td class="muted">Fingerprint the DBMS, then use its exact syntax</td></tr>
+  <tr><td><a href="../lessons/07-injection/0004-nosql-orm-injection.html">7.4</a></td><td>NoSQL and ORM injection</td><td class="muted">Operators/JS reach a NoSQL or ORM query layer</td></tr>
+  <tr><td><a href="../lessons/07-injection/0005-command-injection.html">7.5</a></td><td>Command injection</td><td class="muted">Input reaches a shell; chain with ; | &amp;&amp; $()</td></tr>
+  <tr><td><a href="../lessons/07-injection/0006-code-injection-file-inclusion.html">7.6</a></td><td>Code injection and file inclusion</td><td class="muted">Input names a file/code the server includes or runs</td></tr>
+  <tr><td><a href="../lessons/07-injection/0007-server-side-template-injection.html">7.7</a></td><td>Server-side template injection</td><td class="muted">Input is evaluated by a template engine</td></tr>
+  <tr><td><a href="../lessons/07-injection/0008-server-side-request-forgery.html">7.8</a></td><td>Server-side request forgery</td><td class="muted">Server fetches a URL you control (internal reach)</td></tr>
+  <tr><td><a href="../lessons/07-injection/0009-xml-injection-xxe.html">7.9</a></td><td>XML injection and XXE</td><td class="muted">XML parser resolves your external entity</td></tr>
+  <tr><td><a href="../lessons/07-injection/0010-ldap-xpath-ssi-mail-injection.html">7.10</a></td><td>LDAP, XPath, SSI and mail injection</td><td class="muted">Input reaches an LDAP/XPath/SSI/mail parser</td></tr>
+  <tr><td><a href="../lessons/07-injection/0011-parameter-pollution-mass-assignment.html">7.11</a></td><td>Parameter pollution and mass assignment</td><td class="muted">Duplicate params / extra fields change behaviour</td></tr>
+  <tr><td><a href="../lessons/07-injection/0012-host-header-injection-server-side-redirects.html">7.12</a></td><td>Host header injection and server-side redirects</td><td class="muted">Host header trusted for links, cache, routing</td></tr>
+  <tr><td><a href="../lessons/07-injection/0013-response-splitting-request-smuggling.html">7.13</a></td><td>Response splitting and request smuggling</td><td class="muted">Front/back disagree on request boundaries</td></tr>
+  <tr><td><a href="../lessons/07-injection/0014-insecure-deserialization.html">7.14</a></td><td>Insecure deserialization</td><td class="muted">Serialized object is trusted on the way in</td></tr>
+  <tr><td><a href="../lessons/07-injection/0015-prototype-pollution.html">7.15</a></td><td>Prototype pollution</td><td class="muted">__proto__ pollutes shared object prototype</td></tr>
+  <tr><td><a href="../lessons/07-injection/0016-csv-document-rendering-injection.html">7.16</a></td><td>CSV and document rendering injection</td><td class="muted">Formula/markup runs in the doc that renders it</td></tr>
+  <tr><td><a href="../lessons/07-injection/0017-parser-tricks-unicode-json-differentials.html">7.17</a></td><td>Parser tricks: Unicode and JSON differentials</td><td class="muted">Unicode/JSON parser differentials bypass checks</td></tr>
+  <tr><td><a href="../lessons/07-injection/0018-format-strings-incubated-redos.html">7.18</a></td><td>Format strings, incubated bugs and ReDoS</td><td class="muted">Format string / stored trigger / catastrophic regex</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>Methodology card (applies to every injection)</h2>
+<div class="panel"><p><b>Test objective:</b> does untrusted input reach an interpreter? <b>Where it lives:</b> any field the server parses. <b>First test case:</b> a benign family-specific marker. <b>If no signal, escalate:</b> encodings, context breakouts, blind/out-of-band. <b>Confirm it&#39;s real:</b> OAST callback, time delay, exact echoed computation. <b>False positives:</b> WAF reflections, client-only rendering, errors with no execution. <b>When to stop:</b> proof of impact — don&#39;t exfiltrate everything. <b>Business impact:</b> data theft, RCE, internal pivot, auth bypass.</p></div>
+
+<h2><span class="num">04</span>Payload quick-reference by family</h2>
+<table class="cheat-grid tells">
+  <thead><tr><th>Family</th><th>Confirm marker</th><th>Escalate</th></tr></thead>
+  <tbody>
+  <tr><td>SQLi</td><td><code>'</code> → error; <code>' OR 1=1-- -</code>; <code>' AND SLEEP(5)-- -</code></td><td>UNION select, stacked queries, <code>sqlmap</code>, read files</td></tr>
+  <tr><td>XSS</td><td><code>&lt;b&gt;49&lt;/b&gt;</code> renders; <code>"&gt;&lt;img src=x onerror=...&gt;</code></td><td>steal session, keylog, CSRF-token theft</td></tr>
+  <tr><td>Command</td><td><code>; id</code> · <code>| id</code> · <code>$(id)</code> · <code>`id`</code></td><td>time delay, OAST DNS, reverse shell</td></tr>
+  <tr><td>SSTI</td><td><code>${7*7}</code> / <code>{{7*7}}</code> → 49</td><td>engine-specific RCE gadget chain</td></tr>
+  <tr><td>SSRF</td><td><code>http://127.0.0.1</code>, <code>http://169.254.169.254</code></td><td>cloud metadata, internal services, port scan</td></tr>
+  <tr><td>XXE</td><td><code>&amp;lt;!ENTITY x SYSTEM "file:///etc/passwd"&gt;</code></td><td>file read, SSRF, OOB exfil</td></tr>
+  <tr><td>Deser / Proto</td><td>tampered object; <code>__proto__</code> injected</td><td>RCE gadget, privilege escalation</td></tr>
+  <tr><td>Host / Smuggling</td><td>changed <code>Host</code>; CL.TE / TE.CL desync</td><td>cache poisoning, password-reset hijack, queue requests</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Toolkit</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Use</th></tr></thead>
+  <tbody>
+  <tr><td>Burp Repeater/Intruder</td><td>manual payloads, fuzzing, grep-match reflections</td></tr>
+  <tr><td>sqlmap</td><td>confirm &amp; exploit SQLi once you have a candidate param</td></tr>
+  <tr><td>Burp Collaborator / interactsh</td><td>out-of-band confirmation (blind SSRF/XXE/cmd)</td></tr>
+  <tr><td>ffuf</td><td>parameter &amp; payload fuzzing at scale</td></tr>
+  <tr><td>tplmap / SSTImap</td><td>template-injection detection &amp; exploitation</td></tr>
+  <tr><td>ysoserial / phpggc</td><td>deserialization gadget chains</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ul class="rules">
+  <li>Test <b>one injection family at a time</b> per input — mixed payloads hide which one fired.</li>
+  <li>A reflected payload is a <b>signal</b>; execution (callback, delay, computed echo) is the <b>finding</b>.</li>
+  <li>When a bug is blind, reach for <b>out-of-band</b> (DNS/HTTP callback) before giving up.</li>
+  <li>Always try <b>encodings and context breakouts</b> before concluding an input is safe.</li>
+  <li>SSRF and XXE both reach <b>internal</b> hosts — check cloud metadata endpoints.</li>
+  <li>Stop at <b>proof of impact</b> on authorised scope; never mass-exfiltrate real data.</li>
+  <li>Injection is the <b>core of OSCP web footholds</b> — command injection, SQLi and file inclusion especially.</li>
+</ul>
+
+<nav class="next no-print"><a href="../lessons/07-injection/index.html">← Chapter 7 lessons</a></nav>
+</main></body></html>

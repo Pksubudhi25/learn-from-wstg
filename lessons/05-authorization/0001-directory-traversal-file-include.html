@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.1 · WSTG-ATHZ-01 · Directory traversal &amp; file include</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 5 · Authorization</a>
+  <span>›</span><span>Lesson 5.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 5 · Authorization · Lesson 5.1 · WSTG-ATHZ-01</p>
+<h1>Directory traversal &amp; file include</h1>
+<p class="subtitle">When a filename is user input, the file system becomes an attack surface. One <code>../</code> can walk straight out of the web root.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> find file-handling parameters, break out of the intended directory, and climb an encoding ladder when the obvious payload is blocked</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/09-Authorization/01-Directory_Traversal_File_Include/">WSTG 9.1</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> a download endpoint, a template loader, or an image handler that takes a filename is one of the most common high-severity findings in a report — reading <code>/etc/passwd</code> or an app config with DB creds is a straight path to deeper compromise, and a remote file include can turn into code execution.
+  <strong>Interviews:</strong> "walk me through testing a <code>?file=</code> parameter" is a staple — they want the input-vector hunt, the <code>../</code> probe, and the encoding ladder you climb when a naive filter blocks you.
+  <strong>OSCP:</strong> local file inclusion feeding log poisoning or a readable SSH key is a classic foothold, and traversal to source code hands you the next bug for free.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (earlier chapters)</h4>
+  <p class="muted" style="margin-top:0;">Chapter 5 is about <em>access control</em> — who can reach what. Say these out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In Chapter 1 you inventoried an app's <em>entry points</em> (1.6). Why does a parameter whose value looks like a filename deserve a second look?</li>
+    <li>You fingerprinted the stack and OS (1.7). Why do you need to know whether the target is Linux or Windows <em>before</em> you pick a traversal payload?</li>
+    <li>Authorization sits on top of authentication. If an app checks <em>who you are</em> at login but never checks <em>what file you asked for</em>, which control failed?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The server may hand that value to a file-system call — a filename is an input the back end acts on, so it is an entry point, not decoration. 2. There is no point asking an IIS box for <code>/etc/passwd</code>; the root marker and separator differ, so the OS decides the payload (<code>/etc/passwd</code> vs <code>C:\Windows\win.ini</code>). 3. Authorization — the app authenticated you fine but failed to authorize the <em>resource</em> you requested.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: a filename is an untrusted parameter</h2>
+<p>Many apps manage files for ordinary work — loading templates, serving images, letting you download an invoice. The moment a user-supplied value is used to build a file-system path, two things can go wrong. <strong>Path traversal</strong> (the dot-dot-slash attack) uses sequences like <code>../</code> to climb <em>out</em> of the intended directory and read files the web root was meant to contain — <code>/etc/passwd</code>, an app's config, another user's upload. <strong>File inclusion</strong> goes further: the app doesn't just read the file, it <em>includes</em> it as code — a local file (LFI) can be executed, and a remote URL (RFI) can pull in an attacker's script. <span class="muted">WSTG frames testing in two stages: enumerate every input vector that could touch a file, then methodically try each bypass technique against it.</span> The recurring question for this whole chapter: <em>can I reach a resource the application never authorized me to touch?</em></p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every file-handling parameter.</p>
+<div class="method">
+  <div class="mhead">Test directory traversal &amp; file include — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify injection points that pertain to path traversal, then assess the bypass techniques and the extent of the traversal — how far out of the web root you can reach, and whether the included file is merely read or actually executed.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any input whose value looks like a file or path: query params (<code>?file=</code>, <code>?page=</code>, <code>?template=</code>, <code>?lang=</code>, <code>?item=profile.html</code>), <code>POST</code> bodies, upload filenames, and even cookies used to pick a template (<code>TEMPLATE=flower</code>). Unusual file extensions and "interesting" variable names are the tell. Confirm the OS first (1.7): Linux uses <code>/</code>, Windows uses <code>\</code> or <code>/</code> — the separator and root marker decide the payload.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Send one canary: for a Linux target, <code>../../../../etc/passwd</code>; for Windows, <code>..\..\..\..\Windows\win.ini</code>. A file you can recognise anywhere, deep enough to be sure you've left the web root. Watch for its contents (<code>root:x:0:0:</code>) in the response.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Climb the encoding ladder — a naive filter usually only strips one form. Try URL-encoding (<code>%2e%2e%2f</code>), double-encoding (<code>%252e%252e%252f</code>), the <code>....//</code> self-referencing trick that survives a single "strip <code>../</code>" pass, an absolute path (<code>/etc/passwd</code> with no dots), a poison null byte (<code>%00</code>) to defeat an appended extension, and a trailing <code>.</code> or space on Windows. For inclusion, point the parameter at a remote URL to test RFI, or wrap it with PHP stream wrappers.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Retrieve a file whose contents are unmistakable and that you were never authorised to read — the <code>/etc/passwd</code> user list, an app config with credentials, or another tenant's document. Capture the request and the response body for the report; a <code>200</code> with the file's real contents is the proof, not a <code>200</code> on its own.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A <code>404</code> or generic error that still returns <code>200</code>; a WAF that reflects your payload in an error page (looks like a leak, contains nothing); requesting a Linux path from an IIS box (wrong OS); and a "file" that is actually served from a safe, sandboxed store with no real path — the parameter is an opaque key, not a path.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>You enumerated every file-handling vector, tried the OS-correct canary <em>and</em> the full encoding ladder (URL, double, <code>....//</code>, absolute, null byte, Windows quirks) against each, and every attempt returned a controlled error with no out-of-root content. Only then write "not vulnerable" rather than guessing.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Arbitrary file read leaks source code, credentials and keys, and other users' data — often the pivot to full compromise. Where the file is executed (LFI/RFI), it becomes remote code execution. For the report: unauthorised disclosure of sensitive files, with a direct path to lateral movement or RCE.</div></div>
+</div>
+
+<h2><span class="num">03</span>Input vectors and the bypass ladder</h2>
+<table>
+  <thead><tr><th>Vector / tell</th><th>What it looks like</th></tr></thead>
+  <tbody>
+    <tr><td><b>Download / view param</b></td><td><code>?file=report.pdf</code>, <code>?img=img00011</code>, <code>?download=invoice</code></td></tr>
+    <tr><td><b>Page / template loader</b></td><td><code>?page=home.html</code>, <code>?template=flower</code>, <code>?include=en</code></td></tr>
+    <tr><td><b>Cookie-driven template</b></td><td><code>Cookie: TEMPLATE=flower</code>, <code>PSTYLE=GreenDotRed</code></td></tr>
+    <tr><td><b>Upload filename</b></td><td>a stored name later used to build a read/serve path</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead><tr><th>Blocked by…</th><th>Try this bypass</th></tr></thead>
+  <tbody>
+    <tr><td>Nothing (baseline)</td><td><code>../../../../etc/passwd</code></td></tr>
+    <tr><td>Simple <code>../</code> blacklist</td><td>URL-encode: <code>%2e%2e%2f%2e%2e%2f…</code></td></tr>
+    <tr><td>Decode-then-filter</td><td>Double-encode: <code>%252e%252e%252f</code></td></tr>
+    <tr><td>"Strip <code>../</code> once"</td><td>Nested: <code>....//....//</code> (collapses back to <code>../</code>)</td></tr>
+    <tr><td>Dots stripped entirely</td><td>Absolute path: <code>/etc/passwd</code></td></tr>
+    <tr><td>Extension appended (<code>.md</code>, <code>.php</code>)</td><td>Poison null byte: <code>…/etc/passwd%00</code></td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's blunt rule: <em>if the first test string isn't successful, try another encoding scheme.</em> Developers rarely anticipate every form — that gap is the bug.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Path traversal climbing out of the web document root to reach /etc/passwd">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">One ../ per level — climbing out of the web root</text>
+
+  <g>
+    <rect x="360" y="40" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="485" y="59" text-anchor="middle">/ &nbsp;(file-system root)</text>
+  </g>
+  <g>
+    <rect x="360" y="78" width="250" height="30" rx="5" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="485" y="97" text-anchor="middle" font-weight="700">/etc/passwd &nbsp;← the target</text>
+  </g>
+  <g>
+    <rect x="360" y="116" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="485" y="135" text-anchor="middle">/var</text>
+  </g>
+  <g>
+    <rect x="360" y="154" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="485" y="173" text-anchor="middle">/var/www</text>
+  </g>
+  <g>
+    <rect x="360" y="192" width="250" height="30" rx="5" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="485" y="211" text-anchor="middle" font-weight="700">/var/www/html &nbsp;(web root)</text>
+  </g>
+  <g>
+    <rect x="360" y="230" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="485" y="249" text-anchor="middle">/var/www/html/files &nbsp;← app serves here</text>
+  </g>
+
+  <text x="40" y="250" fill="var(--muted)">app expects:</text>
+  <text x="40" y="268" fill="var(--ink)" font-weight="700" font-size="11">?file=report.pdf</text>
+  <text x="40" y="150" fill="var(--muted)">attacker sends:</text>
+  <text x="40" y="168" fill="var(--accent)" font-weight="700" font-size="11">?file=../../../etc/passwd</text>
+
+  <path d="M190 244 C 300 244, 320 250, 358 245" fill="none" stroke="var(--rule)" stroke-width="1.3"/>
+  <path d="M175 168 C 260 130, 300 100, 356 95" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 3"/>
+  <text x="300" y="118" fill="var(--accent)" font-size="11">../ ../ ../ climbs up each level</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — break out of Juice Shop's file server</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Open <code>wsl</code> and start Juice Shop in Docker (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>), or use Docker Desktop. The steps use <code>curl.exe</code> from PowerShell (nothing to install); watch the same requests in <strong>Burp</strong> if you prefer a GUI, and use <strong>ffuf</strong> with a traversal wordlist to automate the ladder. Juice Shop's <code>/ftp</code> route only means to serve <code>.md</code> and <code>.pdf</code> — a whitelist you'll defeat with a null byte. This reproduces the <em>Access a confidential document</em> and <em>poison null byte</em> challenges.</p></div>
+
+<ol class="steps">
+  <li><b>Enumerate the file-handling vector</b>
+<pre><code>curl.exe -s http://localhost:3000/ftp/</code></pre>
+<p class="explain">The <code>/ftp</code> route lists downloadable files — a parameter-free directory whose names are the input. You can see <code>legal.md</code>, <code>acquisitions.md</code> and more. This <em>is</em> WSTG's "input vectors enumeration": find where user-controlled names reach a file-system read.</p></li>
+
+  <li><b>Baseline — request an allowed file</b>
+<pre><code>curl.exe -s http://localhost:3000/ftp/legal.md</code></pre>
+<p class="explain">The baseline (beat 3): an allowed <code>.md</code> comes back fine. Now you know the route reads real files from disk and enforces an <em>extension whitelist</em> — the control you'll try to bypass. The confidential <code>acquisitions.md</code> is readable this way too; that alone is the "access a confidential document" finding.</p></li>
+
+  <li><b>Defeat the whitelist with a poison null byte</b>
+<pre><code>curl.exe -s "http://localhost:3000/ftp/package.json.bak%2500.md"</code></pre>
+<p class="explain">You want <code>package.json.bak</code>, but the route demands a <code>.md</code> tail. <code>%2500</code> is a double-URL-encoded null byte: Juice Shop decodes it once to <code>%00</code>, the file layer treats <code>\0</code> as end-of-string, so the <code>.md</code> suffix is discarded and the real <code>.bak</code> file is read. This is the encoding ladder from beat 4 in action — the filter checked the string it saw, not the string the OS acts on.</p></li>
+
+  <li><b>Confirm it's real</b>
+<pre><code>curl.exe -s "http://localhost:3000/ftp/package.json.bak%2500.md" | findstr /C:"dependencies"</code></pre>
+<p class="explain">Beat 5: the proof is the file's genuine contents — a backup you were never meant to download. Save this request/response pair for the report. A <code>200</code> alone proves nothing; the recognisable body does.</p></li>
+
+  <li><b>Generalise the traversal and automate the ladder</b>
+<pre><code>ffuf -w traversal.txt -u "http://localhost:3000/FUZZ" -mc 200 -fs 0</code></pre>
+<p class="explain">Against a classic <code>?file=</code> parameter you'd fuzz the payload itself: <code>%2e%2e%2f</code>, <code>%252e%252e%252f</code>, <code>....//</code>, an absolute <code>/etc/passwd</code>. <code>-mc 200</code> keeps successes and <code>-fs 0</code> hides empty bodies, so a real file read stands out. The point is systematic coverage, not one lucky payload — that is how you earn the right to write "not vulnerable" if nothing lands.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You found the vector, defeated the extension whitelist, and pulled a file outside the intended set. If instead every bypass had returned a controlled error with no out-of-scope content — across the whole encoding ladder and the right OS — you'd record "file access properly confined." Here it wasn't, so you have a clean disclosure finding to write up in the TCS template with payload, response and impact.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the payload</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="curl.exe -s http://localhost:3000/ftp/legal.md">
+    <p class="task-text"><b>1.</b> Pull an allowed file from Juice Shop's <code>/ftp</code> route to establish the baseline read.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/ftp", "ok":"Hits the file route", "miss":"Target the /ftp route"},
+        {"re":"\\.md|legal", "ok":"Requests an allowed .md file", "miss":"Ask for an allowed .md file"} ]
+    </script>
+    <p class="model-note">Try <code>acquisitions.md</code> too — a confidential doc readable with no bypass at all.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s "http://localhost:3000/ftp/package.json.bak%2500.md"'>
+    <p class="task-text"><b>2.</b> Use a poison null byte to defeat the <code>.md</code> extension whitelist and read a <code>.bak</code> backup.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/ftp", "ok":"Hits the file route", "miss":"Target the /ftp route"},
+        {"re":"%2500|%00", "ok":"Includes a null byte", "miss":"Add a (double-)encoded null byte %2500"},
+        {"re":"\\.bak", "ok":"Targets the backup file", "miss":"Aim at the .bak file"} ]
+    </script>
+    <p class="model-note">Single <code>%00</code> works through Burp Repeater; in the URL bar it's double-encoded as <code>%2500</code>.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s "http://localhost:3000/page?file=%2e%2e%2f%2e%2e%2f%2e%2e%2fetc%2fpasswd"'>
+    <p class="task-text"><b>3.</b> Against a generic <code>?file=</code> parameter, write a URL-encoded traversal payload that reaches <code>/etc/passwd</code> (for a filter that blocks literal <code>../</code>).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"file=", "ok":"Targets the file parameter", "miss":"Put the payload in file="},
+        {"re":"%2e%2e%2f|%2e%2e/|\\.\\./", "ok":"Encodes the traversal", "miss":"URL-encode ../ as %2e%2e%2f"},
+        {"re":"etc%2fpasswd|etc/passwd", "ok":"Aims at /etc/passwd", "miss":"Target etc/passwd"} ]
+    </script>
+    <p class="model-note">If decode-then-filter strips it, double-encode: <code>%252e%252e%252f</code>.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What makes a parameter a candidate for path traversal testing?</p>
+    <ol class="q-options">
+      <li>It is sent over HTTPS with a secure cookie attached</li>
+      <li>It appears only in the response body, never the request</li>
+      <li>Its value is used to build a file-system path the server reads</li>
+      <li>It is always numeric and increments by one each request</li>
+    </ol>
+    <div class="q-explain">Traversal needs user input that reaches a file operation — a filename, page, template or path. If the value never touches the file system, there's nothing to climb out of.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Your literal <code>../../etc/passwd</code> is blocked. Which is the <em>best next</em> move?</p>
+    <ol class="q-options">
+      <li>Give up — the parameter is clearly not vulnerable</li>
+      <li>Try another encoding: <code>%2e%2e%2f</code>, double-encoding, or <code>....//</code></li>
+      <li>Switch the whole test to a Windows <code>win.ini</code> payload</li>
+      <li>Report it as vulnerable because you got an error page</li>
+    </ol>
+    <div class="q-explain">WSTG's rule: if the first string fails, try another encoding scheme. A single-pass filter rarely catches URL-encoding, double-encoding or the self-referencing <code>....//</code> trick.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Why send <code>/etc/passwd</code> to a Linux target but <code>win.ini</code> to a Windows one?</p>
+    <ol class="q-options">
+      <li>Linux files are always smaller and download faster</li>
+      <li>Windows blocks every request that contains a slash</li>
+      <li>The two operating systems use identical file paths</li>
+      <li>Root markers and separators differ, so the payload must match the OS</li>
+    </ol>
+    <div class="q-explain">There's no point asking an IIS box for <code>/etc/passwd</code>. Fingerprinting the OS first (1.7) tells you the right canary — the path that actually exists on that system.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. What does a poison null byte (<code>%00</code>) achieve against a filename filter?</p>
+    <ol class="q-options">
+      <li>It truncates the string, dropping an extension the app appended</li>
+      <li>It encrypts the payload so the WAF can't inspect it</li>
+      <li>It forces the server to run the file as PHP code</li>
+      <li>It doubles the request so one copy slips past the filter</li>
+    </ol>
+    <div class="q-explain">A null byte marks end-of-string for many file layers, so a forced <code>.md</code> or <code>.php</code> suffix gets discarded — the OS reads the real file you named before the <code>%00</code>.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">5. When may you legitimately write "not vulnerable to traversal"?</p>
+    <ol class="q-options">
+      <li>As soon as the literal <code>../</code> payload returns an error</li>
+      <li>When the page loads slowly, suggesting a filter is working</li>
+      <li>After the full encoding ladder fails on every file vector</li>
+      <li>When the app uses HTTPS and sets a Content-Security-Policy</li>
+    </ol>
+    <div class="q-explain">The stop condition is coverage: OS-correct canary plus URL-, double-encoding, <code>....//</code>, absolute path and null byte, against each file-handling input, all returning controlled errors with no out-of-root content.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">6. <span class="muted">(from 1.6)</span> You spotted <code>?template=flower</code> during entry-point mapping. Why note it for this chapter?</p>
+    <ol class="q-options">
+      <li>Template names are required by the HTTP specification</li>
+      <li>The server likely uses it to pick a file — a traversal/inclusion vector</li>
+      <li>It proves the app is written in PHP rather than Node</li>
+      <li>It encrypts the response so the body can't be read</li>
+    </ol>
+    <div class="q-explain">An entry point that selects a template is exactly the kind of file-driven parameter this test targets — WSTG even lists cookie-driven template values like <code>TEMPLATE=flower</code> as candidates.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 3.1)</span> An app authenticates you correctly but serves any invoice whose number you type. Which control failed?</p>
+    <ol class="q-options">
+      <li>Authentication — your login was not verified properly</li>
+      <li>Encryption — the invoice was sent over plain HTTP</li>
+      <li>Rate limiting — you sent requests too quickly</li>
+      <li>Authorization — it never checked the resource was yours</li>
+    </ol>
+    <div class="q-explain">Knowing <em>who</em> you are (authentication) is not the same as checking <em>what</em> you may reach (authorization). Serving any invoice by number is the authorization failure this whole chapter hunts.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is directory traversal, and why does it happen?</p>
+  <p class="ivsay">"It's when a user-supplied value is used to build a file-system path without proper validation, so I can insert <code>../</code> sequences to climb out of the intended directory and read files the web root was meant to contain — config, source, other users' data. The root cause is trusting input to name a file: the app treats a filename as safe data when it's really an instruction to the file system. File inclusion is the same flaw where the file is executed, not just read, which escalates to code execution."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a <code>?file=</code> parameter for traversal?</p>
+  <p class="ivsay">"First I enumerate every file-handling input — download, page, template params, cookies, upload names. I fingerprint the OS so I pick the right canary, then send <code>../../../../etc/passwd</code> on Linux or <code>..\\..\\Windows\\win.ini</code> on Windows and look for the file's contents. If it's filtered, I climb the encoding ladder: URL-encode, double-encode, <code>....//</code>, absolute path, a null byte to kill an appended extension. I only write it off once that whole ladder fails on every vector."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You get a <code>200</code> back from your traversal payload. Is that the finding?</p>
+  <p class="ivsay">"Not on its own — a <code>200</code> can be a soft error page, a WAF block that reflects my payload, or a sandboxed store that never touched a real path. The finding is the <em>contents</em>: a recognisable out-of-scope file like the <code>/etc/passwd</code> user list or an app config with credentials, one I had no authorisation to read. I confirm by the body, capture request and response, and make sure I'm not just seeing my own input echoed back."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is traversal fixed, and why does the fix work?</p>
+  <p class="ivsay">"Don't pass user input to the file system at all where you can avoid it — map a request to an allow-listed identifier that resolves server-side to a known file, so the user never names a path. Where a path is unavoidable, canonicalise it and confirm the resolved absolute path still sits inside the intended base directory, rejecting anything that escapes. Run the process with least privilege so even a slip can't read sensitive files. Blacklisting <code>../</code> fails because encodings are endless; allow-listing and canonical-path containment work because they validate the <em>resolved</em> target, not the raw string."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A download endpoint lets you read source files. How far do you push it?</p>
+  <p class="ivsay">"I'd pull the app's own source and config first — that often hands me DB credentials, API keys or a secret used to sign tokens, which is a bigger finding than the read itself. Then I check whether the same parameter supports inclusion: can I get the file executed (LFI), poison a log and include it, or point it at a remote URL for RFI? That's the jump from disclosure to RCE. I document each reachable file and the worst realistic impact — usually lateral movement or code execution — rather than stopping at <code>/etc/passwd</code>."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#idor">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–4 against your Juice Shop and paste the <code>package.json.bak</code> body you pulled with the null byte — we'll write it up as a finding together, decide its severity, and talk through how a file-read turns into credential disclosure and, from there, into deeper compromise.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/09-Authorization/01-Directory_Traversal_File_Include/">WSTG 9.1 — Directory Traversal and File Include</a>. ~10 minutes. The "Testing Techniques" and "Windows Specific Considerations" sections are worth care — the trailing-dot, trailing-space and UNC-path quirks are exactly what separates a junior "it's filtered" from a senior bypass. Pair it with <a href="https://github.com/swisskyrepo/PayloadsAllTheThings/tree/master/Directory%20Traversal">PayloadsAllTheThings — Directory Traversal</a> for ready encodings.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/file-path-traversal/lab-simple">File path traversal, simple case</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/filepathtraversal">File Inclusion, Path Traversal</a> <span class="tier tier-F">Free</span> &nbsp;·&nbsp; <a href="https://tryhackme.com/room/fileinc">File Inclusion</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Start with the PortSwigger simple case, then climb its traversal track (encoded, absolute-path, null-byte labs). The free THM room drills LFI/RFI and traversal together; the Premium one goes deeper on LFI-to-RCE.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-bypassing-authz-privilege-escalation.html">Next: 5.2 · Bypassing authorization &amp; privilege escalation →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

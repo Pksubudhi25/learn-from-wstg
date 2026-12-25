@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10.7 · WSTG-BUSL-10/11 · Payments &amp; denial of inventory</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 10 · Business Logic</a>
+  <span>›</span><span>Lesson 10.7</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 10 · Business Logic · Lesson 10.7 · WSTG-BUSL-10 + 11</p>
+<h1>Payments &amp; denial of inventory</h1>
+<p class="subtitle">Where logic bugs turn directly into money — and where holding a resource no one can buy is its own attack.</p>
+<div class="meta">
+  <span><b>Time</b> ~50 min</span>
+  <span><b>You'll be able to</b> tamper prices, quantities, currencies and payment-gateway values, abuse quotes and 3-D Secure, and test inventory for allocation abuse</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/14-Business_Logic/10-Payment_Functionality/">WSTG 14.10</a> + <a href="https://wstg.owasp.org/latest/14-Business_Logic/11-Denial_of_Inventory/">14.11</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> payment is the feature where a logic flaw has a currency symbol attached, so impact writes itself — negative quantities, tampered totals, a currency swap, a reused 3-D Secure result. Denial of inventory is the one clients forget: a handful of requests that lock every appointment or hold all the stock, with the app still responding "normally".
+  <strong>Interviews:</strong> "How would you test a checkout and payment flow?" wants the integration-method map (redirect / iframe / cross-domain POST / back-end API) and the tamper points — price, total, currency, the gateway hash, the webhook signature.
+  <strong>OSCP / engagements:</strong> this is the capstone of logic testing — every technique from the chapter (validation, forging, race, workflow) converges on the checkout.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (10.1 &amp; 10.3)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 10.1 you sent a negative value the UI couldn't produce. What happens to a basket total if a <em>quantity</em> can go negative?</li>
+    <li>From 10.3, how could concurrent requests let you buy more of a limited item than exist, or beat a one-per-customer limit?</li>
+    <li>If a price is "locked" when you start, and you freeze the request and wait, what should the server do when you finally submit?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. A negative quantity can produce a negative line value, <em>reducing</em> the total — buy items for less, or for nothing. 2. Parallel allocation requests all pass the stock/limit check before any decrements it, so the limit overruns. 3. Reject it — the locked price should be tied to a server-side quote with a short expiry, not honoured indefinitely.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: follow the money and the stock</h2>
+<p><strong>Payment functionality</strong> (14.10) is where every earlier technique lands on something measurable. Applications integrate payment four ways — a <em>redirect</em> to the gateway, an <em>iframe</em>, a <em>cross-domain POST</em>, or a <em>back-end API</em> call — and each exposes different tamper points. The recurring abuses: negative or decimal <em>quantities</em> that drop the total; tampered <em>prices</em> or totals in a hidden field or a cross-domain POST; a <em>currency</em> swap so you pay 10 USD instead of 10 GBP; brute-forcing or finding the <em>secret</em> behind a gateway hash/HMAC; replaying a <em>webhook</em> "payment succeeded" notification; abusing a frozen <em>price quote</em> on a volatile market; and tampering or reusing a <em>3-D Secure</em> authentication result. <strong>Denial of inventory</strong> (14.11) is the quieter sibling: resources — seats, slots, stock, rentals — are limited, and holding them without committing (unverified reservations, abandoned carts, concurrent allocations, limits bypassed across multiple orders) can make them unavailable to real customers while the app looks healthy.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test payment &amp; inventory — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm the e-commerce and payment logic is robust — that prices, quantities, currencies, totals and authentication results can't be tampered, reused or raced — and that limited inventory can't be held or allocated beyond the business's intended policy.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The basket and quantity controls; the checkout hand-off (redirect, iframe, cross-domain POST, or server-to-server API); hidden <code>price</code>/<code>total</code>/<code>shipping</code>/<code>currency</code> fields; a gateway <code>hash</code>/<code>signature</code>; webhook callbacks; price-quote or seat-hold flows with a timer; and any reservation step that removes a resource from availability. Identify which integration method is in use — it decides the attack surface and even the PCI scope.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Add an item and capture the basket-update request, then set the quantity to a negative or decimal value (<code>-1</code>, <code>0.1</code>) and watch the total. If the line or basket value drops, the server isn't validating quantity sign/type.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Tamper every value sent to or through the client: item price, shipping, basket total (try <code>0.01</code>, then negative), and the currency; add a negative charity donation; pollute a repeated parameter. On the gateway hand-off, try removing the hash, brute-forcing or finding the signing secret, and replaying or forging a webhook. Abuse a frozen quote by freezing the request and submitting only on a favourable move. On 3-D Secure, change <code>transStatus</code> from <code>N</code> to <code>Y</code>/<code>A</code>, replay a prior success, or change the amount after authenticating. For inventory, hold resources without committing, bypass per-customer limits across multiple orders or booking paths, and send concurrent allocations near the limit.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Complete the purchase and verify the server <em>charged</em> the tampered amount or currency, accepted the forged/replayed authentication, or marked an unpaid order as paid. For inventory, show from a second session that a real customer is blocked, and whether the resource is ever released. Capture the request, the final order/charge state, and the effect on others.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A browser-side total the server recomputes from trusted catalogue data and ignores; a gateway that rejects zero or negative values (try <code>0.01</code>); a signature or webhook that is correctly verified; a quote bound to a server-side ID with a short expiry; and a temporary inventory hold that follows policy and expires promptly. Also: third-party gateways are often out of scope — price tampering may be allowed, but injection against the gateway is not without written approval.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You tampered quantity, price, total, shipping and currency; attacked the gateway hash, webhook and 3-D Secure path; abused quotes; and tested inventory holds, cross-path limits and concurrent allocation — and the server recomputed amounts from trusted data, verified every signature and authentication result server-side, and enforced inventory policy atomically. Then payment and inventory are sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Direct financial loss — goods bought for a fraction or nothing, unpaid orders marked paid, refunds forged — plus regulatory and PCI exposure. Denial of inventory means lost sales and unusable services even without theft: a few requests can block a scarce resource for every legitimate customer.</div></div>
+</div>
+
+<h2><span class="num">03</span>The checkout attack surface</h2>
+<table>
+  <thead><tr><th>Where you tamper</th><th>What you change</th><th>What a safe server does</th></tr></thead>
+  <tbody>
+    <tr><td><b>Basket quantity</b></td><td>Set negative/decimal (<code>-1</code>, <code>0.1</code>), or remove until negative</td><td>Validate sign and type; reject a negative line value.</td></tr>
+    <tr><td><b>Hidden price / total</b></td><td>Lower the item price or basket total (<code>0.01</code>)</td><td>Recompute from the catalogue; never trust a client total.</td></tr>
+    <tr><td><b>Currency</b></td><td>Pay 10 USD instead of 10 GBP</td><td>Fix the currency server-side per the catalogue.</td></tr>
+    <tr><td><b>Cross-domain POST / iframe</b></td><td>Edit <code>item_total</code>, <code>basket_total</code> before the gateway</td><td>Create the payment via a server-to-server call, not the browser.</td></tr>
+    <tr><td><b>Gateway hash / HMAC</b></td><td>Remove it, or brute/leak the secret and re-sign</td><td>Use a strong secret and an unambiguous encoding; verify server-side.</td></tr>
+    <tr><td><b>Webhook callback</b></td><td>Forge/replay "payment succeeded"</td><td>Verify the signature and reject stale timestamps.</td></tr>
+    <tr><td><b>3-D Secure result</b></td><td>Flip <code>transStatus</code> N→Y, replay a prior success, change amount after auth</td><td>Verify the outcome with the provider on the server.</td></tr>
+    <tr><td><b>Price quote (volatile)</b></td><td>Freeze the request, submit only on a favourable move</td><td>Bind the price to a server-side quote ID with a short expiry.</td></tr>
+  </tbody>
+</table>
+<p class="muted">Denial of inventory (14.11) follows a resource from <em>allocation</em> to <em>release</em>: does an unverified or abandoned reservation free up again? Can one customer hold more than the limit by opening several carts or using a second booking path? Do concurrent allocations near the limit overrun it (that's the 10.3 race, applied to stock)? A small number of requests can occupy every slot while the app responds normally — demonstrate the effect on a second account, agree test limits with the owner, and always remove your holds afterwards.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Tamper points along the browser to app to gateway path, plus the inventory hold that denies others">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Follow the money — and the stock</text>
+
+  <g>
+    <rect x="24" y="50" width="150" height="48" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="99" y="71" text-anchor="middle" font-weight="700">Browser basket</text>
+    <text x="99" y="88" text-anchor="middle" fill="var(--muted)" font-size="10">qty, price, total</text>
+  </g>
+  <text x="184" y="77" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="196" y="50" width="150" height="48" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="271" y="71" text-anchor="middle" font-weight="700">Application</text>
+    <text x="271" y="88" text-anchor="middle" fill="var(--muted)" font-size="10">recompute? or trust?</text>
+  </g>
+  <text x="356" y="77" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="368" y="50" width="150" height="48" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="443" y="71" text-anchor="middle" font-weight="700">Payment gateway</text>
+    <text x="443" y="88" text-anchor="middle" fill="var(--muted)" font-size="10">hash, 3-DS, webhook</text>
+  </g>
+
+  <g font-size="10" fill="var(--accent)">
+    <text x="99" y="120" text-anchor="middle" font-weight="700">tamper ↑</text>
+    <text x="99" y="134" text-anchor="middle">qty=-1 · total=0.01</text>
+    <text x="271" y="120" text-anchor="middle" font-weight="700">tamper ↑</text>
+    <text x="271" y="134" text-anchor="middle">currency · quote freeze</text>
+    <text x="443" y="120" text-anchor="middle" font-weight="700">tamper ↑</text>
+    <text x="443" y="134" text-anchor="middle">transStatus N→Y · replay</text>
+  </g>
+
+  <rect x="24" y="158" width="494" height="44" rx="6" fill="var(--bad-soft)" stroke="var(--bad)" opacity="0.85"/>
+  <text x="271" y="178" text-anchor="middle" font-weight="700" fill="var(--ink)">Any value the browser can set, the server must re-derive or verify</text>
+  <text x="271" y="194" text-anchor="middle" fill="var(--muted)" font-size="10.5">catalogue price · fixed currency · signed + server-verified auth result</text>
+
+  <g>
+    <rect x="24" y="218" width="590" height="56" rx="6" fill="var(--accent)" opacity="0.10" stroke="var(--accent)"/>
+    <text x="319" y="238" text-anchor="middle" font-weight="700" fill="var(--ink)">Denial of inventory (14.11)</text>
+    <text x="319" y="256" text-anchor="middle" fill="var(--muted)" font-size="11">hold seats/stock without paying, or race allocations near the limit, so real customers can't buy —</text>
+    <text x="319" y="270" text-anchor="middle" fill="var(--muted)" font-size="11">and check whether abandoned or expired holds are ever released</text>
+  </g>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — a negative quantity, then infinite money</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Two environments. For <em>price/quantity tampering</em> (14.10), Juice Shop in <code>wsl</code> (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>) lets you push a basket item to a negative quantity. For the full logic-driven money bug, use PortSwigger's <em>Infinite money logic flaw</em> lab (free Academy account), which chains a gift-card discount into unlimited credit. Drive both in <strong>Burp</strong>; <code>curl</code> works from WSL. Confirm exact endpoints from your proxy history — IDs differ per instance.</p></div>
+
+<ol class="steps">
+  <li><b>Add an item and capture the basket update (beat 3)</b>
+<pre><code><span class="c"># log in, add a product to the basket, and capture the quantity-update request in Burp</span>
+curl -s -i "http://localhost:3000/api/BasketItems" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer &lt;token&gt;" --data '{"ProductId":1,"BasketId":"1","quantity":1}'</code></pre>
+<p class="explain">You need the exact request that sets a quantity — endpoint, body, and the id of your basket item. The UI offers only positive quantities; the API is where you test whether that limit is enforced server-side.</p></li>
+
+  <li><b>Push the quantity negative</b>
+<pre><code><span class="c"># update the basket item to a negative quantity the UI can't produce</span>
+curl -s -i "http://localhost:3000/api/BasketItems/1" -X PUT -H "Content-Type: application/json" \
+  -H "Authorization: Bearer &lt;token&gt;" --data '{"quantity":-50}'</code></pre>
+<p class="explain">A negative quantity is the 14.10 "adding a negative quantity" abuse. If accepted, the line value goes negative and the basket total drops — the same data-validation failure from 10.1, now with a price tag.</p></li>
+
+  <li><b>Confirm the total dropped (beat 5)</b>
+<pre><code><span class="c"># read the basket and check whether the total fell (or went negative)</span>
+curl -s "http://localhost:3000/rest/basket/1" -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Check the computed total, not just the stored quantity. A reduced or negative total you could carry to checkout is the finding; if the server clamps the quantity to a minimum, the control held and it's a red herring.</p></li>
+
+  <li><b>Chain a discount into infinite money (PortSwigger)</b>
+<pre><code><span class="c"># on the lab: buy a gift card, then redeem it repeatedly for more credit than it cost</span>
+curl -s -i "https://LAB-ID.web-security-academy.net/gift-card" -X POST \
+  -b "session=&lt;cookie&gt;" --data "gift-card=&lt;code&gt;"</code></pre>
+<p class="explain">The Infinite money lab chains a sign-up discount and a gift card so each cycle nets store credit — a pure business-logic money machine. Automate the cycle (Burp Intruder) and watch the balance climb. That's logic abuse with unbounded financial impact.</p></li>
+
+  <li><b>Test denial of inventory (14.11)</b>
+<pre><code><span class="c"># hold a limited resource without paying, then check from a second account if it's gone</span>
+curl -s -i "http://localhost:3000/api/BasketItems" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer &lt;token&gt;" --data '{"ProductId":1,"BasketId":"1","quantity":999}'</code></pre>
+<p class="explain">Reserve or hold a scarce resource (a large quantity, a seat, a slot) without completing payment, then from a separate session check whether a real customer can still get it — and whether the hold is ever released. Concurrent holds near the limit (the 10.3 race) can overrun stock too. Agree limits with the owner and remove your holds afterwards.</p></li>
+
+  <li><b>Apply the stop rule — and close the chapter</b>
+<p class="explain" style="font-family:var(--sans);">If the server recomputed every amount from trusted catalogue data, fixed the currency, verified signatures and the 3-D Secure result server-side, and enforced inventory policy atomically, you'd write "payment and inventory sound." Where a tampered amount was charged or a resource was held unfairly, document the request, the final charge/order state, and the effect on other customers in the TCS template.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl -s -i -X PUT "http://localhost:3000/api/BasketItems/1" -H "Authorization: Bearer TOKEN" --data "{quantity:-50}"'>
+    <p class="task-text"><b>1.</b> Update a basket item to a negative quantity to test whether the server validates the sign.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"BasketItems|basket", "ok":"Hits the basket item", "miss":"Target the basket item endpoint"},
+        {"re":"quantity", "ok":"Sends a quantity", "miss":"Send a quantity field"},
+        {"re":"-\\s*[0-9]|quantity[\"':=\\s]*-", "ok":"Uses a negative value", "miss":"Make the quantity negative"} ]
+    </script>
+    <p class="model-note">A negative quantity can drive the line value — and the basket total — below zero.</p>
+  </div>
+  <div class="task" data-model='curl -s "http://localhost:3000/rest/basket/1" -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>2.</b> Read the basket back and check whether the total dropped after the tamper.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"basket", "ok":"Reads the basket", "miss":"GET the basket"},
+        {"re":"Authorization|Bearer|-b |cookie", "ok":"Sends the session", "miss":"Authenticate the request"} ]
+    </script>
+    <p class="model-note">Confirm against the computed total, not just the stored quantity.</p>
+  </div>
+  <div class="task" data-model='curl -s -i -X POST "https://LAB-ID.web-security-academy.net/gift-card" -b "session=COOKIE" --data "gift-card=CODE"'>
+    <p class="task-text"><b>3.</b> Redeem a gift card on the Infinite money lab so you can automate the credit cycle.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"gift-card|coupon|credit", "ok":"Hits the discount/credit function", "miss":"Target the gift-card/credit endpoint"},
+        {"re":"-X\\s*POST|--data|-d ", "ok":"POSTs the redemption", "miss":"POST the redemption request"} ]
+    </script>
+    <p class="model-note">Each cycle nets store credit — automate it with Burp Intruder and watch the balance climb.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why can a negative basket quantity reduce the amount you pay?</p>
+    <ol class="q-options">
+      <li>Because negative numbers switch the server into test mode</li>
+      <li>Because a negative quantity can make a line value negative, lowering the total</li>
+      <li>Because the gateway always rounds negatives up to zero</li>
+      <li>Because quantity fields are stored separately from prices</li>
+    </ol>
+    <div class="q-explain">If the server doesn't validate the sign, a negative quantity yields a negative line value that subtracts from the basket total — WSTG's own negative-quantity example.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. An app sends the basket total to the gateway in a cross-domain POST. What should a safe design do instead?</p>
+    <ol class="q-options">
+      <li>Encrypt the total with the user's session key in the browser</li>
+      <li>Round the total to the nearest whole currency unit</li>
+      <li>Trust the browser total because it was shown to the user</li>
+      <li>Create the payment via a server-to-server call so the amount isn't set in the browser</li>
+    </ol>
+    <div class="q-explain">When the amount rides through the browser it can be tampered. Modern integrations have the application create the payment session server-side, so the gateway gets the amount from the server, not the client.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. You can change the 3-D Secure <code>transStatus</code> from <code>N</code> to <code>Y</code> and the order completes. Why is that a finding?</p>
+    <ol class="q-options">
+      <li>The app trusted the browser-returned result instead of verifying it with the provider</li>
+      <li>3-D Secure version 2 doesn't support the N status at all</li>
+      <li>The <code>transStatus</code> field must always be numeric</li>
+      <li>Changing it only affects the receipt, not the charge</li>
+    </ol>
+    <div class="q-explain">The authentication outcome must be verified server-side with the payment provider. Trusting the value the browser returns lets you flip "not authenticated" to "authenticated".</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. A gateway hash protects the transaction. What's the first thing to try?</p>
+    <ol class="q-options">
+      <li>Send the request a thousand times to overload it</li>
+      <li>Replace the hash with a random value of the same length</li>
+      <li>Remove the hash — some gateways allow insecure transactions unless configured not to</li>
+      <li>Change the HTTP method to DELETE</li>
+    </ol>
+    <div class="q-explain">WSTG's first move is to drop the secure hash entirely; some gateways accept unsigned transactions by default. Only then do you look for the signing secret to re-sign a tampered request.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. What is a denial-of-inventory attack?</p>
+    <ol class="q-options">
+      <li>Flooding the server with traffic until it crashes</li>
+      <li>Holding limited resources so real customers can't obtain them</li>
+      <li>Deleting products from the catalogue via SQL injection</li>
+      <li>Downloading the entire product database</li>
+    </ol>
+    <div class="q-explain">It abuses allocation: reservations, holds or concurrent orders make a scarce resource unavailable to legitimate customers while the app keeps responding normally.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 10.3)</span> How does a race condition apply to limited stock?</p>
+    <ol class="q-options">
+      <li>It changes the product price between two page loads</li>
+      <li>It only affects digital goods, never physical stock</li>
+      <li>It requires the attacker to own an admin account</li>
+      <li>Concurrent orders all pass the stock check before any decrements it, overrunning the limit</li>
+    </ol>
+    <div class="q-explain">Denial of inventory and limit overrun meet here: parallel allocation requests each read "in stock" in the gap before any records the sale, so more is allocated than exists.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 10.1)</span> A total you edited in the browser doesn't change the final charge. What does that tell you?</p>
+    <ol class="q-options">
+      <li>The server recomputes the amount from trusted data — a red herring, not a finding</li>
+      <li>The gateway is offline and failing closed</li>
+      <li>The currency must be changed instead of the amount</li>
+      <li>The order was placed twice by mistake</li>
+    </ol>
+    <div class="q-explain">As with all data-validation tests, a client value the server re-derives is safe. You confirm against the actual charge and move on to other tamper points like currency or the quote.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What makes payment functionality such a high-risk area to test?</p>
+  <p class="ivsay">"Because a logic flaw there converts straight into money — you're not proving a theoretical bug, you're buying goods for a fraction of the price, marking unpaid orders as paid, or forging refunds. It also carries PCI and regulatory exposure. Every other logic technique — data validation, forging, race conditions, workflow — converges on the checkout, which is why it's the capstone of logic testing."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a checkout and payment flow?</p>
+  <p class="ivsay">"First I identify the integration method — redirect, iframe, cross-domain POST, or back-end API — because it decides the attack surface. Then I tamper every value the client can influence: negative or decimal quantities, item and total prices, shipping, and the currency. On the gateway hand-off I try removing the hash, finding the signing secret, and replaying the webhook; on 3-D Secure I flip <code>transStatus</code>, replay a prior success, or change the amount after authenticating. I abuse frozen quotes on volatile prices, and I confirm each by checking what the server actually charged."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You lowered a price in the request and got a confirmation. How do you know it's real?</p>
+  <p class="ivsay">"By the amount actually charged, not the confirmation page. If the order and the gateway show the tampered amount, it's a genuine finding. If the server recomputed the price from the catalogue and billed the correct amount, or the gateway rejected a zero or negative value, it's a red herring — so I'll try <code>0.01</code> or a currency swap instead. And I keep third-party-gateway scope in mind: price tampering may be allowed, but I don't attack the gateway itself without written approval."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should payment and inventory be built so these attacks fail?</p>
+  <p class="ivsay">"Recompute every amount server-side from trusted catalogue data and fix the currency there — never trust a price, total or currency from the browser. Create the payment with a server-to-server call so the amount isn't set client-side, verify gateway signatures and webhook timestamps, and confirm the 3-D Secure result with the provider on the server. Bind price quotes to a short-lived server-side ID. For inventory, complete eligibility checks before confirming an allocation, make quota checks and updates atomic, apply limits across every channel, and release holds on cancellation or expiry."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A booking site lets one account hold every appointment slot without paying. What do you do?</p>
+  <p class="ivsay">"I confirm it carefully within agreed limits: from one account I create unverified holds on a sample of slots, then from a second account check whether a real customer can still book, and whether the holds ever expire and release. If a handful of requests can block the schedule and nothing frees it, that's a denial-of-inventory finding with clear business impact — lost bookings, no theft needed. I document the hold requests, the blocked second account, and the (missing) release, recommend eligibility checks before holding, short expiries, aggregate per-account limits and atomic allocation — then I remove every test hold."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#logic">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the Infinite money lab and paste the request cycle plus your final store-credit balance — we'll write it up as a critical payment-logic finding, and talk through how PCI scope and third-party-gateway rules change what you're allowed to tamper on a real engagement.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/14-Business_Logic/10-Payment_Functionality/">WSTG 14.10 — Payment Functionality</a> and <a href="https://wstg.owasp.org/latest/14-Business_Logic/11-Denial_of_Inventory/">14.11 — Denial of Inventory</a>. ~15 minutes. The 14.10 sections on gateway hashes/HMACs, webhook signatures and 3-D Secure (<code>transStatus</code>, <code>cavv</code>, <code>eci</code>) are the modern, high-value parts; 14.11 links inventory races back to the payment race-condition guidance.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/logic-flaws/examples/lab-logic-flaws-infinite-money">Infinite money logic flaw</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">No TryHackMe room maps cleanly to payment-logic or denial-of-inventory testing — practise the inventory and race side locally on Juice Shop and via the race-conditions room from lesson 10.3. A PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0006-file-upload-unexpected-malicious.html">← 10.6 · File upload: unexpected &amp; malicious files</a>
+  <span class="muted">Next: Chapter 11 · Client-side</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 10 complete</span>
+  <p>That's all seven Business Logic lessons. You can now think in abuse cases (10.1), forge requests past the GUI and break integrity checks (10.2), overrun limits with races and read timing (10.3), circumvent multi-step workflows (10.4), judge an app's active defences (10.5), turn an upload into RCE (10.6), and tamper payments and deny inventory (10.7) — the whole scanner-proof half of web testing. Next up is <strong>Chapter 11 · Client-side</strong>: DOM XSS, clickjacking, and the bugs that live in the browser. Want a short interleaved review of Chapter 10 first?</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

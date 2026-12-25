@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.1 · WSTG-APIT-00/01 · API overview &amp; reconnaissance</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 12 · API Testing</a>
+  <span>›</span><span>Lesson 12.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 12 · API Testing · Lesson 12.1 · WSTG-APIT-00 + WSTG-APIT-01</p>
+<h1>API overview &amp; reconnaissance</h1>
+<p class="subtitle">Before you attack an API, find every endpoint it has — especially the ones nobody documented.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> recognise the main API styles and build a complete endpoint-and-parameter map of a target, documented or not</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/16-API_Testing/00-API_Testing_Overview/">WSTG 16.0</a> + <a href="https://wstg.owasp.org/latest/16-API_Testing/01-Reconnaissance/">16.1</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> most apps you test at TCS are an SPA or a mobile app in front of a REST or GraphQL API, so the real attack surface is the API, not the pages. The highest-severity API findings almost always sit on a <em>forgotten</em> endpoint — an old <code>/api/v1</code> left running, a debug route, an admin method the current UI never calls. OWASP calls that "improper inventory management" (API9), and recon is the whole of it.
+  <strong>Interviews:</strong> "How do you find an API's attack surface?" is a standard opener. They want the structured answer — docs, well-known paths, the JS bundle, old versions, port scans, fuzzing — not just "I run a scanner."
+  <strong>OSCP / engagements:</strong> an undocumented endpoint with no auth is a foothold on a plate. You can't test what you haven't found, so recon decides the ceiling of every later test.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.5 &amp; 1.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.5 you grepped <code>main.js</code> for routes and secrets. Why is the client bundle such a rich source for an API test specifically?</li>
+    <li>In 1.4 you learned a bare <code>200</code> proves little. Why can't you rely on <code>404</code> to mean "endpoint doesn't exist" on an API?</li>
+    <li>What's the difference between a <em>path segment</em> and a <em>URL-embedded parameter</em>, and why does it matter?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. An SPA ships the whole route table and sometimes keys to every visitor — it calls the API, so the bundle lists the endpoints and parameters the UI uses. 2. APIs often answer unknown routes with <code>400</code>, <code>401</code> or <code>405</code> instead of <code>404</code>, so you match all codes and filter the "not found" one. 3. A path segment is a fixed route; a URL-embedded parameter is a value (an ID, a date) sitting in the path — set it to a bogus value and watch whether you get a routing 404 or an application error.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: inventory first, exploit later</h2>
+<p>An API is just a contract for talking to the back end over HTTP, and there are a handful of styles you'll meet. <strong>REST</strong> is by far the most common — <a href="https://wstg.owasp.org/latest/16-API_Testing/00-API_Testing_Overview/">it uses URIs to name resources and the standard HTTP methods</a> (GET to read, POST to create, PUT/PATCH to change, DELETE to remove) with JSON bodies and status codes. You'll also meet <strong>GraphQL</strong> (one endpoint, a typed query language — lesson 12.6), <strong>gRPC</strong> (binary over HTTP/2 — lesson 12.5), SOAP (older, XML) and WebSockets. The tests in this chapter map onto the <a href="https://owasp.org/API-Security/editions/2023/en/0x11-t10/">OWASP API Security Top 10</a>, and the very first item you cover — reconnaissance — maps to <em>API9: Improper Inventory Management</em>. The job here is not to break anything yet; it is to <strong>find all endpoints and all parameters, documented or undocumented</strong>, plus whatever the client leaks, so that every later test (BOLA, auth, mass assignment, GraphQL) runs against a complete map rather than a guess.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Map the API attack surface — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Find every API endpoint and every parameter the back end supports — <em>documented or not</em> — across all versions, and surface any API-related data the client leaks, so the attack surface is fully known before any active test.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Machine-readable docs (<code>/openapi.json</code>, <code>/swagger.json</code>, <code>/api-docs</code>, Postman collections), obvious bases (<code>/api/v1</code>, <code>/graphql</code>, <code>api.example.com</code>), <code>robots.txt</code>, the HTML and JS bundles plus their <code>.map</code> source maps, public git repos, the Wayback Machine, and non-standard ports. REST tells: JSON bodies, <code>Content-Type: application/json</code>, status codes; GraphQL: a single <code>/graphql</code>; gRPC: <code>application/grpc</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Ask the customer for the OpenAPI / Swagger definition and Postman/Bruno collections early; failing that, request the well-known documentation paths, and import whatever you get into Burp or ZAP so every endpoint lands in the site tree.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Spider the app through a proxy with accounts at each privilege level; mine the JS bundles with <code>xnLinkFinder</code>, <code>JSLuice</code> or <code>katana -jc</code>; pull old routes with <code>waybackurls</code> / <code>gau</code>; GitDork the org; port-scan with <code>naabu</code> for non-standard listeners; brute endpoints with <code>ffuf -mc all -fc 404</code>; and hunt hidden parameters with Param Miner or <code>Arjun</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>An endpoint is real when the request reaches <em>application</em> logic, not just the router. Set a dynamic-looking URL segment to an obviously invalid value: a routing-level <code>404</code> before processing suggests a static path, while a resource-not-found or validation error means the segment is application-routed and parameterised.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Documentation that is inaccurate, incomplete or out of date; a routing <code>404</code> mistaken for "no such endpoint" on an API that returns <code>400</code>/<code>401</code>/<code>405</code> for unknown routes; third-party or out-of-scope APIs the app merely consumes; and CDN or marketing subdomains that look like <code>api.</code> but serve nothing.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "mapped"</b>You can list the documented <em>and</em> undocumented endpoints, their parameters and accepted methods, any deprecated versions still answering, and you've marked what's third-party or out of scope. The surface is mapped; recon is complete and every later test has a target list.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Improper inventory is API9 for a reason: the endpoint nobody remembers is the one without auth, without rate limits, or still running a patched-everywhere-else bug. A thorough inventory is what turns "we tested the app" into "we tested the whole API," and it sets the ceiling on every finding in this chapter.</div></div>
+</div>
+
+<h2><span class="num">03</span>Where an API hides, and how to pull it out</h2>
+<table>
+  <thead><tr><th>Source</th><th>What you get</th><th>How</th></tr></thead>
+  <tbody>
+    <tr><td><b>OpenAPI / Swagger</b></td><td>Every documented endpoint, method &amp; parameter</td><td>Ask the client; or try <code>/openapi.json</code>, <code>/swagger.json</code>, <code>/api-docs</code>; import into Burp/ZAP</td></tr>
+    <tr><td><b>Well-known paths</b></td><td>Doc UIs, schema discovery</td><td><code>/swagger</code>, <code>/doc</code>, <code>/.well-known/schema-discovery</code>, <code>robots.txt</code></td></tr>
+    <tr><td><b>The JS bundle</b></td><td>Routes, params, sometimes keys</td><td><code>xnLinkFinder</code>, <code>JSLuice</code>, GAP; and <code>.map</code> source maps if deployed</td></tr>
+    <tr><td><b>Old versions</b></td><td>Deprecated-but-live endpoints</td><td><code>waybackurls</code>, <code>gau</code>, <code>waymore</code> — then test <code>/api/v1</code> even when <code>v2</code> is current</td></tr>
+    <tr><td><b>Ports &amp; subdomains</b></td><td>gRPC, admin, debug listeners</td><td><code>naabu</code> → <code>nmap -sV</code> on open ports; <code>api.</code>, <code>internal.</code> subdomains</td></tr>
+    <tr><td><b>Fuzzing</b></td><td>Undocumented endpoints &amp; params</td><td><code>ffuf -mc all -fc 404</code> with the SecLists <code>api/</code> wordlists; Param Miner / <code>Arjun</code></td></tr>
+  </tbody>
+</table>
+<p class="muted">On an API, <b>match all status codes and filter out the "not found" one</b> — unknown routes often answer <code>400</code>, <code>401</code> or <code>405</code>, not <code>404</code>. And always browse old versions: a deprecated <code>/api/v1</code> often skips a control that <code>v2</code> added.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 320" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="API reconnaissance funnel: many passive and active sources feed into one deduplicated endpoint-and-parameter map imported into Burp or ZAP">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Recon funnel — many sources, one endpoint map</text>
+
+  <g font-size="11.5">
+    <rect x="18" y="44" width="180" height="26" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="108" y="61" text-anchor="middle">OpenAPI / Swagger / Postman</text>
+    <rect x="18" y="78" width="180" height="26" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="108" y="95" text-anchor="middle">Well-known paths · robots.txt</text>
+    <rect x="18" y="112" width="180" height="26" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="108" y="129" text-anchor="middle">JS bundle · .map · GitDork</text>
+    <rect x="18" y="146" width="180" height="26" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="108" y="163" text-anchor="middle">Wayback · gau (old versions)</text>
+    <rect x="18" y="180" width="180" height="26" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="108" y="197" text-anchor="middle">naabu ports · api.* subdomains</text>
+    <rect x="18" y="214" width="180" height="26" rx="5" fill="none" stroke="var(--accent)" opacity="0.75"/>
+    <text x="108" y="231" text-anchor="middle">ffuf -mc all -fc 404 · Arjun</text>
+  </g>
+
+  <path d="M202 57 C 270 57, 270 150, 320 150" fill="none" stroke="var(--muted)" stroke-width="1"/>
+  <path d="M202 91 C 265 91, 270 150, 320 150" fill="none" stroke="var(--muted)" stroke-width="1"/>
+  <path d="M202 125 L 320 150" fill="none" stroke="var(--muted)" stroke-width="1"/>
+  <path d="M202 159 L 320 150" fill="none" stroke="var(--muted)" stroke-width="1"/>
+  <path d="M202 193 C 265 193, 270 150, 320 150" fill="none" stroke="var(--muted)" stroke-width="1"/>
+  <path d="M202 227 C 270 227, 270 150, 320 150" fill="none" stroke="var(--muted)" stroke-width="1"/>
+
+  <g>
+    <rect x="320" y="128" width="150" height="46" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="395" y="148" text-anchor="middle" font-weight="700">Dedup + confirm</text>
+    <text x="395" y="165" text-anchor="middle" fill="var(--muted)" font-size="11">app-routed, not router 404</text>
+  </g>
+  <text x="485" y="153" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="498" y="118" width="128" height="66" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="562" y="140" text-anchor="middle" font-weight="700">Endpoint map</text>
+    <text x="562" y="157" text-anchor="middle" fill="var(--muted)" font-size="11">in Burp / ZAP</text>
+    <text x="562" y="172" text-anchor="middle" fill="var(--muted)" font-size="11">methods + params</text>
+  </g>
+  <text x="320" y="300" text-anchor="middle" fill="var(--muted)" font-size="11">Passive sources leak the surface for free; active sources fill the gaps. Everything funnels into one list you test against.</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — map Juice Shop's API</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Start Juice Shop in Docker Desktop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>). <code>curl.exe</code> and <code>Select-String</code> run in PowerShell with nothing to install. The recon tools (<code>ffuf</code>, <code>waybackurls</code>, <code>jsluice</code>) live in your WSL toolkit — open <code>wsl</code> and run them there. Juice Shop is an Angular SPA over a Node/Express REST API, so its two bases are <code>/rest</code> and <code>/api</code>.</p></div>
+
+<ol class="steps">
+  <li><b>Look in the well-known places first</b>
+<pre><code><span class="c"># -s silent, -o NUL discard body, -w print only the status code; probe each path</span>
+curl.exe -s -o NUL -w "%{http_code} /api-docs`n" http://localhost:3000/api-docs
+curl.exe -s -o NUL -w "%{http_code} /swagger.json`n" http://localhost:3000/swagger.json</code></pre>
+<p class="explain">Beat 3: check for free documentation before doing anything noisy. Juice Shop doesn't ship a Swagger file, so you'll see <code>404</code>s — but on a real client this one command often hands you the whole API. Always try it.</p></li>
+
+  <li><b>Read the client bundle — the SPA lists its own routes</b>
+<pre><code><span class="c"># pull the Angular bundle and grep for the REST/API paths the UI calls (ties to 1.5)</span>
+curl.exe -s http://localhost:3000/main.js | Select-String "/rest/","/api/"</code></pre>
+<p class="explain">The SPA calls the API, so the bundle enumerates endpoints for free — <code>/rest/products/search</code>, <code>/rest/user/login</code>, <code>/api/Users</code>, <code>/api/Feedbacks</code> and more. This is beat 4's "mine the JS bundle" done by hand; <code>JSLuice</code> or <code>xnLinkFinder</code> in WSL automate it and also pull secrets.</p></li>
+
+  <li><b>Brute-force for undocumented endpoints</b>
+<pre><code><span class="c"># -mc all: match every status; -fc 404: filter out only genuine not-founds</span>
+ffuf -u http://localhost:3000/FUZZ -w /usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt -mc all -fc 404</code></pre>
+<p class="explain">Run this in WSL. The key flag pair is <code>-mc all -fc 404</code>: APIs answer unknown routes with <code>400</code>/<code>401</code>/<code>405</code> as often as <code>404</code>, so matching everything and filtering only the true "not found" stops you missing live routes. This finds endpoints the bundle never referenced.</p></li>
+
+  <li><b>Pull historical endpoints from the Wayback Machine</b>
+<pre><code><span class="c"># fetch every URL the Wayback Machine has seen for a domain — old versions included</span>
+echo "juice-sh.op" | waybackurls | Select-String "/api/","/rest/","v1"</code></pre>
+<p class="explain">Beat 4 again: deprecated endpoints often stay live and skip a control the current version added. On a client domain this surfaces old <code>/api/v1</code> routes worth testing even when <code>v2</code> is the documented one. (Juice Shop is local, so this is the technique to practise, not the hit count.)</p></li>
+
+  <li><b>Confirm an endpoint is really application-routed</b>
+<pre><code><span class="c"># set a dynamic-looking segment to a bogus value and read where the 404 comes from</span>
+curl.exe -s -i http://localhost:3000/api/Products/99999 | Select-String "HTTP/","error"</code></pre>
+<p class="explain">Beat 5: a <em>routing</em> <code>404</code> (no such route) is different from an <em>application</em> "not found" (route exists, object doesn't). An app-level error for a bogus ID confirms <code>/api/Products/{id}</code> is a real, parameterised endpoint — exactly the kind you'll attack for BOLA in 12.2.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You now have the documented bundle routes, the fuzzed extras, any historical versions, and you've confirmed which segments are parameters. Write the list into your Burp/ZAP site tree and note anything that looks internal (admin, metrics, debug). The surface is mapped — and only now do you start testing it. Everything from 12.2 onward shoots at this list.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="ffuf -u http://localhost:3000/FUZZ -w api-endpoints.txt -mc all -fc 404">
+    <p class="task-text"><b>1.</b> Brute-force Juice Shop for undocumented API endpoints, matching every status code and filtering out only genuine not-founds.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"ffuf", "ok":"Uses ffuf", "miss":"Use ffuf"},
+        {"re":"FUZZ", "ok":"Has the FUZZ keyword", "miss":"Put FUZZ where the endpoint goes"},
+        {"re":"-mc\\s+all", "ok":"Matches all status codes", "miss":"Add -mc all so you don't miss 400/401/405"},
+        {"re":"-fc\\s*4?0?4?|-fc", "ok":"Filters not-found", "miss":"Filter out the not-found code with -fc 404"} ]
+    </script>
+    <p class="model-note">On an API you match all and filter the "not found" — the reverse of the usual <code>-mc 200</code> habit.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/main.js | Select-String "/rest/","/api/"'>
+    <p class="task-text"><b>2.</b> Pull the Angular bundle and extract the REST/API routes the SPA calls.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Fetches the bundle", "miss":"Use curl.exe to fetch it"},
+        {"re":"main\\.js", "ok":"Targets the JS bundle", "miss":"Request main.js"},
+        {"re":"Select-String|grep|findstr", "ok":"Filters the output", "miss":"Pipe into Select-String / grep"},
+        {"re":"rest|api", "ok":"Looks for API routes", "miss":"Search for /rest/ or /api/ paths"} ]
+    </script>
+    <p class="model-note">In WSL, <code>JSLuice</code> or <code>xnLinkFinder</code> do the same and also pull secrets from the bundle.</p>
+  </div>
+  <div class="task" data-model='echo "juice-sh.op" | waybackurls'>
+    <p class="task-text"><b>3.</b> Fetch every historical URL the Wayback Machine knows for the target domain (to hunt deprecated API versions).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"waybackurls|gau|waymore", "ok":"Uses a Wayback tool", "miss":"Use waybackurls (or gau)"},
+        {"re":"juice-sh\\.op|[a-z0-9.-]+\\.[a-z]{2,}", "ok":"Names a target domain", "miss":"Give it a target domain"} ]
+    </script>
+    <p class="model-note">Old versions often stay live and skip a control the current version added — always test <code>v1</code> when <code>v2</code> is current.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Which OWASP API Security Top 10 risk does API reconnaissance map to?</p>
+    <ol class="q-options">
+      <li>API1 Broken Object Level Authorization</li>
+      <li>API2 Broken Authentication</li>
+      <li>API9 Improper Inventory Management</li>
+      <li>API7 Server-Side Request Forgery</li>
+    </ol>
+    <div class="q-explain">Recon is the inventory problem: the forgotten, undocumented or deprecated endpoint is the one most likely to lack a control, which is exactly what API9 is about.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. When fuzzing an API for endpoints, why match all status codes and filter out <code>404</code>?</p>
+    <ol class="q-options">
+      <li>Because APIs only ever return <code>200</code> for valid routes</li>
+      <li>Because APIs often answer unknown routes with <code>400</code>, <code>401</code> or <code>405</code>, not <code>404</code></li>
+      <li>Because <code>404</code> responses are slower to receive than others</li>
+      <li>Because the fuzzer cannot read a <code>404</code> body at all</li>
+    </ol>
+    <div class="q-explain">An API route can exist but require auth (<code>401</code>), reject the method (<code>405</code>) or the body (<code>400</code>). Matching all and filtering only the genuine not-found is what stops you walking past live endpoints.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. You set <code>/api/Products/99999</code> and get an application "product not found" error, not a routing error. What does that tell you?</p>
+    <ol class="q-options">
+      <li>The segment is a real parameter and the endpoint is application-routed</li>
+      <li>The endpoint does not exist and should be dropped</li>
+      <li>The server is down and the test must be repeated later</li>
+      <li>The ID must always be below 1000 to work</li>
+    </ol>
+    <div class="q-explain">A routing <code>404</code> happens before processing; an application "not found" means the route exists and the ID is a parameter it looked up — a confirmed, parameterised endpoint worth attacking.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. Why test a deprecated <code>/api/v1</code> even when <code>/api/v2</code> is the documented version?</p>
+    <ol class="q-options">
+      <li>Older versions are always faster to scan</li>
+      <li>The documentation legally requires testing every version</li>
+      <li>Version 1 endpoints cannot return sensitive data by design</li>
+      <li>Old versions often stay live and skip a control that the new version added</li>
+    </ol>
+    <div class="q-explain">Deprecated endpoints are a classic improper-inventory finding: still reachable, no longer maintained, and frequently missing the fix or control the current version introduced.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. What is the single most valuable artefact to request from the client at the start of an API engagement?</p>
+    <ol class="q-options">
+      <li>A list of the developers' names</li>
+      <li>A machine-readable OpenAPI/Swagger definition or Postman collection</li>
+      <li>The production database backup</li>
+      <li>The CEO's email address</li>
+    </ol>
+    <div class="q-explain">An OpenAPI definition or Postman collection imports straight into Burp/ZAP and seeds the whole endpoint tree, saving hours — though you still spider and fuzz, because docs are often incomplete.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.5)</span> Why is the JavaScript bundle such a strong recon source for an API test in particular?</p>
+    <ol class="q-options">
+      <li>Because browsers refuse to run minified code</li>
+      <li>Because the bundle is encrypted and so must contain secrets</li>
+      <li>Because the SPA calls the API, so the bundle lists its endpoints and parameters (and sometimes keys)</li>
+      <li>Because JavaScript cannot make network requests</li>
+    </ol>
+    <div class="q-explain">An SPA ships its whole route table to every visitor. Grepping <code>main.js</code> for <code>/api/</code> and <code>/rest/</code> enumerates the API the UI uses — and source maps or hard-coded keys sometimes come free with it.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 1.4)</span> You brute-force endpoints and treat every <code>200</code> as a live route. What's the risk?</p>
+    <ol class="q-options">
+      <li>A catch-all SPA shell or soft-200 can return <code>200</code> for routes that don't exist, so you over-report</li>
+      <li>A <code>200</code> is always a false positive and should be ignored</li>
+      <li>The server will ban you for reading <code>200</code>s</li>
+      <li>Every <code>200</code> is guaranteed to be an admin endpoint</li>
+    </ol>
+    <div class="q-explain">Same lesson as attack-surface mapping: a bare status code proves nothing. An SPA that serves <code>index.html</code> for any path, or a soft-200 error page, inflates your list — calibrate against a known-bad route and compare bodies.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why is reconnaissance the most important phase of an API pentest?</p>
+  <p class="ivsay">"Because with an API the real attack surface is the set of endpoints and parameters, not the pages, and the highest-severity findings almost always sit on an endpoint nobody documented — an old version, a debug route, an admin method the UI never calls. OWASP calls that improper inventory management, API9. You can't test what you haven't found, so recon sets the ceiling on every other test. I treat it as building a complete, confirmed map, then attacking the map."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you discover an API's full attack surface?</p>
+  <p class="ivsay">"I start with documentation — ask the client for the OpenAPI definition and Postman collections, and try the well-known paths like <code>/openapi.json</code> and <code>/swagger.json</code> — and import whatever I get into Burp or ZAP. Then I spider the app with accounts at every privilege level, mine the JS bundles and source maps with tools like JSLuice and xnLinkFinder, pull old versions from the Wayback Machine with waybackurls, GitDork the org, port-scan with naabu for non-standard listeners, and fuzz with <code>ffuf -mc all -fc 404</code> plus Param Miner for hidden parameters. Everything funnels into one deduplicated endpoint list."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your fuzzer flags <code>/api/admin</code> as live because it returned <code>200</code>. Is it really an endpoint?</p>
+  <p class="ivsay">"Not on the status code alone. A single-page app often serves its <code>index.html</code> shell for any path, and soft-404 pages return <code>200</code> too, so I'd over-report. I confirm by setting a dynamic segment to an obviously invalid value and checking whether I get a routing-level 404 or a genuine application error, and I compare the response body and length against a known-bad route. A real endpoint reaches application logic; a catch-all just echoes the shell."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an organisation reduce the recon exposure you just described?</p>
+  <p class="ivsay">"Keep an accurate inventory of every API, version and environment, and decommission deprecated versions instead of leaving them running — that's the core of fixing API9. Don't ship source maps to production, don't hard-code keys in client bundles, and keep internal, debug and admin endpoints off the public surface or behind strong auth. Documentation should match reality, and staging hosts shouldn't be internet-reachable. It's defence in depth: it won't stop a determined mapper, but it removes the free wins."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">The client gives you a Swagger file with ten endpoints. Do you just test those ten?</p>
+  <p class="ivsay">"No — the doc is a starting point, not the boundary. It may be incomplete, outdated, or hide deprecated routes. I import it to seed Burp, then I still spider with real accounts, mine the JS bundle, pull old versions from the Wayback Machine, and fuzz for undocumented endpoints and parameters. On past engagements the finding was almost always on an endpoint that wasn't in the Swagger — an old <code>v1</code> or an internal admin route — so I treat the documentation as the floor of the surface, never the ceiling."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#api">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–4 against your Juice Shop and paste the endpoint list you build. We'll turn it into a Burp site-tree target list together, flag which routes look like BOLA or admin candidates, and decide what to test first in 12.2.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/16-API_Testing/00-API_Testing_Overview/">WSTG 16.0 — API Testing Overview</a> and <a href="https://wstg.owasp.org/latest/16-API_Testing/01-Reconnaissance/">16.1 — API Reconnaissance</a>. ~15 minutes. The overview's "Which API Technology?" and status-code tables are worth memorising; the recon page's tool lists (JSLuice, xnLinkFinder, naabu, OWASP Noir) are your active-recon toolkit.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/api-testing/lab-exploiting-api-endpoint-using-documentation">Exploiting an API endpoint using documentation</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/apitesting">API Pentesting</a> <span class="tier tier-P">Premium</span> &nbsp;·&nbsp; <a href="https://tryhackme.com/room/owaspapisecuritytop105w">OWASP API Security Top 10 - 1</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The PortSwigger lab proves why documentation is step one; the THM rooms (Premium — on your subscription) walk the full OWASP API Top 10 with hands-on targets.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-bola-excessive-data-exposure.html">Next: 12.2 · BOLA &amp; excessive data exposure →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

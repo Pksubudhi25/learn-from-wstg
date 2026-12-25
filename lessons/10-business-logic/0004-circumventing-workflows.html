@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10.4 · WSTG-BUSL-06 · Circumventing workflows</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 10 · Business Logic</a>
+  <span>›</span><span>Lesson 10.4</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 10 · Business Logic · Lesson 10.4 · WSTG-BUSL-06</p>
+<h1>Circumventing workflows</h1>
+<p class="subtitle">Step 1, step 2, step 3 — unless you go straight from 1 to 3 and the server forgets to check.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> map a multi-step process, skip, reorder or replay its steps, and test whether the server enforces the state machine or infers it from the client</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/14-Business_Logic/06-Circumvention_of_Work_Flows/">WSTG 14.6</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> checkout, onboarding, KYC, approvals — every one is a sequence of steps the business assumes you'll follow in order. Reaching the "order shipped" or "account verified" state without the step that pays or proves identity is a high-impact finding, and it's increasingly the <em>sensitive business flow</em> clients care about most.
+  <strong>Interviews:</strong> "How would you test a multi-step checkout?" wants the state-machine answer — skip, reorder, replay, and ask whether the server tracks state itself or trusts a <code>step=</code> parameter you send.
+  <strong>OSCP / engagements:</strong> auth flows modelled as a state machine (verify → MFA → session) often fail open when you jump a step — a direct route past login.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (10.3 &amp; 10.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 10.3 you fired concurrent requests at one step. How is skipping a <em>step</em> different from racing one?</li>
+    <li>From 10.1, where should a multi-step app store "which step am I on" — in the client or the server?</li>
+    <li>If a checkout jumps straight to "order confirmed" and the goods ship, which step did it skip?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. A race abuses concurrency within one step; a workflow bypass changes the <em>order</em> — you invoke a later step without completing the earlier ones. 2. The server — client-tracked state (<code>step=3</code>, a hidden flag) is forgeable. 3. The payment step; shipping without a confirmed payment is the textbook workflow circumvention.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: a workflow is a state machine — test the transitions</h2>
+<p>A workflow is <em>a sequence of connected steps</em> the business expects you to complete in a specific order, where finishing out of order — or not finishing at all — should roll everything back. <strong>Circumvention of workflows</strong> (14.6) tests whether the application actually <em>enforces</em> that sequence or merely assumes it. The classic failure: the server infers "which step you're on" from a client-controlled value — a <code>step</code> parameter, a hidden flag, a wizard URL — instead of tracking state server-side, so you skip a required step by invoking later-stage functionality directly, reorder requests to beat a sequence check, or replay a state identifier. Modern versions span services and queues (one component enforces order, another doesn't), and the newest twist is AI support bots that call back-end "tools" (refund, cancel, approve) directly, bypassing the approval gates the web UI enforces. The test is always the same: map the intended sequence, then skip, reorder and replay its steps.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test workflow circumvention — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm the application requires each step of a process to be completed in the intended order, enforces that state server-side, and rolls back or compensates any side effect when the flow is abandoned part-way.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any multi-request process: checkout (cart → address → payment → confirm), registration and email/KYC verification, password reset, MFA enrolment, multi-stage approvals, and loyalty-point accrual. Watch for client-held state — a <code>step</code>, <code>stage</code> or <code>status</code> parameter, a hidden flag, a wizard URL, or a step identifier replayed between requests.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Complete the process once normally through a proxy and record every request and the state parameters each carries. Then invoke a <em>later</em> step directly — request the confirmation/fulfilment endpoint without completing the step before it — and see if it succeeds.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Reorder requests to beat a sequence check; replay or reuse a state identifier across steps; set a <code>status</code>/<code>step</code> parameter to a future or privileged value; run dependent actions in parallel so a later service acts before earlier validation finishes; interrupt the flow after a side effect (a reservation or points credit) but before the final step; and try older or alternate API versions that may not enforce the same checks. For AI assistants, ask the bot to perform the terminal action directly without the prerequisites.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The app must reach a state it shouldn't — order fulfilled without payment, account verified without proof, a premium feature enabled without purchase, or a side effect left behind after an abandoned flow. Capture the skipped/reordered requests and the resulting state for the report.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A later step that returns a page but doesn't actually change state (the order still isn't paid); server-side state that re-checks prerequisites and rejects the jump; a flow that correctly rolls back a partial side effect; and operations that are intentionally repeatable or order-independent.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You mapped the sequence and tried skipping, reordering, replaying, future-valued status parameters, parallel dependent calls, mid-flow interruption and alternate API versions — and the server enforced the state and prerequisites at every step and rolled back partial effects. Then the workflow is sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Skipping a step is getting the outcome without the obligation — goods shipped unpaid, identity "verified" without proof, access granted without a licence, or points banked without a purchase — fraud and control-bypass with a legitimate account.</div></div>
+</div>
+
+<h2><span class="num">03</span>Four ways to break a sequence</h2>
+<table>
+  <thead><tr><th>Technique</th><th>What you do</th><th>What it proves</th></tr></thead>
+  <tbody>
+    <tr><td><b>Skip</b></td><td>Request a later-stage endpoint directly (forced browsing to "confirm order").</td><td>The server didn't check that earlier steps completed.</td></tr>
+    <tr><td><b>Reorder</b></td><td>Send step 3 before step 2, or swap dependent requests.</td><td>No sequence enforcement — steps are accepted in any order.</td></tr>
+    <tr><td><b>Replay / reuse</b></td><td>Resend a state identifier or a state-changing request.</td><td>Non-idempotent actions run twice (a duplicate refund or credit).</td></tr>
+    <tr><td><b>Interrupt</b></td><td>Trigger a side effect (reserve, credit points) then abandon the flow.</td><td>The side effect isn't rolled back when the flow doesn't complete.</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's examples: a loyalty scheme that credits points before the sale is tendered, so you start and cancel transactions to farm points; and a bulletin board that checks a post for profanity on creation but <em>not on edit</em>, so you post something clean and then edit in whatever you like. The modern note is sharp for your work: AI copilots that call back-end tools (refund, cancel, approve) can be talked into the terminal action without the approval gates the web UI enforces — split or rephrase the request across turns to dodge prompt-level guardrails, because the real control must be server-side.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Intended workflow runs step 1 to 4 in order; the attacker jumps from step 1 straight to step 4">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Intended order vs the shortcut</text>
+
+  <g>
+    <rect x="30" y="54" width="118" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="89" y="76" text-anchor="middle" font-weight="700">1 · Cart</text>
+    <text x="89" y="92" text-anchor="middle" fill="var(--muted)" font-size="10">add item</text>
+  </g>
+  <text x="158" y="81" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="170" y="54" width="118" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="229" y="76" text-anchor="middle" font-weight="700">2 · Address</text>
+    <text x="229" y="92" text-anchor="middle" fill="var(--muted)" font-size="10">delivery</text>
+  </g>
+  <text x="298" y="81" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="310" y="54" width="118" height="46" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="369" y="76" text-anchor="middle" font-weight="700">3 · Payment</text>
+    <text x="369" y="92" text-anchor="middle" fill="var(--muted)" font-size="10">the step you skip</text>
+  </g>
+  <text x="438" y="81" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="450" y="54" width="118" height="46" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="509" y="76" text-anchor="middle" font-weight="700">4 · Confirm</text>
+    <text x="509" y="92" text-anchor="middle" fill="var(--muted)" font-size="10">order shipped</text>
+  </g>
+
+  <!-- shortcut arc from 1 to 4 -->
+  <path d="M 89 108 C 89 200, 509 200, 509 108" fill="none" stroke="var(--accent)" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="299" y="196" text-anchor="middle" fill="var(--accent)" font-weight="700">forced browse: GET /confirm directly →</text>
+
+  <rect x="30" y="226" width="538" height="48" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="299" y="246" text-anchor="middle" font-weight="700">If step 4 trusts a client-supplied step= or status= value, the jump succeeds</text>
+  <text x="299" y="264" text-anchor="middle" fill="var(--muted)" font-size="11">the fix: server-side state that rejects any transition out of order</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — buy without paying by skipping a step</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>The cleanest workflow lab is PortSwigger's <em>Insufficient workflow validation</em> (free Academy account): you buy an item you can't afford by jumping straight to the order-confirmation step. Drive it in <strong>Burp</strong> — map the normal checkout, then force-browse the later step. The <code>curl</code> below shows the shape with a session cookie; Burp's proxy history makes the sequence obvious. For a local analogue, Juice Shop in <code>wsl</code> has the <em>Deluxe Fraud</em> challenge (become a deluxe member without paying by tampering the upgrade request).</p></div>
+
+<ol class="steps">
+  <li><b>Map the intended flow (beat 3)</b>
+<pre><code><span class="c"># add an item, then walk checkout in Burp; note each step's request and any step= / order= value</span>
+curl -s -i "https://LAB-ID.web-security-academy.net/cart" -b "session=&lt;cookie&gt;" \
+  --data "productId=1&amp;quantity=1"</code></pre>
+<p class="explain">Drive the process once so you can see the ordered steps and what the server uses to know where you are. If a <code>step</code> or confirmation flag rides in the request, that's the client-held state you'll abuse.</p></li>
+
+  <li><b>Load the cart with something you can't afford</b>
+<pre><code><span class="c"># add the expensive item; the normal flow would block it at the payment step</span>
+curl -s -i "https://LAB-ID.web-security-academy.net/cart" -b "session=&lt;cookie&gt;" \
+  --data "productId=1&amp;quantity=1"</code></pre>
+<p class="explain">The intended workflow enforces affordability during payment (step 3). Your plan is to reach the "order complete" state without ever passing that check.</p></li>
+
+  <li><b>Skip to the confirmation step directly</b>
+<pre><code><span class="c"># forced browsing: invoke the later-stage endpoint without completing payment</span>
+curl -s -i "https://LAB-ID.web-security-academy.net/cart/order-confirmation?order-confirmed=true" \
+  -b "session=&lt;cookie&gt;"</code></pre>
+<p class="explain">You jumped from the cart straight to confirmation. If the server completes the order, it checked a client-supplied flag instead of verifying that payment happened — the 14.6 "skip required steps by directly invoking later-stage functionality" case.</p></li>
+
+  <li><b>Confirm it's real (beat 5)</b>
+<pre><code><span class="c"># check account/order state: did the order complete without payment?</span>
+curl -s "https://LAB-ID.web-security-academy.net/my-account" -b "session=&lt;cookie&gt;"</code></pre>
+<p class="explain">A page that merely <em>renders</em> "confirmed" isn't enough — confirm the order is genuinely placed and the item delivered without the payment step. That resulting state is the finding; a confirmation page with no real effect is a red herring.</p></li>
+
+  <li><b>Test replay and interrupt variants</b>
+<pre><code><span class="c"># replay the confirm step, or abandon mid-flow after a side effect, and recheck state</span>
+curl -s -i "https://LAB-ID.web-security-academy.net/cart/order-confirmation?order-confirmed=true" \
+  -b "session=&lt;cookie&gt;"</code></pre>
+<p class="explain">Resend the state-changing step to test for duplicate effects, and in other flows trigger a side effect (reserve, credit points) then abandon before the final step to see if it rolls back. Each is a different 14.6 pattern worth a separate note.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If every out-of-order request had been rejected because the server tracked state itself and re-checked prerequisites, you'd write "workflow enforced." Here the confirm step trusted a client flag, so you have a 14.6 finding to document with the skipped-step request and proof the order completed unpaid.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl -s -i "https://LAB-ID.web-security-academy.net/cart" -b "session=COOKIE" --data "productId=1&quantity=1"'>
+    <p class="task-text"><b>1.</b> Add an item to the cart while sending your session cookie, so you can map the checkout sequence.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"/cart", "ok":"Hits the cart step", "miss":"Target the /cart endpoint"},
+        {"re":"-b |--cookie|session", "ok":"Sends the session", "miss":"Send the session cookie with -b"} ]
+    </script>
+    <p class="model-note">You need the session so the server treats your requests as one in-progress workflow.</p>
+  </div>
+  <div class="task" data-model='curl -s -i "https://LAB-ID.web-security-academy.net/cart/order-confirmation?order-confirmed=true" -b "session=COOKIE"'>
+    <p class="task-text"><b>2.</b> Skip the payment step by requesting the order-confirmation endpoint directly.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"order-confirmation|confirm", "ok":"Jumps to the later step", "miss":"Request the confirmation endpoint directly"},
+        {"re":"-b |--cookie|session", "ok":"Sends the session", "miss":"Send the session cookie"} ]
+    </script>
+    <p class="model-note">Forced browsing to a later stage is the whole attack — the server should have checked payment completed first.</p>
+  </div>
+  <div class="task" data-model='curl -s "https://LAB-ID.web-security-academy.net/my-account" -b "session=COOKIE"'>
+    <p class="task-text"><b>3.</b> Read your account/order state to confirm the order completed without payment.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"my-account|order", "ok":"Checks the resulting state", "miss":"Read the account/order state"},
+        {"re":"-b |--cookie|session", "ok":"Sends the session", "miss":"Send the session cookie"} ]
+    </script>
+    <p class="model-note">The finding is the real state change, not a confirmation page that renders but does nothing.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What is a workflow-circumvention vulnerability?</p>
+    <ol class="q-options">
+      <li>A flaw that lets you read another user's session cookie</li>
+      <li>A payload that injects SQL into a multi-table join</li>
+      <li>Misusing an app to skip, reorder or repeat steps of its intended process</li>
+      <li>A server that returns a stack trace on an unhandled error</li>
+    </ol>
+    <div class="q-explain">WSTG defines it as any abuse that lets an attacker not follow the designed/intended workflow — skipping, reordering, or repeating steps the business expects in sequence.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. Where must a multi-step app track "which step the user is on" to be safe?</p>
+    <ol class="q-options">
+      <li>On the server, as state it owns and re-checks each request</li>
+      <li>In a hidden form field so the UI can read it back</li>
+      <li>In a <code>step</code> query parameter the client controls</li>
+      <li>In localStorage so it survives a page refresh</li>
+    </ol>
+    <div class="q-explain">Client-held state — a parameter, hidden flag or wizard URL — is forgeable. The server must maintain the state and reject any transition that doesn't match it.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. You request the order-confirmation endpoint directly and the order completes. Which technique is that?</p>
+    <ol class="q-options">
+      <li>Reordering two dependent requests</li>
+      <li>Replaying a state identifier twice</li>
+      <li>Interrupting the flow after a side effect</li>
+      <li>Skipping a required step via forced browsing</li>
+    </ol>
+    <div class="q-explain">Invoking later-stage functionality directly, without the prerequisite step, is the "skip" pattern — here you bypassed payment entirely.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. A bulletin board checks posts for profanity on creation but not on edit. How is that abused?</p>
+    <ol class="q-options">
+      <li>By posting the same clean message many times quickly</li>
+      <li>By posting something clean, then editing in the banned content</li>
+      <li>By changing the post's font to hide the words</li>
+      <li>By deleting the post before the check runs</li>
+    </ol>
+    <div class="q-explain">The validation step runs once, on creation; the edit path skips it. Post clean, then edit — WSTG's own example of a missing re-check on a later step.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">5. An AI support bot can call a "refund" tool directly. Why is that a workflow risk?</p>
+    <ol class="q-options">
+      <li>It may run the terminal action without the approval steps the web UI enforces</li>
+      <li>It always leaks the model's system prompt to the user</li>
+      <li>It encrypts refunds so they can't be audited</li>
+      <li>It makes the refund endpoint respond more slowly</li>
+    </ol>
+    <div class="q-explain">If the back-end tool relies on the UI or the prompt for prerequisite checks, the bot can be talked into the final state transition directly — the control must be enforced server-side regardless of the entry point.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 10.3)</span> How is skipping a step different from a race condition?</p>
+    <ol class="q-options">
+      <li>Skipping requires a database lock to exploit</li>
+      <li>A race only works on GET requests</li>
+      <li>They are the same attack with different names</li>
+      <li>A race abuses concurrency in one step; skipping changes the order of steps</li>
+    </ol>
+    <div class="q-explain">A race exploits the timing gap inside a single check-then-act; workflow circumvention changes the sequence — invoking a later step without the earlier ones.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 10.1)</span> A confirmation page renders "order placed" but nothing shipped. What is that?</p>
+    <ol class="q-options">
+      <li>A confirmed critical finding to report immediately</li>
+      <li>A red herring — no real state change, so confirm before reporting</li>
+      <li>Proof the payment gateway is offline</li>
+      <li>Evidence of a SQL injection in the order table</li>
+    </ol>
+    <div class="q-explain">As in data validation, the proof is the real downstream effect. A page that merely displays success without changing state is not the finding — you confirm the order actually completed.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a workflow-circumvention flaw, and what's the root cause?</p>
+  <p class="ivsay">"It's abusing a multi-step process by skipping, reordering or repeating steps the business expects in a set order. The root cause is that the server doesn't enforce the sequence — it infers which step you're on from client-controlled state like a <code>step</code> parameter or a hidden flag, instead of tracking state itself. So I can invoke a later step directly, or jump a check, and the app reaches a state it should never allow."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a multi-step checkout or onboarding flow?</p>
+  <p class="ivsay">"I complete it once in a proxy and record every request and the state values each carries. Then I attack the transitions: skip a step by force-browsing the later endpoint, reorder dependent requests, replay a state-changing request, set a <code>status</code> or <code>step</code> parameter to a future value, and interrupt the flow after a side effect to see if it rolls back. I confirm by checking the server actually reached a bad state, and I write it off only when the server enforces prerequisites and sequence on every step."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You jumped to the confirmation step and saw a success page. Is that the finding?</p>
+  <p class="ivsay">"Not on its own — a success page can render without any real state change. I confirm the order genuinely completed: the item is in my account, marked paid or shipped, with no payment step taken. If the back end still shows it unpaid or the jump was rejected after re-checking prerequisites, it's a red herring. The finding is the real, unauthorised state, proven against the server's own records."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should a workflow be built so it can't be skipped or reordered?</p>
+  <p class="ivsay">"Keep the workflow state on the server and base each action's validity on that stored state, never on a client-supplied step or status. Define the allowed transitions explicitly and reject any request that doesn't match the current state. Make state-changing operations idempotent where a duplicate would break the rules, use transactions or compensating actions so a partial failure doesn't leave an exploitable intermediate state, and re-check authorisation and eligibility at every step — applying the same rules to the web UI, every API version, and any AI tool call."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A loyalty scheme credits points when a transaction starts. What do you test?</p>
+  <p class="ivsay">"I start a transaction past the point that credits points, then cancel it or empty the basket before tendering, and check whether the points stick. If they do, I can farm points without ever buying anything — WSTG's exact example. I confirm the points balance actually increased and survived the cancellation, capture the start and cancel requests plus the credited balance, rate it on the fraud value, and recommend crediting points only on a completed sale or rolling them back when the flow doesn't finish."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#logic">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the insufficient-workflow-validation lab, then paste the request where you skipped to confirmation and the account page proving the jacket was bought unpaid — we'll map it as a state machine and talk through why server-side state is the only real fix.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/14-Business_Logic/06-Circumvention_of_Work_Flows/">WSTG 14.6 — Circumvention of Work Flows</a>. ~10 minutes. The updated sections on <em>distributed</em> workflows (services and queues accepting out-of-order events) and <em>AI-assisted</em> bypass (support bots invoking back-end tools) are the modern, interview-relevant parts worth a careful read.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/logic-flaws/examples/lab-logic-flaws-insufficient-workflow-validation">Insufficient workflow validation</a> <span class="lvl lvl-P">Practitioner</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/logic-flaws/examples/lab-logic-flaws-authentication-bypass-via-flawed-state-machine">Authentication bypass via flawed state machine</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/guidedpentestweb">Guided Pentest: Web</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0003-timing-and-usage-limits.html">← 10.3 · Timing &amp; usage limits</a>
+  <a href="0005-defenses-against-misuse.html">Next: 10.5 · Defenses against misuse →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9.2 · WSTG-CRYP-02/04 · Padding oracle &amp; weak primitives</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 9 · Cryptography</a>
+  <span>›</span><span>Lesson 9.2</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 9 · Cryptography · Lesson 9.2 · WSTG-CRYP-02 + WSTG-CRYP-04</p>
+<h1>Padding oracle &amp; weak primitives</h1>
+<p class="subtitle">When the app decrypts your data, watch how it reacts — and check it didn't pick a broken algorithm to begin with.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> spot an ECB pattern, recognise a padding-oracle signal and know when padbuster applies, and flag weak hashes, ciphers and modes in config or source</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/13-Weak_Cryptography/02-Padding_Oracle/">WSTG 13.2</a> + <a href="https://wstg.owasp.org/latest/13-Weak_Cryptography/04-Weak_Cryptographic_Primitives/">13.4</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> apps love to hand the client encrypted blobs — a "remember me" cookie, a password-reset token, a hidden <code>state</code> field — and assume they can't be tampered with. A padding oracle breaks that assumption completely: you decrypt and <em>forge</em> those blobs without ever knowing the key, which is often a straight authentication bypass or privilege escalation. The weak-primitive half (MD5, RC4, DES, ECB, <code>alg:none</code>) is the bread-and-butter "cryptographic failures" finding that shows up on nearly every report.
+  <strong>Interviews:</strong> "What's a padding oracle and how would you spot one?" is a senior-level discriminator. The strong answer is the <em>three decryption states</em> and the fact that a secure design gives you only two.
+  <strong>OSCP / engagements:</strong> an ECB "ECB penguin" pattern or a confirmed oracle is a self-contained, high-impact chain you can run end to end.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (8.1 &amp; 9.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In error handling you learned a leaked error state is leverage. How could a <em>decryption</em> error message become an attack primitive?</li>
+    <li>In 9.1 you saw TLS 1.3 dropped CBC-mode ciphers. What class of weakness was that removing?</li>
+    <li>A client-side token base64-decodes to exactly 16 or 32 bytes of random-looking data. What does the <em>length</em> hint at?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. If the app answers "padding invalid" differently from "padding valid but data garbled", that one-bit distinction is an oracle — you learn something about the plaintext per request. 2. The padding-oracle / CBC padding class (BEAST, Lucky 13) — authenticated modes don't pad, so there's nothing to probe. 3. A length that's a multiple of a block size (8 or 16) points to a block cipher like AES — a prerequisite for a padding-oracle or ECB test.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: reactions leak, and algorithm choices matter</h2>
+<p>This lesson has two linked halves. <strong>Padding oracle (13.2)</strong>: a block cipher in a padded mode like CBC has to pad data up to a block boundary (PKCS#7 fills the gap with the byte-value of the padding length). If the app <em>decrypts attacker-supplied ciphertext</em> — a cookie, token or hidden field — and leaks whether the padding was valid afterwards (through an exception, a different message, a different status or body length, or even timing), that's an oracle. With it, an attacker decrypts the data and encrypts arbitrary data of their own, all without the key. A secure implementation gives you only two outcomes — <em>ok</em> or <em>failed</em> — because it checks integrity first; a vulnerable one leaks a third, the padding-error state. <strong>Weak primitives (13.4)</strong>: separately, the app may just use a broken algorithm — MD5 or SHA-1 for hashing/signatures, RC4/DES/2TDEA ciphers, ECB mode (identical plaintext blocks become identical ciphertext blocks, so patterns leak), a predictable IV, a reused GCM nonce, RSA without OAEP, or a JWT that honours <code>alg:none</code>. The two halves meet at CBC-without-a-MAC: that's both a weak construction and the classic padding-oracle setup.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test for padding oracles &amp; weak primitives — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Find encrypted data the client can tamper with and check whether decryption leaks a padding-validity oracle; and identify weak encryption, hashing, signature algorithms or modes, and any signature that isn't verified before the data is trusted.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Padding oracle: any random-looking value the client sends back — encrypted cookies, tokens, hidden fields, URL params, legacy ASP.NET ViewState, <code>AES/CBC/PKCS5Padding</code> without a MAC, JWE using <code>A128CBC-HS256</code>. The base64-decoded length is a multiple of 8 or 16. Weak primitives: config and source strings — <code>MD5</code>, <code>SHA1</code>, <code>RC4</code>, <code>DES</code>, <code>Blowfish</code>, <code>ECB</code>, <code>Cipher.getInstance("AES")</code> (defaults to ECB!), <code>java.util.Random</code> for an IV, a reused GCM nonce, RSA/PKCS#1 v1.5, and a JWT header of <code>alg:none</code> or a weak <code>HS256</code> secret.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>For an oracle: take the suspected ciphertext, flip the last bit of the second-to-last block, re-encode and send it; compare the response to the untouched one. For ECB: encrypt a plaintext of two or more identical blocks and look for identical ciphertext blocks. For primitives: grep the source/config for the weak-algorithm keywords, or identify a hash by its length (32 hex chars = MD5, 40 = SHA-1).</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Drive the oracle to its three states: a clean value (<em>ok</em>), a value that decrypts but is garbage (<em>app error</em>), and a value with broken padding (<em>padding error</em>). If those three are distinguishable — by message, status, body length or timing — run the full attack with <code>padbuster</code>, <code>padre</code> or <code>python-paddingoracle</code> to decrypt and forge. For primitives, confirm the weak algorithm is actually in use and reachable, and for signatures test <code>alg:none</code> and secret-guessing against the JWT.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>For an oracle, recover one block of plaintext (or forge a valid token that the app accepts) — that end-to-end proof is the finding, not the error message alone. For a weak primitive, show where it's used and what it protects (e.g. an MD5-hashed password, an ECB-encrypted record whose pattern leaks). Capture the request, the samples and the tool output for the report.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A single uniform "decryption failed" for every bad input (no distinguishable third state) is <em>not</em> an oracle. The <code>ECB</code> inside an RSA transform like <code>RSA/ECB/OAEPWithSHA-256AndMGF1Padding</code> is harmless — RSA encrypts one block, so there's no mode to leak. A random-looking value that turns out to be a plain hash or an opaque server-side session ID (nothing is decrypted client-side) isn't a padding target. And a distinguishable error that you can't actually turn into decryption is a weak signal, not a confirmed attack.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>Client-handled ciphertext verifies integrity before decryption (AEAD like AES-GCM/ChaCha20-Poly1305, or encrypt-then-MAC in constant time) and returns a single uniform failure for every bad input; no weak cipher, hash, signature algorithm, mode or IV practice is present; passwords use a proper KDF; and signatures are verified with a trusted key and a fixed algorithm. Then crypto is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A padding oracle lets an attacker decrypt confidential client-side data <em>and</em> forge it — commonly a direct authentication bypass or privilege escalation, with no key needed. Weak primitives undermine confidentiality, integrity and password protection: MD5-stored passwords crack fast, ECB leaks structure, <code>alg:none</code> forges any token — all classic "cryptographic failures" with real breach and compliance consequences.</div></div>
+</div>
+
+<h2><span class="num">03</span>The padding-oracle signal, and the weak-primitive roll-call</h2>
+<table>
+  <thead><tr><th>Decryption outcome</th><th>What the response should / shouldn't do</th></tr></thead>
+  <tbody>
+    <tr><td><b>Valid ciphertext</b></td><td>Normal response — the baseline</td></tr>
+    <tr><td><b>Decrypts, data garbled</b></td><td>App-logic error (bad value) — a <em>different</em> response gives the oracle its edge</td></tr>
+    <tr><td><b>Padding broken</b></td><td><code>BadPaddingException</code> / "padding is invalid" / distinct status, length or timing = <b>oracle present</b></td></tr>
+    <tr><td colspan="2" style="background:var(--code-bg);font-weight:700;">Weak primitives to flag (13.4)</td></tr>
+    <tr><td><b>Hashing</b></td><td>MD5, SHA-1 (don't use); passwords need Argon2id / scrypt / bcrypt / PBKDF2</td></tr>
+    <tr><td><b>Ciphers / modes</b></td><td>RC4, DES, Blowfish, 2TDEA; <b>ECB</b> mode; <code>Cipher.getInstance("AES")</code> defaults to ECB</td></tr>
+    <tr><td><b>IV / nonce</b></td><td>Predictable IV (CBC) or reused nonce (GCM); use <code>SecureRandom</code>, never <code>java.util.Random</code></td></tr>
+    <tr><td><b>Signatures</b></td><td>SHA-1/MD5 signatures, 1024-bit keys, RSA without OAEP, JWT <code>alg:none</code> or unverified</td></tr>
+  </tbody>
+</table>
+<p class="muted">The golden line from 13.2: "a secure implementation causes only two responses — <em>ok</em> and <em>failed</em> — with no side channel." Your whole hunt is for that leaked third state.</p>
+
+<h2><span class="num">04</span>Why ECB leaks — the picture</h2>
+<p>ECB encrypts each block independently with no chaining, so the <em>same plaintext block always produces the same ciphertext block</em>. Structure in the data survives encryption — the reason the famous "ECB penguin" is still recognisable:</p>
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 290" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="ECB encrypts identical plaintext blocks to identical ciphertext blocks, leaking the pattern, while CBC chains blocks so identical input gives different output">
+  <text x="320" y="18" text-anchor="middle" font-weight="700" fill="var(--accent)">Two identical plaintext blocks — two modes</text>
+
+  <text x="60" y="52" font-weight="700">ECB</text>
+  <g font-family="var(--mono)" font-size="11">
+    <rect x="30" y="62" width="110" height="30" rx="4" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="85" y="81" text-anchor="middle">AAAAAAAA</text>
+    <rect x="150" y="62" width="110" height="30" rx="4" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="205" y="81" text-anchor="middle">AAAAAAAA</text>
+  </g>
+  <text x="85" y="108" text-anchor="middle" fill="var(--muted)">↓ Eₖ</text>
+  <text x="205" y="108" text-anchor="middle" fill="var(--muted)">↓ Eₖ</text>
+  <g font-family="var(--mono)" font-size="11">
+    <rect x="30" y="116" width="110" height="30" rx="4" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="85" y="135" text-anchor="middle" fill="var(--bad)">9f3c7a1e</text>
+    <rect x="150" y="116" width="110" height="30" rx="4" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="205" y="135" text-anchor="middle" fill="var(--bad)">9f3c7a1e</text>
+  </g>
+  <text x="145" y="168" text-anchor="middle" fill="var(--bad)" font-size="11" font-weight="700">identical → pattern leaks</text>
+
+  <text x="390" y="52" font-weight="700">CBC (chained)</text>
+  <g font-family="var(--mono)" font-size="11">
+    <rect x="370" y="62" width="110" height="30" rx="4" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="425" y="81" text-anchor="middle">AAAAAAAA</text>
+    <rect x="490" y="62" width="110" height="30" rx="4" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="545" y="81" text-anchor="middle">AAAAAAAA</text>
+  </g>
+  <text x="425" y="108" text-anchor="middle" fill="var(--muted)">↓ ⊕IV</text>
+  <text x="545" y="108" text-anchor="middle" fill="var(--muted)">↓ ⊕prev</text>
+  <g font-family="var(--mono)" font-size="11">
+    <rect x="370" y="116" width="110" height="30" rx="4" fill="var(--ok-soft)" stroke="var(--ok)"/>
+    <text x="425" y="135" text-anchor="middle" fill="var(--ok)">b2d90c45</text>
+    <rect x="490" y="116" width="110" height="30" rx="4" fill="var(--ok-soft)" stroke="var(--ok)"/>
+    <text x="545" y="135" text-anchor="middle" fill="var(--ok)">7e1af803</text>
+  </g>
+  <text x="485" y="168" text-anchor="middle" fill="var(--ok)" font-size="11" font-weight="700">different → no pattern</text>
+
+  <rect x="30" y="196" width="580" height="74" rx="6" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="320" y="216" text-anchor="middle" font-weight="700">The test that follows from the picture</text>
+  <text x="320" y="236" text-anchor="middle" fill="var(--muted)" font-size="11">Encrypt ≥2 identical blocks and look for repeated ciphertext blocks → ECB.</text>
+  <text x="320" y="252" text-anchor="middle" fill="var(--muted)" font-size="11">But ECB still needs an authenticated mode to replace it — and CBC without a MAC</text>
+  <text x="320" y="266" text-anchor="middle" fill="var(--muted)" font-size="11">is the padding-oracle setup, so "not ECB" is not "safe".</text>
+</svg>
+</div>
+<p class="muted">Authenticated encryption (AES-GCM, ChaCha20-Poly1305) fixes both problems at once: it chains like CBC <em>and</em> verifies integrity before releasing any plaintext, so there's no pattern and no padding oracle.</p>
+
+<h2><span class="num">05</span>Hands-on — see ECB, sense the oracle, flag the primitive</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Open <code>wsl</code> — <code>openssl</code>, <code>python3</code>, <code>grep</code> and <code>xxd</code> are already there. For a real padding-oracle target, the best practice is the PortSwigger <em>encryption oracle</em> lab or the THM <em>Padding Oracles</em> room in the Practice box; steps 3–4 here show the <em>shape</em> of the probe and the padbuster command so you recognise the signal in the wild.</p></div>
+
+<ol class="steps">
+  <li><b>Make ECB give itself away</b>
+<pre><code>python3 -c "import sys; sys.stdout.buffer.write(b'A'*32)" | openssl enc -aes-128-ecb -nosalt -K 00112233445566778899aabbccddeeff | xxd</code></pre>
+<p class="explain">You encrypt 32 bytes of <code>A</code> (two identical 16-byte blocks) in ECB mode. In the <code>xxd</code> hex dump the first 16 bytes equal the next 16 — two identical ciphertext blocks. That repetition <em>is</em> the ECB tell; swap <code>-aes-128-ecb</code> for <code>-aes-128-cbc</code> and it vanishes.</p></li>
+
+  <li><b>Decide if a token is even a padding candidate</b>
+<pre><code>echo -n "Dg6W8OiWMIdVokIDH15T/A==" | base64 -d | wc -c</code></pre>
+<p class="explain">WSTG's own example: the token base64-decodes to 16 bytes — a single block. A length that's a multiple of 8 or 16 means a block cipher, so the value <em>could</em> be a padding-oracle target. A length that isn't (or a value that's clearly a hash) rules it out before you waste time.</p></li>
+
+  <li><b>Probe for the oracle — compare the responses</b>
+<pre><code>curl.exe -s -o NUL -w "code=%{http_code} len=%{size_download} t=%{time_total}\n" "http://TARGET/account?token=&lt;ciphertext&gt;"</code></pre>
+<p class="explain">Send the untouched token, then resend with the last bit of the second-to-last block flipped. <code>-w</code> prints status, body length and time so you can see a difference without eyeballing HTML. Three distinguishable outcomes — valid / garbled / bad-padding — across those fields is the oracle. One uniform failure for every tampered value is not.</p></li>
+
+  <li><b>Know the padbuster command for when it's confirmed</b>
+<pre><code>padbuster http://TARGET/account "Dg6W8OiWMIdVokIDH15T/A==" 16 -cookies "auth=Dg6W8OiWMIdVokIDH15T/A==" -encoding 0</code></pre>
+<p class="explain"><code>padbuster</code> automates the attack: the URL, the sample ciphertext, the <em>block size</em> (16 for AES), where the ciphertext lives (<code>-cookies</code>), and its encoding (<code>0</code> = Base64). It drives the oracle byte-by-byte to decrypt the blob and can forge a new one (<code>-plaintext</code>). You run this only after step 3 confirms the signal — it's the confirmation, not the discovery.</p></li>
+
+  <li><b>Flag weak primitives in config / source (gray-box)</b>
+<pre><code>grep -rniE "md5|sha1|rc4|des|blowfish|ecb|getInstance\(\"AES\"\)" ./src/</code></pre>
+<p class="explain">A recursive, case-insensitive grep for the weak-algorithm keywords. Hits like <code>MessageDigest.getInstance("MD5")</code>, <code>AES/ECB/PKCS5Padding</code>, or a bare <code>Cipher.getInstance("AES")</code> (which silently defaults to ECB) are findings. Remember the exception: <code>ECB</code> inside an <code>RSA/ECB/OAEP…</code> transform is harmless and must not be reported.</p></li>
+
+  <li><b>Confirm, then stop</b>
+<p class="explain" style="font-family:var(--sans);">A padding oracle is confirmed only when you recover plaintext or forge a token the app accepts — capture the samples and padbuster output. A weak primitive is confirmed by showing where it's used and what it guards. If instead every bad ciphertext gave one uniform failure, the client-handled data was AEAD, and no weak algorithm/mode/IV turned up, write "crypto sound." The leaked error message by itself is a weak signal, not the finding.</p></li>
+</ol>
+
+<h2><span class="num">06</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="openssl enc -aes-128-ecb -nosalt -K 00112233445566778899aabbccddeeff | xxd">
+    <p class="task-text"><b>1.</b> Encrypt data in AES-ECB mode and view the raw ciphertext bytes so repeated blocks become visible.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"openssl", "ok":"Uses openssl", "miss":"Use openssl enc"},
+        {"re":"ecb", "ok":"Selects ECB mode", "miss":"Pick an -aes-...-ecb cipher"},
+        {"re":"xxd|hexdump|\\bod\\b|-base64", "ok":"Shows the ciphertext bytes", "miss":"Pipe to xxd (or hexdump) to see the blocks"} ]
+    </script>
+    <p class="model-note">Feed it two identical 16-byte blocks and the first half of the hex dump equals the second — that's ECB.</p>
+  </div>
+  <div class="task" data-model='echo -n "Dg6W8OiWMIdVokIDH15T/A==" | base64 -d | wc -c'>
+    <p class="task-text"><b>2.</b> Base64-decode a suspected ciphertext token and count its bytes to test whether its length is a block-size multiple.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"base64", "ok":"Decodes the token", "miss":"Use base64 to decode it"},
+        {"re":"-d|--decode|-D", "ok":"Decode (not encode) mode", "miss":"Add -d to decode"},
+        {"re":"wc|xxd|\\bod\\b|hexdump", "ok":"Measures / inspects the bytes", "miss":"Pipe to wc -c (or xxd) to get the length"} ]
+    </script>
+    <p class="model-note">16 or 32 bytes → a block cipher, so a possible padding-oracle / ECB target.</p>
+  </div>
+  <div class="task" data-model='grep -rniE "md5|rc4|des|ecb|sha1|blowfish" ./src/'>
+    <p class="task-text"><b>3.</b> Recursively search a source tree for weak cryptographic primitives.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"grep|rg|findstr", "ok":"Searches the source", "miss":"Use grep (or rg)"},
+        {"re":"-r|-R|--recursive", "ok":"Recurses into the tree", "miss":"Recurse with -r"},
+        {"re":"md5|rc4|\\bdes\\b|ecb|sha-?1|blowfish", "ok":"Looks for weak algorithms", "miss":"Search for MD5/RC4/DES/ECB/SHA1"} ]
+    </script>
+    <p class="model-note">Don't flag <code>ECB</code> inside an <code>RSA/ECB/OAEP…</code> transform — that one's harmless.</p>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What exactly makes a padding oracle exist?</p>
+    <ol class="q-options">
+      <li>The application uses HTTPS instead of plain HTTP</li>
+      <li>The cipher key is shorter than 256 bits</li>
+      <li>Decryption leaks whether the padding was valid — through a message, status, length or timing</li>
+      <li>The server stores the IV in a database</li>
+    </ol>
+    <div class="q-explain">An oracle is any observable distinction between "padding valid" and "padding invalid" after decrypting attacker-supplied ciphertext. That one-bit leak, repeated, lets you decrypt and forge without the key.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. Why is ECB mode considered weak?</p>
+    <ol class="q-options">
+      <li>Identical plaintext blocks encrypt to identical ciphertext blocks, so patterns leak</li>
+      <li>It can only encrypt data smaller than one block</li>
+      <li>It transmits the key alongside the ciphertext</li>
+      <li>It is far slower than every other mode</li>
+    </ol>
+    <div class="q-explain">ECB encrypts each block independently with no chaining, so structure in the plaintext survives into the ciphertext — the "ECB penguin". You confirm it by encrypting repeated blocks and spotting the repeat.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Once a padding oracle is confirmed, what can an attacker do?</p>
+    <ol class="q-options">
+      <li>Only slow the server down with repeated requests</li>
+      <li>Read the TLS certificate's private key</li>
+      <li>Nothing — it's purely theoretical</li>
+      <li>Decrypt the ciphertext and encrypt arbitrary data, without the key</li>
+    </ol>
+    <div class="q-explain">That's the whole danger: full decryption of the blob and the ability to forge new valid ciphertext — commonly an auth bypass or privilege escalation when the app trusts the encrypted data's integrity.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. Which construction removes the padding-oracle risk entirely?</p>
+    <ol class="q-options">
+      <li>CBC with a longer IV</li>
+      <li>Authenticated encryption (AES-GCM / ChaCha20-Poly1305), which verifies integrity before decrypting</li>
+      <li>ECB with a random key per request</li>
+      <li>Base64-encoding the ciphertext twice</li>
+    </ol>
+    <div class="q-explain">AEAD modes don't use padding and reject tampered ciphertext before releasing any plaintext, so there's no padding state to leak. Encrypt-then-MAC (checked in constant time) achieves the same for CBC.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. How should user passwords be stored?</p>
+    <ol class="q-options">
+      <li>As a single unsalted MD5 hash for speed</li>
+      <li>With a password-hashing function — Argon2id, scrypt, bcrypt or PBKDF2 with strong parameters</li>
+      <li>Encrypted with AES-ECB using a shared key</li>
+      <li>In plain text, protected only by database permissions</li>
+    </ol>
+    <div class="q-explain">13.4 is explicit: use a slow, salted KDF (e.g. PBKDF2-HMAC-SHA256 at 600,000 iterations). Fast hashes like MD5/SHA-1 crack quickly and must never be used for passwords.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 8.1)</span> How does a padding oracle connect to improper error handling?</p>
+    <ol class="q-options">
+      <li>It only appears when the server returns HTTP 500 errors</li>
+      <li>Error handling has nothing to do with cryptography</li>
+      <li>The oracle <em>is</em> a leaked error state — a distinguishable padding error the app should hide</li>
+      <li>It requires the app to print a full stack trace every time</li>
+    </ol>
+    <div class="q-explain">Same root idea as error handling: a control leaking a distinguishable internal state. Here the state is "padding valid vs invalid", and a secure, uniform error response is exactly what closes the oracle.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 9.1)</span> Why did TLS 1.3 remove CBC-mode cipher suites?</p>
+    <ol class="q-options">
+      <li>CBC padding enabled the padding-oracle class of attacks (POODLE, Lucky 13)</li>
+      <li>CBC was too fast for modern hardware</li>
+      <li>CBC required certificates larger than browsers allow</li>
+      <li>CBC only worked over plain HTTP</li>
+    </ol>
+    <div class="q-explain">TLS 1.3 kept only authenticated (AEAD) ciphers, dropping CBC precisely because its padding was the source of padding-oracle and related timing attacks. The same reasoning drives you toward AEAD in application crypto.</div>
+  </div>
+</div>
+
+<h2><span class="num">08</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a padding oracle, and why is it dangerous?</p>
+  <p class="ivsay">"It's when an application decrypts ciphertext the client controls and leaks whether the padding was valid afterwards — through an exception, a different message, status, body length or timing. That single distinguishable bit, repeated, lets an attacker decrypt the data <em>and</em> forge arbitrary new ciphertext, all without the key. It's dangerous because apps put trust in those encrypted blobs — a session cookie or a token — so it usually becomes an authentication bypass or privilege escalation. A secure design returns only two outcomes, ok or failed, with no side channel."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for a padding oracle and for weak primitives?</p>
+  <p class="ivsay">"For the oracle I find client-handled ciphertext — a value that base64-decodes to a multiple of the block size — then flip a bit in the second-to-last block and compare the response to the untouched one, looking for three distinguishable states: valid, garbled, and bad-padding. If they differ by message, status, length or timing, I confirm with padbuster to decrypt or forge. For primitives I grep config and source for MD5, SHA-1, RC4, DES, ECB, a bare <code>getInstance(\"AES\")</code>, predictable IVs and <code>alg:none</code>, and I identify hashes by length. Then I prove each one is actually in use and what it protects."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You see a <code>BadPaddingException</code> once. Is that a confirmed padding oracle?</p>
+  <p class="ivsay">"Not on its own. The finding isn't the error message — it's three <em>distinguishable</em> decryption outcomes I can turn into actual decryption. So I check whether valid, garbled and bad-padding inputs really produce different responses, and I only confirm when padbuster recovers a block of plaintext or forges a token the app accepts. If every bad input returns one uniform failure, there's no oracle. I also rule out red herrings — an opaque server-side session ID that's never decrypted client-side, or the harmless <code>ECB</code> in an RSA/OAEP transform."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is a padding oracle fixed, and why does the fix work?</p>
+  <p class="ivsay">"Switch to authenticated encryption — AES-GCM or ChaCha20-Poly1305 — which doesn't pad and verifies integrity before releasing any plaintext, so there's no padding state to probe. If CBC must stay, use encrypt-then-MAC and verify the MAC in constant time before decrypting, and return a single uniform error for every failure. It works because the attack depends entirely on distinguishing padding-valid from padding-invalid <em>after</em> decryption; verifying integrity first means tampered ciphertext is rejected before decryption even happens, so there's nothing to learn."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A "remember me" cookie base64-decodes to 32 random bytes and the app behaves oddly when you tamper with it. Next steps?</p>
+  <p class="ivsay">"Thirty-two bytes is two AES blocks, so it's a padding-oracle candidate. I'd send the clean cookie, then versions with a flipped bit in the second-to-last block, and compare status, body length and timing for three distinct states. If I see them, I run padbuster with block size 16 and the cookie as the sample to decrypt it — which likely reveals a <code>username:timestamp</code> structure — then forge an <code>administrator</code> cookie and confirm it logs me in as admin. I capture the samples, the tool output and the privileged action as evidence, and report it as a critical auth-bypass with a move to AEAD as the fix."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#crypto">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run step 1 (ECB vs CBC) and paste both hex dumps so we can see the repeat appear and disappear. Then do the PortSwigger encryption-oracle lab and bring the forged cookie — we'll walk the decrypt-then-forge chain end to end and write it up as a critical finding with the padbuster-style evidence.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/13-Weak_Cryptography/02-Padding_Oracle/">WSTG 13.2 — Padding Oracle</a> and <a href="https://wstg.owasp.org/latest/13-Weak_Cryptography/04-Weak_Cryptographic_Primitives/">13.4 — Weak Cryptographic Primitives</a>. ~15 minutes. In 13.2 read the "three states" and the gray-box integrity requirement; in 13.4 study the source-code keywords and the <code>Cipher.getInstance("AES")</code> / RSA-ECB nuance — it's a classic interview trap.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/logic-flaws/examples/lab-logic-flaws-authentication-bypass-via-encryption-oracle">Authentication bypass via encryption oracle</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/paddingoracles">Padding Oracles</a> <span class="tier tier-P">Premium</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/attackingecboracles">Attacking ECB Oracles</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The PortSwigger lab is the decrypt-then-forge chain end to end (an encryption oracle in a notification cookie). The two THM rooms drill the CBC padding-oracle and the ECB chosen-plaintext attacks respectively — both Premium, which you have.</p>
+</div>
+
+<div class="next">
+  <a href="0001-weak-tls-unencrypted-channels.html">← 9.1 · Weak TLS &amp; unencrypted channels</a>
+  <span class="muted">Next: Chapter 10 · Business Logic &amp; File Upload</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 9 complete</span>
+  <p>Both Cryptography lessons are done. You can now grade a service's TLS and catch secrets in clear text (9.1), and recognise an ECB pattern, sense a padding-oracle signal, run the decrypt-then-forge chain, and flag weak hashes, ciphers, modes and signatures (9.2) — always rating by real exploitability, not scanner colour. Next up is <strong>Chapter 10 · Business Logic &amp; File Upload</strong>, where the flaws live in what the app <em>allows</em> rather than how it's built.</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

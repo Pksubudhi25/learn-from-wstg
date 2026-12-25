@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.1 · WSTG-INPV-01/02 · Reflected &amp; stored XSS</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.1 · WSTG-INPV-01 + 02</p>
+<h1>Reflected &amp; stored XSS</h1>
+<p class="subtitle">Your input ends up in someone else's page, and the browser runs it as code.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> find where input is echoed into a page, identify the output context, and prove a real cross-site scripting execution — reflected or stored</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/v4.2/4-Web_Application_Security_Testing/07-Input_Validation_Testing/01-Testing_for_Reflected_Cross_Site_Scripting/">WSTG-INPV-01</a> + <a href="https://wstg.owasp.org/v4.2/4-Web_Application_Security_Testing/07-Input_Validation_Testing/02-Testing_for_Stored_Cross_Site_Scripting/">WSTG-INPV-02</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> XSS is still the most-reported web finding, and it is the one clients most often argue is "just a popup". Your job is to turn the popup into a business story — a stored XSS in a support-ticket field runs in an admin's browser and steals their session, so you write it up with impact, not with <code>alert(1)</code>.
+  <strong>Interviews:</strong> "Walk me through how you test for XSS" is almost guaranteed. The answer that lands is <em>context first</em> — HTML body, attribute, JavaScript, URL — because the payload that fires depends entirely on where the input lands.
+  <strong>OSCP / engagements:</strong> a stored XSS that hits an admin panel is a path to an authenticated foothold, and reflected XSS chains neatly with CSRF and weak session handling from Chapter 6.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.6, 1.7 &amp; 2.5)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.6 you inventoried entry points. Why is a search box's <code>?q=</code> parameter a prime XSS candidate?</li>
+    <li>You fingerprinted the front end as Angular in 1.7. Does that push XSS toward the server reflecting input, or toward the browser's own DOM?</li>
+    <li>In 2.5 you checked security headers. What does a <code>Content-Security-Policy</code> do to an injected <code>&lt;script&gt;</code>?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Its value is almost always echoed straight back into the results page ("0 results for …") — a reflection you can test in one request. 2. A SPA renders most input client-side, so XSS often lives in the <em>DOM</em> (Chapter 11), but server-rendered error and email templates still reflect input too — test both. 3. A strict CSP can block inline <code>&lt;script&gt;</code> and untrusted sources, so a payload may reflect yet never execute — that is a mitigation to note, not proof the bug is absent.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: it's about output context, not input</h2>
+<p>Cross-site scripting happens when data you control is written into an HTML page that someone else's browser then parses, and the browser treats your data as <strong>markup or script</strong> instead of as text. WSTG splits it by <em>where the payload is stored before it reaches the victim</em>. <strong>Reflected XSS</strong> (INPV-01) bounces input straight back in the immediate response — a search term echoed into the results page — so the attacker delivers it in a crafted link or form the victim clicks. <strong>Stored XSS</strong> (INPV-02) lands the payload in the application first — a comment, a profile name, a filename, a support ticket — and the app serves it to every user who views that data later, with no link required. The deeper truth under both is the same: the vulnerability is a failure of <em>output encoding</em>, and the payload that fires depends on the <strong>context</strong> the input lands in — HTML body, an attribute, a block of JavaScript, or a URL. Get the context right and a one-line payload executes; get it wrong and nothing happens even on a genuinely vulnerable field.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every input that reaches a page.</p>
+<div class="method">
+  <div class="mhead">Test for reflected &amp; stored XSS — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify variables where application input is written back into a response, and confirm whether that input can break out of its output context and execute as script in another user's browser — in the immediate response (reflected) or when stored data is later rendered (stored).</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Anywhere input is echoed: search boxes, error and "no results" messages, URL and query parameters reflected into the page, and — for stored — comments, reviews, usernames, profile fields, filenames, and any admin-facing log or ticket view. First establish the <em>context</em> the value lands in by reading the raw HTML: inside the page body, inside an attribute like <code>value="…"</code>, inside a <code>&lt;script&gt;</code> block, or inside a URL. The context decides the payload.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Send a harmless unique marker, never a live payload — something like <code>xss7781&lt;&gt;"'</code>. Find it in the raw response and look at exactly how those five characters came back. If <code>&lt;</code>, <code>&gt;</code>, <code>"</code> and <code>'</code> are returned <em>un-encoded</em>, the field is a strong candidate; if they come back as <code>&amp;lt;</code> / <code>&amp;quot;</code>, output encoding is doing its job there.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Craft the payload <em>to the context</em>. In HTML body: <code>&lt;script&gt;…&lt;/script&gt;</code> or an <code>&lt;img src=x onerror=…&gt;</code>. In an attribute: close it first — <code>"&gt;&lt;script&gt;…</code> or inject an event handler like <code>" onmouseover="…</code>. In a JavaScript string: break out with <code>';…//</code>. If a filter strips <code>&lt;script&gt;</code>, try case, encoding, event handlers and external script includes (the WSTG bypass examples). For stored, submit through one page and look for execution on <em>every</em> page that renders the value.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Prove <em>execution</em>, not reflection: a payload that reads <code>document.domain</code> or <code>document.cookie</code>, or a DOM change, firing in the browser. Capture the request, the raw response showing the un-encoded payload, and a screenshot of it running. For stored XSS, capture the second request — the victim's view — because that is what shows cross-user impact.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Reflection without execution (the value is echoed but HTML-encoded); a payload that fires only in <em>your</em> browser because you pasted it into the DOM yourself (self-XSS, no delivery path); a strict CSP that blocks the injected script even though it reflects; and WAF-sanitised responses that look vulnerable in the request but are neutralised downstream.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You have found every reflection of your markers, identified each output context, and in each one the application either context-encodes the dangerous characters, enforces a CSP that blocks execution, or both — and stored inputs render encoded everywhere they appear, including admin views. Only then write "output is correctly encoded for its context," not before.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Script running in a victim's authenticated session can read their data, act as them, steal session tokens and keystrokes, and pivot to an admin account through a stored payload. It is account takeover and data theft driven entirely by the trust the user places in the client's own domain.</div></div>
+</div>
+
+<h2><span class="num">03</span>Four contexts, four payloads</h2>
+<p>The single most useful habit in XSS testing is to stop asking "is this field vulnerable?" and start asking "what is the output <em>context</em>, and what breaks out of it?" The same marker reflected in four places needs four different payloads.</p>
+<table>
+  <thead><tr><th>Where the input lands</th><th>What you must do</th><th>Example payload (as text)</th></tr></thead>
+  <tbody>
+    <tr><td><b>HTML body</b> — between tags</td><td>Introduce a new element</td><td><code>&lt;img src=x onerror=alert(document.domain)&gt;</code></td></tr>
+    <tr><td><b>Tag attribute</b> — inside <code>value="…"</code></td><td>Close the attribute/tag, then inject</td><td><code>"&gt;&lt;script&gt;alert(1)&lt;/script&gt;</code></td></tr>
+    <tr><td><b>JavaScript string</b> — inside a <code>&lt;script&gt;</code></td><td>Break out of the string, run code</td><td><code>';alert(document.domain)//</code></td></tr>
+    <tr><td><b>URL</b> — an <code>href</code> or <code>src</code></td><td>Switch the scheme to script</td><td><code>javascript:alert(document.domain)</code></td></tr>
+  </tbody>
+</table>
+<p class="muted">Reflected vs stored is about <em>delivery</em>, not about the payload: the context table above applies to both. Stored simply means the payload waits in the app and fires for whoever loads the page — which is why stored XSS in a shared or admin-viewed field is almost always the more severe finding.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Reflected XSS delivers a payload by link that the server echoes back; stored XSS saves it in the app and serves it to every later viewer">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Reflected vs stored — same payload, different delivery</text>
+
+  <!-- Reflected row -->
+  <text x="40" y="54" font-weight="700" fill="var(--ink)">Reflected</text>
+  <g>
+    <rect x="40" y="64" width="120" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="100" y="84" text-anchor="middle" font-weight="700">Attacker</text>
+    <text x="100" y="98" text-anchor="middle" fill="var(--muted)" font-size="10">crafts a link</text>
+  </g>
+  <text x="172" y="86" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="185" y="64" width="120" height="40" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="245" y="84" text-anchor="middle" font-weight="700">Victim clicks</text>
+    <text x="245" y="98" text-anchor="middle" fill="var(--muted)" font-size="10">?q=payload</text>
+  </g>
+  <text x="317" y="86" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="330" y="64" width="120" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="390" y="84" text-anchor="middle" font-weight="700">Server echoes</text>
+    <text x="390" y="98" text-anchor="middle" fill="var(--muted)" font-size="10">in the response</text>
+  </g>
+  <text x="462" y="86" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="475" y="64" width="125" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="537" y="84" text-anchor="middle" font-weight="700">Runs in browser</text>
+    <text x="537" y="98" text-anchor="middle" fill="var(--muted)" font-size="10">victim's session</text>
+  </g>
+
+  <!-- Stored row -->
+  <text x="40" y="150" font-weight="700" fill="var(--ink)">Stored</text>
+  <g>
+    <rect x="40" y="160" width="120" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="100" y="180" text-anchor="middle" font-weight="700">Attacker</text>
+    <text x="100" y="194" text-anchor="middle" fill="var(--muted)" font-size="10">posts a comment</text>
+  </g>
+  <text x="172" y="182" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="185" y="160" width="120" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="245" y="180" text-anchor="middle" font-weight="700">App stores it</text>
+    <text x="245" y="194" text-anchor="middle" fill="var(--muted)" font-size="10">database</text>
+  </g>
+  <text x="317" y="182" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="330" y="150" width="120" height="60" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="390" y="172" text-anchor="middle" font-weight="700">Every viewer</text>
+    <text x="390" y="188" text-anchor="middle" fill="var(--muted)" font-size="10">loads the page</text>
+    <text x="390" y="202" text-anchor="middle" fill="var(--muted)" font-size="10">incl. the admin</text>
+  </g>
+  <text x="462" y="182" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="475" y="160" width="125" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="537" y="180" text-anchor="middle" font-weight="700">Runs for all</text>
+    <text x="537" y="194" text-anchor="middle" fill="var(--muted)" font-size="10">no link needed</text>
+  </g>
+
+  <rect x="40" y="236" width="560" height="44" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="256" text-anchor="middle" font-weight="700">The bug is the same</text>
+  <text x="320" y="272" text-anchor="middle" fill="var(--muted)" font-size="11">input written into a page without context-correct output encoding — stored just removes the need to lure a click</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — find and fire XSS in Juice Shop</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Start Juice Shop in Docker. If <code>docker</code> isn't on your Windows PATH, open <code>wsl</code> and run it there: <code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>. The <code>curl</code> probes run from PowerShell (<code>curl.exe</code>) or inside WSL; the execution step happens in your <em>browser</em> at <code>http://localhost:3000</code>, because XSS fires in the page, not in curl. Juice Shop's search field is a real reflective sink — this reproduces its XSS challenge.</p></div>
+
+<ol class="steps">
+  <li><b>Probe the search sink with a marker (beat 3)</b>
+<pre><code><span class="c"># -s = silent (hide the progress meter); quote the URL so & isn't read by the shell</span>
+curl.exe -s "http://localhost:3000/rest/products/search?q=xss7781" </code></pre>
+<p class="explain">Send a unique, harmless marker through the <code>?q=</code> search parameter you inventoried back in 1.6. You are not attacking yet — you are confirming the value is reflected and spotting <em>where</em> it lands so you can pick the right payload. A unique string like <code>xss7781</code> is trivial to grep for in the response.</p></li>
+
+  <li><b>Read the context — encoded or raw?</b>
+<pre><code><span class="c"># pipe the response through findstr to pull only lines mentioning the marker</span>
+curl.exe -s "http://localhost:3000/rest/products/search?q=xss7781%3C%3E" | findstr "xss7781"</code></pre>
+<p class="explain"><code>%3C%3E</code> is a URL-encoded <code>&lt;&gt;</code>. The question is whether they come back as literal <code>&lt;&gt;</code> (raw — dangerous) or as <code>&amp;lt;&amp;gt;</code> (encoded — safe). Reading the raw bytes is how you learn the output context; never skip to a payload before you know it.</p></li>
+
+  <li><b>Fire the context-correct payload in the browser</b>
+<pre><code><span class="c"># type this into the Juice Shop search box in the browser (not curl):</span>
+&lt;iframe src="javascript:alert(`xss`)"&gt;</code></pre>
+<p class="explain">Juice Shop's search renders through an Angular sink that allows an <code>&lt;iframe&gt;</code> with a <code>javascript:</code> URL. When the page builds, the browser runs the URI and the alert fires — that is execution, the thing you must prove. A plain <code>&lt;script&gt;</code> is ignored here because Angular inserts it as inert markup, which is exactly why <em>context</em> drives the payload.</p></li>
+
+  <li><b>Confirm it's real, not self-XSS (beat 5)</b>
+<pre><code><span class="c"># swap the alert body to read the origin — proves it runs in THIS domain</span>
+&lt;iframe src="javascript:alert(document.domain)"&gt;</code></pre>
+<p class="explain">Showing <code>localhost</code> (or the client's domain) proves the script executes <em>in the application's origin</em>, with access to that origin's cookies and DOM. Note the delivery path too: the search term is in the URL, so this is reflected XSS you can hand to a victim as a link — not self-XSS you typed into your own console.</p></li>
+
+  <li><b>Probe a stored sink</b>
+<pre><code><span class="c"># stored XSS needs a field the app saves and shows to others — e.g. a product review.</span>
+<span class="c"># submit a review via the API, authenticated, with a payload in the message body:</span>
+curl.exe -s "http://localhost:3000/rest/products/1/reviews" -H "Content-Type: application/json" -H "Authorization: Bearer &lt;token&gt;" --data "{\"message\":\"&lt;img src=x onerror=alert(document.domain)&gt;\",\"author\":\"tester\"}"</code></pre>
+<p class="explain">Reflected fires once, for the person with the link; stored waits in the database and fires for <em>everyone</em> who later views that product. Submit through one request, then load the product page in the browser as another user and watch it run. That second view is the evidence that makes stored XSS a cross-user, high-severity finding.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If every reflection had come back HTML-encoded, every stored field rendered encoded on all views, and a strict CSP blocked inline script, you would write "output correctly encoded for its context." Here the search sink executed and the review stored, so you have two findings — document each in the TCS template with the request, the raw response showing the un-encoded payload, and a screenshot of it running, and set severity by <em>who</em> the script reaches.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the probe and the payloads</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s "http://localhost:3000/rest/products/search?q=xss7781"'>
+    <p class="task-text"><b>1.</b> Send a unique, harmless marker through Juice Shop's search parameter to test for reflection.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"search\\?q=|q=", "ok":"Targets the search sink", "miss":"Hit the ?q= search parameter"},
+        {"re":"[a-z0-9]{5,}", "ok":"Includes a unique marker", "miss":"Use a unique probe string you can grep for"} ]
+    </script>
+    <p class="model-note">Keep the first probe inert — a marker, not a payload — so a reflection can't be mistaken for execution.</p>
+  </div>
+  <div class="task" data-model='<script>alert(document.domain)</script>'>
+    <p class="task-text"><b>2.</b> Write an HTML-body-context payload that proves execution by reading the current origin.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"<script", "ok":"Opens a script tag", "miss":"Use a <script> tag for HTML-body context"},
+        {"re":"alert|prompt|confirm|print", "ok":"Calls a function to prove it runs", "miss":"Call alert()/print() to prove execution"},
+        {"re":"document\\.domain|document\\.cookie", "ok":"Reads the origin/cookies as proof", "miss":"Read document.domain so you prove the origin, not self-XSS"} ]
+    </script>
+    <p class="model-note"><code>document.domain</code> beats <code>alert(1)</code> in a report — it shows the script runs in the client's origin.</p>
+  </div>
+  <div class="task" data-model='"><img src=x onerror=alert(document.domain)>'>
+    <p class="task-text"><b>3.</b> The marker lands inside <code>value="…"</code>. Write a payload that breaks out of the attribute and executes.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"\"\\s*>|'\\s*>", "ok":"Closes the attribute and tag first", "miss":"Close the attribute/tag with \"> before injecting"},
+        {"re":"<img|<script|onmouseover|onerror|onfocus", "ok":"Injects an element or event handler", "miss":"Add a new tag or an event handler"},
+        {"re":"alert|prompt|confirm", "ok":"Proves execution", "miss":"Call alert() so execution is provable"} ]
+    </script>
+    <p class="model-note">In attribute context you must escape the quotes and tag before the browser will treat your input as new markup.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What actually makes a field vulnerable to XSS?</p>
+    <ol class="q-options">
+      <li>The field accepts more than 200 characters of input</li>
+      <li>The server stores the input in a relational database</li>
+      <li>Input is written into a page without context-correct output encoding</li>
+      <li>The page is served over HTTP instead of HTTPS</li>
+    </ol>
+    <div class="q-explain">XSS is an output-encoding failure. The browser parses attacker data as markup or script because the app didn't encode it for the context it was placed in.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. The core difference between reflected and stored XSS is:</p>
+    <ol class="q-options">
+      <li>Reflected uses JavaScript; stored uses HTML</li>
+      <li>Where the payload waits before reaching the victim — in the response vs in the app</li>
+      <li>Reflected is always critical; stored is always informational</li>
+      <li>Stored works only on HTTPS sites</li>
+    </ol>
+    <div class="q-explain">Reflected bounces straight back in the immediate response (needs a lured click); stored is saved by the app and served to everyone who views it later.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Your marker reflects inside <code>&lt;input value="HERE"&gt;</code>. What must your payload do first?</p>
+    <ol class="q-options">
+      <li>Close the attribute and tag — e.g. <code>"&gt;</code> — before injecting</li>
+      <li>Base64-encode the whole payload</li>
+      <li>Add a <code>Content-Type: text/html</code> header</li>
+      <li>Nothing special; <code>&lt;script&gt;</code> works anywhere</li>
+    </ol>
+    <div class="q-explain">In attribute context the browser won't treat your input as markup until you break out of the quotes and the tag. Context decides the payload.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. You inject <code>&lt;script&gt;alert(1)&lt;/script&gt;</code> and it appears in the page source as <code>&amp;lt;script&amp;gt;</code>. What do you conclude?</p>
+    <ol class="q-options">
+      <li>Confirmed XSS — the payload is in the page</li>
+      <li>The database is corrupted</li>
+      <li>You need to send the request 100 times</li>
+      <li>Output is HTML-encoded there — not a finding in that context</li>
+    </ol>
+    <div class="q-explain">Reflection is not execution. Encoded output (<code>&amp;lt;</code>) means the browser renders it as visible text, so that context is handling the input safely.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Why is a strong proof-of-concept <code>alert(document.domain)</code> rather than <code>alert(1)</code>?</p>
+    <ol class="q-options">
+      <li>It bypasses more filters automatically</li>
+      <li>It proves the script runs in the application's origin, not your own console</li>
+      <li>It runs faster in the browser</li>
+      <li>It is the only payload CSP allows</li>
+    </ol>
+    <div class="q-explain">Showing the current origin distinguishes a real cross-site execution from self-XSS, and it is the evidence a report needs.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.7)</span> You fingerprinted the app as a single-page Angular front end. What does that tell you about where to hunt for XSS?</p>
+    <ol class="q-options">
+      <li>XSS is impossible in SPAs</li>
+      <li>Only the server can ever reflect input</li>
+      <li>Much of it will be DOM-based in the browser, but server-rendered templates can still reflect — test both</li>
+      <li>You must switch to testing the database directly</li>
+    </ol>
+    <div class="q-explain">A SPA handles most input client-side, so DOM XSS (Chapter 11) is common — but error pages, emails and other server-rendered output still reflect input. The stack tells you where to look.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 2.5)</span> The app sets a strict <code>Content-Security-Policy</code>. How does that change your XSS result?</p>
+    <ol class="q-options">
+      <li>A payload may reflect yet be blocked from executing — note the mitigation, don't claim the bug is gone</li>
+      <li>CSP makes the server encode all output automatically</li>
+      <li>CSP removes the vulnerable parameter from the app</li>
+      <li>CSP has no effect on injected scripts at all</li>
+    </ol>
+    <div class="q-explain">CSP is a defence-in-depth control that can stop inline or untrusted scripts running. The injection flaw may still exist; you report both the flaw and that CSP currently blocks it.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is cross-site scripting, and what is the root cause?</p>
+  <p class="ivsay">"XSS is when data I control is written into a page and the victim's browser executes it as script instead of treating it as text. The root cause is missing or wrong <em>output encoding</em> — the app doesn't encode input for the context it's placed in, so my characters are parsed as markup. Reflected bounces back in the immediate response and needs a lured click; stored is saved and served to everyone who views it."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">Walk me through how you test a parameter for XSS.</p>
+  <p class="ivsay">"I send a unique, harmless marker with the special characters <code>&lt; &gt; " '</code> and find it in the raw response to learn the output context — HTML body, attribute, JavaScript or URL. Then I craft the payload to that context: a new tag in the body, breaking out of the quotes in an attribute, breaking the string in a script block. I confirm by proving execution with <code>document.domain</code>, and for stored I submit on one page and check it fires on every page that renders the value, including admin views."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your payload shows up in the page source. Is that a finding?</p>
+  <p class="ivsay">"Not on its own — reflection isn't execution. If it comes back HTML-encoded as <code>&amp;lt;script&amp;gt;</code> the browser shows it as text and that context is safe. It's only a finding when the characters return un-encoded <em>and</em> the browser actually runs the script. I also rule out self-XSS — where I pasted it into my own DOM with no delivery path — and I check whether a CSP blocks execution even when the input reflects."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is XSS fixed, and why does the fix work?</p>
+  <p class="ivsay">"Context-aware output encoding is the primary fix: encode on output for the exact context — HTML-entity encode for the body, attribute-encode inside attributes, JavaScript-encode inside scripts — so the data can never break out and become markup. Use a framework's auto-escaping and avoid sinks like <code>innerHTML</code>. Layer on a strict Content-Security-Policy and HttpOnly cookies so that even if something slips through, inline script is blocked and tokens can't be read. Input validation helps but isn't the fix, because the same input is safe or dangerous depending on where it's output."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You find a stored XSS in a customer support ticket field. How do you rate and report it?</p>
+  <p class="ivsay">"I ask who renders that field. If support agents or admins view tickets, my payload runs in <em>their</em> authenticated session — so this is high severity: session theft and actions as an admin, no click required from the attacker beyond filing a ticket. I prove it by filing a ticket as a low-privilege user and showing the script execute on the agent's ticket view, capture both requests and a screenshot, and write the business impact as account takeover of staff, not as a popup."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 3–5 against your Juice Shop and paste the search payload that fired plus the stored-review request. We'll decide the severity of each together, talk through HTML vs attribute vs JavaScript context, and write the stored one up in the TCS template with proper business impact.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/v4.2/4-Web_Application_Security_Testing/07-Input_Validation_Testing/01-Testing_for_Reflected_Cross_Site_Scripting/">WSTG-INPV-01 — Testing for Reflected Cross Site Scripting</a> and <a href="https://wstg.owasp.org/v4.2/4-Web_Application_Security_Testing/07-Input_Validation_Testing/02-Testing_for_Stored_Cross_Site_Scripting/">INPV-02 — Stored Cross Site Scripting</a>. ~12 minutes. The "Bypass XSS Filters" examples (tag-attribute value, different encoding, non-recursive filtering, external script) are the practical heart — read them with the context table above open.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/cross-site-scripting/reflected/lab-html-context-nothing-encoded">Reflected XSS into HTML context with nothing encoded</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/cross-site-scripting/stored/lab-html-context-nothing-encoded">Stored XSS into HTML context with nothing encoded</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/axss">XSS</a> <span class="tier tier-F">Free</span> &nbsp;·&nbsp; <a href="https://tryhackme.com/room/xss">Intro to Cross-site Scripting</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-sql-injection-fundamentals.html">Next: 7.2 · SQL injection fundamentals →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

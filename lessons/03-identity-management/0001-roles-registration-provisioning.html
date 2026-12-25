@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.1 · WSTG-IDNT-01/02/03 · Roles, registration &amp; provisioning</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 3 · Identity Management</a>
+  <span>›</span><span>Lesson 3.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 3 · Identity Management · Lesson 3.1 · WSTG-IDNT-01 + 02 + 03</p>
+<h1>Roles, registration &amp; provisioning</h1>
+<p class="subtitle">Before you attack a login, understand how the app hands out accounts and power.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> enumerate an app's roles and test whether registration or provisioning lets you get an account — or a role — you shouldn't have</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/07-Identity_Management/01-Role_Definitions/">WSTG 7.1</a> + <a href="https://wstg.owasp.org/latest/07-Identity_Management/02-User_Registration_Process/">7.2</a> + <a href="https://wstg.owasp.org/latest/07-Identity_Management/03-Account_Provisioning_Process/">7.3</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> identity management is the quiet chapter that hides loud findings. If a signup form lets you set your own <code>role</code>, or an app auto-grants admin to anyone with a <code>@client.com</code> address it never verified, that's a self-service privilege escalation — critical severity, and exactly the kind of business-logic flaw a scanner walks straight past.
+  <strong>Interviews:</strong> "How would you test an application's registration and role model?" separates people who only run tools from people who think about trust. The lifecycle view — <em>register → verify → provision → assign role</em> — is the structure they want to hear.
+  <strong>OSCP / engagements:</strong> getting a valid account is the first move on almost every web box. A registration flaw that mints you a privileged user is a foothold on a plate.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.5 &amp; 1.7)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.5 you grepped <code>main.js</code> and saw <code>{customer, deluxe, accounting, admin}</code>. What did that one line tell you?</li>
+    <li>You fingerprinted the app as a Node/Express + Angular SPA (1.7). Where does such an app usually create accounts — a server form, or an API endpoint?</li>
+    <li>Why is a hidden form field or JSON key an "entry point" just like a visible parameter?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. It enumerated the app's role model for free — the roles exist, and there's an <code>admin</code> one worth reaching. 2. An API endpoint (e.g. <code>POST /api/Users</code>); the SPA just posts JSON to it. 3. Because the server reads it and makes decisions on it — a <code>role</code> key the UI never shows is still something you can send.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: test the identity lifecycle, not just the login</h2>
+<p>Every account travels the same path: someone <strong>registers</strong> (or is <strong>provisioned</strong> by an admin), the app decides how far to <strong>trust</strong> them, and it pins a <strong>role</strong> that fixes what they can do. This lesson tests the three links in that chain. <strong>Role definitions</strong> (7.1) asks what roles exist and whether you can switch into one. <strong>User registration</strong> (7.2) asks whether the signup process lets just anyone in, lets one person register many times, or lets you pick your own role. <strong>Account provisioning</strong> (7.3) asks the same of the admin-driven path: who can create accounts, and can they create one more powerful than themselves? The recurring question is simple — <em>can I get an account, or a role, the business never meant me to have?</em> Note the trap WSTG flags up front: finding that roles exist is <em>not</em> a vulnerability on its own; the finding is reaching or assigning one you shouldn't.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test roles, registration &amp; provisioning — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify and document every role the app uses, then test whether registration or provisioning lets you obtain an account, duplicate an identity, or hold a role (or privileges) beyond what the business intends.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The signup form and its underlying API, the invitation flow, the admin user-management screen, and anywhere a role is carried as data — a cookie like <code>role=admin</code> or <code>isAdmin=true</code>, an account field like <code>Role: manager</code>, a hidden JSON key, or a signup that trusts a trusted-domain email. Role names themselves leak from docs, HTML comments, <code>main.js</code>, and paths like <code>/admin</code>, <code>/mod</code>, <code>/backups</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Register one ordinary account and watch the request in a proxy. Map which roles exist and <em>how</em> a role is assigned — is it set server-side, carried in a cookie or parameter, or inferred from the email domain? That tells you where to push.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Tamper the role: add or change a <code>role</code> / <code>isAdmin</code> field in the register or invite request. Register with a <em>trusted-domain</em> address you can't read, and with look-alike domains (<code>notexample.org</code>, <code>@example.org.attacker.com</code>). Try to register a reserved name (<code>admin</code>) or the same identity twice. In invite and admin flows, swap the tenant/organization ID, and try to provision an account above your own privilege.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The elevated account must actually <em>wield</em> the extra power — it loads the admin area, or performs a privileged action end-to-end. A <code>role</code> field you sent that the server ignored is not a finding; proving the created account is genuinely privileged is.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Roles that exist but are enforced by a server-side signature and can't be switched (WSTG warns of this explicitly); a <code>role</code> parameter the back end discards; usernames the app treats as public by design; and an invitation that still requires acceptance and address verification before any access is granted.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You've mapped the roles and tested registration, invitation and admin provisioning for self-elevation, duplicate and reserved identities, trusted-domain abuse and cross-tenant swaps — and every path enforces the role policy server-side. Then identity provisioning is sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A self-service privileged account is a full compromise with no exploit required. Weak registration also invites fraud, spam and duplicate-identity abuse, and provisioning flaws let an insider silently mint admin accounts that bypass the maker-checker controls the business relies on.</div></div>
+</div>
+
+<h2><span class="num">03</span>The three tests, side by side</h2>
+<table>
+  <thead><tr><th>Test</th><th>The question it answers</th><th>What you actually do</th></tr></thead>
+  <tbody>
+    <tr><td><b>7.1 Role definitions</b></td><td>What roles exist, and can I switch into one?</td><td>Enumerate roles (docs, comments, <code>main.js</code>, fuzz <code>role=</code>/<code>isAdmin</code>, probe <code>/admin</code>); try to access each; review whether a role can self-elevate.</td></tr>
+    <tr><td><b>7.2 Registration</b></td><td>Does signup match the business's identity bar?</td><td>Can anyone register? Vetted or auto-granted? Same identity many times? Can you pick a role? What proof of identity is required — and is it verified or forgeable?</td></tr>
+    <tr><td><b>7.3 Provisioning</b></td><td>Who can create accounts, and of what power?</td><td>Which roles provision users; can an admin make other admins, or accounts above their own privilege; can they de-provision themselves; what happens to a removed user's data?</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's worked example is WordPress: registration asks only for a username and an email, and the password is set via a link to that mailbox — so the <em>only</em> identity requirement is access to the inbox. A privileged action like account deletion, by contrast, should use a maker-checker step or MFA (the 2020 Twitter incident is the textbook cautionary tale).</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The account lifecycle from registration to role assignment, with the attack point at each stage">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The identity lifecycle — and where each test pushes</text>
+
+  <g>
+    <rect x="30" y="44" width="130" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="95" y="66" text-anchor="middle" font-weight="700">Register / Invite</text>
+    <text x="95" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">7.2</text>
+  </g>
+  <text x="172" y="71" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="185" y="44" width="130" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="250" y="66" text-anchor="middle" font-weight="700">Provision</text>
+    <text x="250" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">7.3 · admin creates</text>
+  </g>
+  <text x="327" y="71" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="340" y="44" width="130" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="405" y="66" text-anchor="middle" font-weight="700">Assign role</text>
+    <text x="405" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">7.1 · RBAC</text>
+  </g>
+  <text x="482" y="71" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="495" y="44" width="115" height="46" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="552" y="66" text-anchor="middle" font-weight="700">Account</text>
+    <text x="552" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">customer…admin</text>
+  </g>
+
+  <g font-size="11">
+    <rect x="30" y="130" width="130" height="58" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="95" y="150" text-anchor="middle" fill="var(--ink)" font-weight="700">Push here</text>
+    <text x="95" y="166" text-anchor="middle" fill="var(--muted)">anyone can join?</text>
+    <text x="95" y="180" text-anchor="middle" fill="var(--muted)">duplicate / reserved?</text>
+  </g>
+  <g font-size="11">
+    <rect x="185" y="130" width="130" height="58" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="250" y="150" text-anchor="middle" fill="var(--ink)" font-weight="700">Push here</text>
+    <text x="250" y="166" text-anchor="middle" fill="var(--muted)">cross-tenant ID?</text>
+    <text x="250" y="180" text-anchor="middle" fill="var(--muted)">above own power?</text>
+  </g>
+  <g font-size="11">
+    <rect x="340" y="130" width="130" height="58" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="405" y="150" text-anchor="middle" fill="var(--ink)" font-weight="700">Push here</text>
+    <text x="405" y="166" text-anchor="middle" fill="var(--muted)">role=admin set by you?</text>
+    <text x="405" y="180" text-anchor="middle" fill="var(--muted)">trusted-domain email?</text>
+  </g>
+
+  <text x="95" y="112" text-anchor="middle" fill="var(--muted)" font-size="18">↑</text>
+  <text x="250" y="112" text-anchor="middle" fill="var(--muted)" font-size="18">↑</text>
+  <text x="405" y="112" text-anchor="middle" fill="var(--muted)" font-size="18">↑</text>
+
+  <rect x="30" y="226" width="580" height="48" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="246" text-anchor="middle" font-weight="700">Confirm, don't assume</text>
+  <text x="320" y="264" text-anchor="middle" fill="var(--muted)" font-size="11">a role that exists, or a field you sent, is nothing until the created account truly performs a privileged action</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — mint an admin on Juice Shop's registration</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Docker Desktop running, Juice Shop up (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>). All steps use <code>curl.exe</code> — nothing to install. Watch the same requests in Burp if you prefer a GUI. This reproduces Juice Shop's <em>Admin Registration</em> challenge: the signup API trusts a <code>role</code> field you were never meant to send.</p></div>
+
+<ol class="steps">
+  <li><b>Map the roles first (ties to 1.5)</b>
+<pre><code>curl.exe -s http://localhost:3000/main.js | Select-String "customer","accounting","admin"</code></pre>
+<p class="explain">Recon already handed you the role model. You know an <code>admin</code> role exists and is worth reaching — that's your target before you touch the signup form. Enumerating roles like this <em>is</em> test 7.1's "roles identification" step.</p></li>
+
+  <li><b>Register an ordinary user through the API</b>
+<pre><code>curl.exe -s http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{\"email\":\"user1@test.local\",\"password\":\"Pentest123\",\"passwordRepeat\":\"Pentest123\"}"</code></pre>
+<p class="explain">This is the baseline (beat 3): a normal registration. The response shows the created user object — note it comes back with <code>"role":"customer"</code>, assigned <em>server-side</em>. Now you know the shape of the request and the field that carries the role.</p></li>
+
+  <li><b>Escalate — send your own role</b>
+<pre><code>curl.exe -s http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{\"email\":\"admin1@test.local\",\"password\":\"Pentest123\",\"passwordRepeat\":\"Pentest123\",\"role\":\"admin\"}"</code></pre>
+<p class="explain">You added one key the UI never sends. The API mass-assigns it, and the response now reads <code>"role":"admin"</code> — you registered <em>for a different role</em>, exactly the abuse 7.2 asks about ("can users register for different roles?"). This is self-service privilege escalation.</p></li>
+
+  <li><b>Confirm it's real — log in and check who you are</b>
+<pre><code><span class="c"># log in, grab the token, then ask the app your identity</span>
+curl.exe -s http://localhost:3000/rest/user/whoami -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Beat 5 in action: the finding isn't the <code>role</code> field, it's that the account genuinely <em>is</em> admin. Confirm by logging in and hitting an admin-only area (<code>/#/administration</code>). An account that can't actually use the power is just noise.</p></li>
+
+  <li><b>Test the duplicate / reserved-name rules</b>
+<pre><code>curl.exe -s http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{\"email\":\"user1@test.local\",\"password\":\"Pentest123\",\"passwordRepeat\":\"Pentest123\"}"</code></pre>
+<p class="explain">Re-register the same email from step 2. A sound app rejects the duplicate identity; if it silently creates a second account, that's a 7.2 weakness ("can the same identity register multiple times?"). The same thinking applies to reserved names like <code>admin</code> at signup or on the profile-edit page.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You mapped the roles, tested registration for role tampering, trusted-domain abuse, duplicates and reserved names, and confirmed any elevated account actually wields its power. If every path had enforced the role server-side, you'd write "provisioning sound." Here it didn't — you have a critical finding to document in the TCS template with the request, the response showing <code>role:admin</code>, and proof you reached the admin area.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{email:user1@test.local,password:Pentest123,passwordRepeat:Pentest123}"'>
+    <p class="task-text"><b>1.</b> Register an ordinary user on Juice Shop by POSTing JSON to the registration API.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/api/Users", "ok":"Hits the registration API", "miss":"Target /api/Users"},
+        {"re":"--data|-d |application/json", "ok":"Sends a JSON body", "miss":"POST a JSON body (--data + Content-Type: application/json)"} ]
+    </script>
+    <p class="model-note">In Git Bash drop the <code>.exe</code> and use single quotes around the JSON.</p>
+  </div>
+  <div class="task" data-model='curl.exe http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{email:admin1@test.local,password:Pentest123,passwordRepeat:Pentest123,role:admin}"'>
+    <p class="task-text"><b>2.</b> Attempt the privilege escalation: register a user with an attacker-chosen <code>role</code> of <code>admin</code>.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/api/Users", "ok":"Hits the registration API", "miss":"Target /api/Users"},
+        {"re":"role", "ok":"Includes a role field", "miss":"Add a role field to the body"},
+        {"re":"admin", "ok":"Sets it to admin", "miss":"Set the role value to admin"} ]
+    </script>
+    <p class="model-note">The whole trick is one extra JSON key the UI never sends — classic mass assignment.</p>
+  </div>
+  <div class="task" data-model='curl.exe http://localhost:3000/rest/user/whoami -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>3.</b> Confirm the new account's role by asking the app who you are (authenticated with the login token).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"whoami|rest/user", "ok":"Checks the current identity", "miss":"Call /rest/user/whoami"},
+        {"re":"Authorization|Bearer", "ok":"Sends the auth token", "miss":"Add the Authorization: Bearer header"} ]
+    </script>
+    <p class="model-note">No token = the app answers as an anonymous user, so the check means nothing.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What does a role-based access control (RBAC) model actually decide?</p>
+    <ol class="q-options">
+      <li>Which TLS ciphers the server will negotiate per user</li>
+      <li>Which tasks and actions each type of user is allowed to perform</li>
+      <li>How quickly the application responds to each request</li>
+      <li>Which database engine stores each user's records</li>
+    </ol>
+    <div class="q-explain">Roles (admin, auditor, support, customer…) map users to the set of tasks they may carry out. Testing them means asking what roles exist and whether you can switch into one.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. Which of these is a tell that a role is carried as tamperable <em>data</em> rather than enforced server-side?</p>
+    <ol class="q-options">
+      <li>The login page is served over HTTPS with HSTS</li>
+      <li>The app shows a spinner while the dashboard loads</li>
+      <li>A cookie or field such as <code>isAdmin=true</code> or <code>role=manager</code></li>
+      <li>The response includes a cache-control header</li>
+    </ol>
+    <div class="q-explain">WSTG lists fuzzing cookie and account variables like <code>role=admin</code> / <code>isAdmin=True</code> — a role expressed as client-visible data is a prompt to try changing it.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. You enumerate that the app has <code>admin</code>, <code>auditor</code> and <code>customer</code> roles. Is that a finding?</p>
+    <ol class="q-options">
+      <li>No — roles existing isn't a vuln unless you can reach or assign one you shouldn't</li>
+      <li>Yes — any application that defines an admin role is automatically vulnerable</li>
+      <li>Yes — but only if there are more than three roles defined</li>
+      <li>No — role names are never relevant to a security assessment</li>
+    </ol>
+    <div class="q-explain">WSTG says so plainly: "finding that roles exist doesn't mean they're a vulnerability." The finding is switching into a role, or being granted one, against policy.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. An app auto-grants a privileged role to anyone who registers with an <code>@example.org</code> email. Why is that dangerous?</p>
+    <ol class="q-options">
+      <li>Because privileged roles always slow the application down</li>
+      <li>Because email addresses cannot be used as usernames at all</li>
+      <li>Because the role name is visible in the page source</li>
+      <li>Because if the address isn't verified, an attacker just registers one on that domain</li>
+    </ol>
+    <div class="q-explain">Domain-based trust is only safe if ownership of the address is proven. Without verification, registering <code>anything@example.org</code> hands the attacker the privileged account.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. The app grants the role if the email ends in <code>example.org</code>. Which address most likely slips past that check?</p>
+    <ol class="q-options">
+      <li>A plain <code>user@example.com</code> with no relation to the domain</li>
+      <li><code>attacker@notexample.org</code>, exploiting the partial match</li>
+      <li>A correctly formed <code>user@example.org</code> they truly own</li>
+      <li>An address with no <code>@</code> sign in it at all</li>
+    </ol>
+    <div class="q-explain">A naive "ends in <code>example.org</code>" check also passes <code>notexample.org</code>; a "contains <code>@example.org</code>" check passes <code>@example.org.attacker.com</code>. Partial matching is the bug.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.5)</span> Reading <code>main.js</code> revealed <code>{customer, deluxe, accounting, admin}</code>. How does that help here?</p>
+    <ol class="q-options">
+      <li>It proves the JavaScript bundle is minified correctly</li>
+      <li>It shows the app is written in Angular rather than React</li>
+      <li>It hands you the application's role list without any guesswork</li>
+      <li>It confirms the page will render the same for every user</li>
+    </ol>
+    <div class="q-explain">The front end ships the whole role model to every visitor. That's the "roles identification" step of 7.1 done for free — you now know <code>admin</code> is the role to aim for.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 1.6)</span> Why does the signup <code>role</code> key count as an entry point even though no form field shows it?</p>
+    <ol class="q-options">
+      <li>Because the server reads and acts on it, so you can send it whether the UI does or not</li>
+      <li>Because every JSON key in a request is required by the HTTP specification</li>
+      <li>Because hidden keys are automatically encrypted in transit</li>
+      <li>Because the browser refuses to submit a form without it</li>
+    </ol>
+    <div class="q-explain">Entry points are anything the server consumes — params, hidden fields, headers, cookies, JSON keys. A <code>role</code> the UI never sends is still an input you can add and the back end may trust.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is role-based access control, and why do you test role definitions?</p>
+  <p class="ivsay">"RBAC is the model that maps each user to a role — admin, auditor, support, customer — and the role fixes what actions they can perform. I test it because the design is where privilege boundaries are set: I enumerate what roles exist, try to switch into ones I shouldn't hold, and review whether any role can quietly self-elevate. Finding the roles isn't the finding — reaching or being granted one against policy is."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an application's registration and account-provisioning?</p>
+  <p class="ivsay">"I register one normal account in a proxy and map how a role is assigned — server-side, in a cookie or parameter, or from the email domain. Then I push each weak point: add a <code>role</code> field to the signup or invite, register with a trusted-domain or look-alike address, try the same identity twice and reserved names like <code>admin</code>, and on admin flows I swap tenant IDs and try to provision above my own privilege. Every candidate I confirm by making the account actually use the extra power before I report it."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You add <code>"role":"admin"</code> to the signup request. When is that actually a finding?</p>
+  <p class="ivsay">"Only if the server honours it. Many apps assign the role server-side and silently drop a <code>role</code> you send, or protect it with a signed value — then it's a false positive. It's a finding when the created account comes back as admin <em>and</em> can perform an admin action end-to-end — load the admin panel, delete a user. I prove the privilege is real; I don't report the field I sent."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should registration and role assignment be built so this can't happen?</p>
+  <p class="ivsay">"Assign roles strictly server-side from trusted state, never from client input — ignore or reject any <code>role</code> field in a signup or invite. Enforce the organisation's policy on every provisioning path so no one can grant a role above their own, and use a maker-checker step or MFA for sensitive admin actions. Don't grant anything that depends on an email address until ownership is verified, and canonicalise identities so the same person can't register twice or claim a reserved name."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client's app auto-promotes any <code>@client.com</code> registrant to staff. What do you do?</p>
+  <p class="ivsay">"First I check whether the address is verified before the role is granted — if it isn't, I register a <code>@client.com</code> address I don't control and see if I get staff access; that's a critical privilege-escalation finding. I also test the matching logic with <code>notclient.com</code> and <code>@client.com.attacker.test</code> for partial-match bypasses. I confirm the elevated account can actually use staff functions, capture the request and response as evidence, and recommend verifying ownership before any domain-based trust is applied."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#identity">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–4 against your Juice Shop and paste the response that comes back with <code>role:admin</code> — we'll write it up as a finding together, decide its severity, and talk through how mass assignment on a registration endpoint turns into full compromise.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/07-Identity_Management/01-Role_Definitions/">WSTG 7.1 — Role Definitions</a>, <a href="https://wstg.owasp.org/latest/07-Identity_Management/02-User_Registration_Process/">7.2 — User Registration Process</a> and <a href="https://wstg.owasp.org/latest/07-Identity_Management/03-Account_Provisioning_Process/">7.3 — Account Provisioning Process</a>. ~12 minutes. The 7.2 "invitation flows" section (cross-tenant IDs, token binding, revocation) is the modern, SaaS-relevant part worth a careful read.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/access-control/lab-user-role-controlled-by-request-parameter">User role controlled by request parameter</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/owaspbrokenaccesscontrol">Broken Access Control</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-account-enumeration.html">Next: 3.2 · Account enumeration →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

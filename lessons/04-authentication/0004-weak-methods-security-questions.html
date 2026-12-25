@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.4 · WSTG-ATHN-06/07 · Weak methods &amp; security questions</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Lesson 4.4</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · Lesson 4.4 · WSTG-ATHN-06 + WSTG-ATHN-07</p>
+<h1>Weak methods &amp; security questions</h1>
+<p class="subtitle">A password policy is a control you can test — and a "secret question" is a password the internet already knows.</p>
+<div class="meta">
+  <span><b>Time</b> ~35 min</span>
+  <span><b>You'll be able to</b> assess a password policy against modern guidance, and judge whether security questions weaken the account</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/08-Authentication/06-Weak_Authentication_Methods/">WSTG 8.6</a> + <a href="https://wstg.owasp.org/latest/08-Authentication/07-Weak_Security_Question_Answer/">8.7</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> "the application accepts <code>Password1</code>" and "account recovery relies on a security question answerable from LinkedIn" are both standard medium findings that clients can fix cheaply — and modern guidance now lets you report the <em>presence</em> of security questions as a weakness in its own right.
+  <strong>Interviews:</strong> this is where "what does NIST say about password expiry?" and "why are security questions bad?" come up. The up-to-date answers — don't force rotation, don't use KBA — mark you as someone who reads current standards, not 2010 advice.
+  <strong>OSCP / engagements:</strong> a weak policy means your brute-force word list is small and your spray is likely to land; a guessable recovery answer is a foothold with zero exploitation.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (4.1 &amp; 3.2)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 4.1 you ran a password word list at a login. How does a <em>weak password policy</em> change how likely that attack is to succeed?</li>
+    <li>In 3.2 you enumerated valid usernames. Why does that make self-generated security questions easy to harvest at scale?</li>
+    <li>If a login is perfectly hardened but recovery asks "mother's maiden name", which one is the real attack surface?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. A weak policy shrinks the keyspace — common passwords are allowed, so a small list sprays successfully; a strong policy forces length and complexity that defeat the dictionary. 2. If you can enumerate accounts <em>and</em> the reset flow shows each user's self-chosen question, you can pull hundreds of questions and find the weak ones. 3. Recovery — a chain is only as strong as its weakest link, and a guessable question quietly becomes the account's real password.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the weakest credential wins</h2>
+<p>An account is only as strong as the easiest way in, and these two tests examine two soft spots. <strong>Weak authentication methods</strong> (8.6) is about the password policy and any credential used in a password's place: <em>the password represents the keys to the kingdom, but is often subverted by users in the name of usability.</em> You assess length, complexity, reuse, ageing, and whether the app permits the perennial favourites — <code>123456</code>, <code>password</code>, <code>qwerty</code>, <code>Password1</code> — plus any <em>weaker alternative credential</em> treated like a password: a PIN, a birthdate, a social security number. <strong>Weak security question answers</strong> (8.7) is about the recovery backstop that so often undoes a strong login. The modern verdict is stark: <em>security questions are no longer considered good practice</em> — NIST says verifiers SHALL NOT use knowledge-based authentication, and OWASP ASVS requires they not be present at all — so their mere presence is reportable, on top of any weakness in the questions themselves.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on the signup, change-password and recovery flows.</p>
+<div class="method">
+  <div class="mhead">Test weak methods &amp; security questions — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine the application's resistance to password guessing by evaluating the length, complexity, reuse and ageing rules; identify whether any weaker credential or security question is used as an authenticator, a recovery step, or step-up verification, and whether it can be the sole factor.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The registration and change-password forms (where the policy is enforced or not), any credential used in place of a password (<code>PIN</code>, birthdate, <code>SSN</code>), and the "forgot password"/security-question flow. Tells: a form that accepts <code>Password1</code>, a reset that offers "answer a security question instead", and a recovery endpoint that returns the question text for any username.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Try to set an obviously weak password (<code>Password1</code>, <code>123456</code>) at signup or password change — does it take? Separately, walk the recovery flow and collect the security questions offered, noting whether the app even uses them.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Probe the full policy: permitted character sets, min/max length, whether the username or name is allowed in the password, whether password history (and the "change 5 times to restore my old one" trick) is enforced, and whether ageing is sanely applied — note that <em>NIST and NCSC recommend against forced expiry</em>. For questions: test whether answering one <em>downgrades</em> a stronger factor (skips <code>MFA</code> or an emailed link), whether comparison is case/whitespace-insensitive, whether answers are returned in an API response or the DOM, whether the question leaks for unknown users (enumeration), and whether answers are brute-forcible or discoverable by <code>OSINT</code> (only on accounts you're authorized to test).</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>For the policy: capture the request setting a weak/common password that was accepted. For questions: demonstrate recovery of an account using a guessed, brute-forced or looked-up answer — or show that a single security answer replaced <code>MFA</code>/an email link — and capture the flow. Proof is the weak credential accepted, or the account recovered through the weak question.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A policy that merely lacks forced 90-day expiry is <em>not</em> a finding — current guidance is against rotation. A security question used only as an <em>additional</em> factor on top of a verified reset link is far weaker than one used as the sole recovery, so don't rate them the same. And an answer field that <em>looks</em> guessable but is rate-limited and locked after a few tries is harder to exploit than one with unlimited attempts.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The policy enforces sensible length and complexity, blocks common passwords and the username-in-password, doesn't force arbitrary rotation, and no weaker credential stands in for the password; and either there are no security questions at all, or they can never be the sole recovery factor, are rate-limited, stored hashed, and don't downgrade a stronger factor. Then the credential surface is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A weak policy means accounts fall to dictionary and spraying attacks at scale — mass takeover. A guessable or OSINT-discoverable security answer, or one that can replace a stronger factor, turns account recovery into the easiest path in, bypassing every other control the login worked hard to enforce.</div></div>
+</div>
+
+<h2><span class="num">03</span>Why "secret questions" fail — and what the standards now say</h2>
+<table>
+  <thead><tr><th>Weakness</th><th>Example question</th><th>Why the answer isn't secret</th></tr></thead>
+  <tbody>
+    <tr><td><b>Known to close contacts</b></td><td>"Mother's maiden name?" · "Date of birth?"</td><td>Family, friends, and public records hold it</td></tr>
+    <tr><td><b>Easily guessable</b></td><td>"Favourite colour?" · "Favourite team?"</td><td>Tiny answer space — statistically guessable</td></tr>
+    <tr><td><b>Brute-forcible</b></td><td>"First name of your favourite teacher?"</td><td>A name list scripts the whole attack</td></tr>
+    <tr><td><b>Publicly discoverable</b></td><td>"Favourite movie?"</td><td>It's on the user's social media</td></tr>
+    <tr><td><b>Self-generated nonsense</b></td><td>"What is 1+1?" · "My password is S3curIty!"</td><td>Users undermine the mechanism themselves</td></tr>
+  </tbody>
+</table>
+<p class="muted">The current guidance is the headline: <em>NIST SP 800-63B SHALL NOT prompt for knowledge-based authentication</em>, and <em>ASVS 6.4.2 requires that security questions are not present.</em> So report their presence itself — then, if they can't be removed yet, they should be a hashed, rate-limited, non-sole factor with no user-defined questions. <b>A security-question scheme is only as strong as its weakest question.</b></p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 275" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A hardened login undone by a weak recovery path that downgrades stronger factors">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The recovery path is the back door around a strong login</text>
+
+  <!-- strong front -->
+  <g>
+    <rect x="30" y="52" width="180" height="72" rx="8" fill="none" stroke="var(--rule)"/>
+    <text x="120" y="76" text-anchor="middle" font-weight="700">Primary login</text>
+    <text x="120" y="95" text-anchor="middle" fill="var(--muted)" font-size="11">strong policy + MFA</text>
+    <text x="120" y="111" text-anchor="middle" fill="var(--muted)" font-size="11">hard to beat ✓</text>
+  </g>
+  <text x="235" y="92" text-anchor="middle" fill="var(--muted)" font-size="18">vs</text>
+
+  <!-- weak recovery -->
+  <g>
+    <rect x="260" y="52" width="350" height="72" rx="8" fill="none" stroke="var(--accent)"/>
+    <text x="435" y="74" text-anchor="middle" font-weight="700" fill="var(--accent)">"Forgot password → answer a security question"</text>
+    <text x="435" y="94" text-anchor="middle" fill="var(--muted)" font-size="11">single question · case-insensitive · unlimited tries</text>
+    <text x="435" y="110" text-anchor="middle" fill="var(--muted)" font-size="11">answer = mother's maiden name (public record)</text>
+  </g>
+
+  <!-- downgrade arrow -->
+  <text x="435" y="146" text-anchor="middle" fill="var(--muted)" font-size="11">↓ downgrade: skips MFA / email link</text>
+
+  <rect x="260" y="156" width="350" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+  <text x="435" y="180" text-anchor="middle" font-weight="700">Attacker resets the password — no exploit needed</text>
+
+  <!-- fix -->
+  <rect x="30" y="218" width="580" height="42" rx="6" fill="var(--rule)" opacity="0.16" stroke="var(--rule)"/>
+  <text x="320" y="238" text-anchor="middle" font-weight="700">Fix: remove security questions (NIST/ASVS); recover via a verified link or code that preserves MFA</text>
+  <text x="320" y="253" text-anchor="middle" fill="var(--muted)" font-size="11">a recovery path must be at least as strong as the login it can replace</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — policy &amp; recovery on Juice Shop</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop at <code>http://localhost:3000</code>. <code>curl.exe</code> only. Juice Shop uses security questions for password reset (its <em>Reset Bender's/Jim's password</em> challenges), and its password policy is deliberately loose — both make it a clean 8.6/8.7 target.</p></div>
+
+<ol class="steps">
+  <li><b>Test the password policy with a common password</b>
+<pre><code>curl.exe -s -i http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{\"email\":\"weak1@test.local\",\"password\":\"Password1\",\"passwordRepeat\":\"Password1\"}"</code></pre>
+<p class="explain">If registration accepts <code>Password1</code> (or <code>123456</code>), the policy permits exactly the passwords every word list tries first — the 8.6 finding. Note the minimum length and whether the username is allowed inside the password while you're here.</p></li>
+
+  <li><b>Pull the security questions the app offers</b>
+<pre><code>curl.exe -s "http://localhost:3000/api/SecurityQuestions"</code></pre>
+<p class="explain">Juice Shop exposes its question bank — read it and categorise each against the table above (known to contacts, guessable, brute-forcible, public). A bank full of "your eldest sibling's middle name" questions is weak before anyone even answers one.</p></li>
+
+  <li><b>Check whether the reset flow leaks the question per user</b>
+<pre><code>curl.exe -s "http://localhost:3000/rest/user/security-question?email=admin@juice-sh.op"</code></pre>
+<p class="explain">If the app returns a user's chosen question for any email you supply, you can enumerate questions at scale (tying to 3.2) and pick the weakest accounts to target. Note too whether a <em>valid</em> email returns a question while an invalid one returns <code>{}</code> — that's also user enumeration.</p></li>
+
+  <li><b>Probe answer-matching leniency</b>
+<pre><code><span class="c"># submit the same answer with different case / trailing space — both accepted?</span>
+curl.exe -s -i http://localhost:3000/rest/user/reset-password -H "Content-Type: application/json" --data "{\"email\":\"jim@juice-sh.op\",\"answer\":\"Samuel\",\"new\":\"Pentest123\",\"repeat\":\"Pentest123\"}"</code></pre>
+<p class="explain">If <code>Samuel</code>, <code>samuel</code> and <code>samuel </code> all pass, the comparison is case- and whitespace-insensitive — it shrinks the guess space and makes brute force easier. A looked-up or guessed answer here recovers the account with no password at all.</p></li>
+
+  <li><b>Judge whether recovery downgrades a stronger factor</b>
+<pre><code><span class="c"># observe: did answering the question skip any MFA or email-link step the login uses?</span></code></pre>
+<p class="explain">Walk the whole flow and ask the 8.7 downgrade question: did a single security answer let you reset the password without the email link or MFA the normal login enforces? If so, the weak factor replaced the strong one — the most serious shape of this bug.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You tested the policy with common passwords, read the question bank, checked for per-user question leaks and lenient matching, and judged whether the question downgrades a stronger factor. On Juice Shop the loose policy and guessable security-question reset are both findings — write them in the TCS template, and remember you can report the <em>presence</em> of security questions on its own per NIST/ASVS. On a hardened app with a strong policy and no KBA, you'd record "credential surface sound."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe http://localhost:3000/api/Users -H "Content-Type: application/json" --data "{email:weak1@test.local,password:Password1,passwordRepeat:Password1}"'>
+    <p class="task-text"><b>1.</b> Test whether the registration policy accepts the common password <code>Password1</code>.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/api/Users|register|/login", "ok":"Hits a credential-setting endpoint", "miss":"Target the registration endpoint"},
+        {"re":"Password1|123456|password", "ok":"Tries a common password", "miss":"Use a common password like Password1"} ]
+    </script>
+    <p class="model-note">If it's accepted, the policy permits exactly what every dictionary tries first — that's the 8.6 finding.</p>
+  </div>
+  <div class="task" data-model='curl.exe "http://localhost:3000/rest/user/security-question?email=admin@juice-sh.op"'>
+    <p class="task-text"><b>2.</b> Retrieve the security question tied to a given account to assess (and enumerate) it.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"security-question|SecurityQuestion", "ok":"Hits the security-question endpoint", "miss":"Query the security-question endpoint"},
+        {"re":"email=", "ok":"Supplies a target email", "miss":"Pass an email to look up"} ]
+    </script>
+    <p class="model-note">A question returned for any email you supply is an enumeration + target-selection primitive in one.</p>
+  </div>
+  <div class="task" data-model='curl.exe http://localhost:3000/rest/user/reset-password -H "Content-Type: application/json" --data "{email:jim@juice-sh.op,answer:Samuel,new:Pentest123,repeat:Pentest123}"'>
+    <p class="task-text"><b>3.</b> Attempt an account recovery using a guessed security-question answer.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"reset-password|reset", "ok":"Hits the reset flow", "miss":"Target the reset-password endpoint"},
+        {"re":"answer", "ok":"Submits a security answer", "miss":"Include the security-question answer"},
+        {"re":"new|password", "ok":"Sets a new password", "miss":"Supply the new password" } ]
+    </script>
+    <p class="model-note">A guessed or looked-up answer that resets the password is account takeover with no password guessing at all.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What is current NIST/NCSC guidance on forcing users to change passwords on a schedule?</p>
+    <ol class="q-options">
+      <li>Force a change every 30 days for all accounts</li>
+      <li>Force a change every 90 days for privileged accounts only</li>
+      <li>Don't force regular expiry; change only on evidence of compromise</li>
+      <li>Require a new password on every single login</li>
+    </ol>
+    <div class="q-explain">Both NIST and NCSC recommend against forced periodic expiry — it pushes users toward predictable patterns. So a missing 90-day rotation is not a finding; weak length/complexity and allowed common passwords are.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Why can users defeat a naïve password-history rule?</p>
+    <ol class="q-options">
+      <li>Because history rules only apply to administrator accounts</li>
+      <li>By changing the password several times in a row to cycle back to the original</li>
+      <li>Because browsers automatically restore the previous password</li>
+      <li>By logging in from a different IP address each time</li>
+    </ol>
+    <div class="q-explain">If the app only remembers the last few passwords and lets you change quickly, a user changes 5 times in a row and sets their original password again — defeating the history requirement.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. According to current standards, when is the <em>presence</em> of security questions itself reportable?</p>
+    <ol class="q-options">
+      <li>Always — NIST says don't use KBA and ASVS requires they not be present</li>
+      <li>Only if the questions are user-generated</li>
+      <li>Only if there is no account lockout on the answers</li>
+      <li>Never — only weak questions are a finding, not their presence</li>
+    </ol>
+    <div class="q-explain">NIST SP 800-63B says verifiers SHALL NOT use knowledge-based authentication, and ASVS 6.4.2 requires that security questions are not present — so you report them in their own right, plus any weakness in the questions.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. A reset flow lets a user "answer a security question instead" of using the emailed link and MFA. Why is that the worst case?</p>
+    <ol class="q-options">
+      <li>Because security questions take longer for the user to answer</li>
+      <li>Because emailed links are inherently insecure</li>
+      <li>Because MFA codes expire faster than security answers</li>
+      <li>Because a weak factor replaces a strong one, downgrading the whole recovery</li>
+    </ol>
+    <div class="q-explain">When a guessable question can substitute for MFA or a verified link, recovery is only as strong as that question — the strong factors are bypassed. A recovery path must be at least as strong as the login it can replace.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. The answer check accepts <code>Samuel</code>, <code>samuel</code> and <code>samuel </code> equally. Why does that help an attacker?</p>
+    <ol class="q-options">
+      <li>It proves the answer is stored encrypted on the server</li>
+      <li>Case- and whitespace-insensitive matching shrinks the guess space</li>
+      <li>It forces the application to lock the account sooner</li>
+      <li>It means the question is harder to find via OSINT</li>
+    </ol>
+    <div class="q-explain">Leniency collapses many spellings into one accepted answer, so fewer guesses cover the space — making an already weak answer even easier to brute-force.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 4.1)</span> How does a weak password policy amplify the brute-force and spraying you did in 4.1?</p>
+    <ol class="q-options">
+      <li>It keeps the effective keyspace small, so a short common-password list is likely to hit</li>
+      <li>It disables the account lockout mechanism automatically</li>
+      <li>It makes every password hash collide to the same value</li>
+      <li>It forces the server to accept GET requests for login</li>
+    </ol>
+    <div class="q-explain">If the policy allows <code>Password1</code> and <code>123456</code>, your spray of common passwords across many accounts is far more likely to succeed — weak policy and guessing attacks compound.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 3.2)</span> How does username enumeration make self-generated security questions worse?</p>
+    <ol class="q-options">
+      <li>It encrypts the questions before they reach the attacker</li>
+      <li>It prevents the reset flow from ever returning a question</li>
+      <li>With valid usernames and a flow that returns each question, you harvest and pick the weakest</li>
+      <li>It forces all users to choose the same question</li>
+    </ol>
+    <div class="q-explain">Combine 3.2's enumeration with a reset flow that returns the user's self-chosen question, and you can pull many questions at scale — then target the accounts whose questions are easiest to answer.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why are security questions considered a weak authentication method today?</p>
+  <p class="ivsay">"Because they depend on a secret that usually isn't secret. Pre-generated questions like mother's maiden name or favourite colour are known to contacts, guessable, brute-forcible or sitting on social media; self-generated ones let users write something trivial like 'what is 1+1'. They're low-entropy passwords that you can't change once leaked. That's why NIST now says don't use knowledge-based authentication and OWASP ASVS requires they not be present — their very presence is a weakness, before you even look at the questions."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you assess an application's password policy?</p>
+  <p class="ivsay">"I test what it actually enforces at signup and password change: minimum and maximum length, required character sets, whether common passwords like <code>Password1</code> are blocked, whether the username or name is allowed in the password, and whether history stops reuse — including the trick of changing five times to restore the old one. I check ageing with current guidance in mind, because NIST and NCSC advise against forced expiry, so I don't flag a missing rotation. And I look for any weaker credential — a PIN, a birthdate — standing in for the password."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">A client's app has security questions but also rate-limits and hashes the answers. Is it fine?</p>
+  <p class="ivsay">"Better, but not fine. By current standards I still report their presence, because NIST and ASVS say don't use KBA at all. The things that decide how serious it is: can a question be the <em>sole</em> recovery factor, or does it only add to a verified link? Does answering it downgrade MFA? Are the answers low-entropy or OSINT-discoverable? Rate limiting and hashing reduce the risk but don't remove the design flaw — the fix is to retire the questions and recover through a verified channel that preserves MFA."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should these be fixed?</p>
+  <p class="ivsay">"For the policy: enforce sensible length and complexity, block common passwords and the username-in-password, screen against breached-password lists, and drop forced rotation in favour of change-on-compromise. For recovery: don't use security questions — recover through a time-limited link or code over a verified channel that doesn't bypass MFA. If they truly can't be removed yet, treat each answer as a low-entropy password: store only a hash, rate-limit and lock out, never make it the sole factor, and never allow user-defined questions."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">The login has MFA, but "forgot password" only asks a security question answerable from the user's public profile. What's your finding?</p>
+  <p class="ivsay">"A recovery downgrade: the account's real security is the weak question, not the MFA, because an attacker never has to beat the login — they reset the password by answering something public. I'd confirm it on a test account by recovering it with an OSINT-sourced or guessed answer, document that recovery is weaker than and bypasses the primary authentication, and rate it high. The remediation is to make recovery at least as strong as the login — a verified link or code that preserves MFA — and to remove the security question."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#authn">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Paste Juice Shop's security-question bank and the response when you set <code>Password1</code> as a password. We'll categorise the questions against the weakness table, decide whether the loose policy and the security-question reset are separate findings, and write the "presence of KBA" point the NIST/ASVS way for the TCS template.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/08-Authentication/06-Weak_Authentication_Methods/">WSTG 8.6 — Weak Authentication Methods</a> and <a href="https://wstg.owasp.org/latest/08-Authentication/07-Weak_Security_Question_Answer/">8.7 — Weak Security Question Answer</a>. ~12 minutes. In 8.7, the "Current Guidance" and "Recovery Flow Bypass and Downgrade" sections are the parts that make your report sound current rather than a decade out of date.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="muted" style="margin:.25rem 0;">No single PortSwigger or TryHackMe room maps cleanly to password-policy or security-question testing — practise locally.</p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">Local</span> OWASP Juice Shop (<code>localhost:3000</code>) — the <em>Reset Jim's/Bender's password</em> challenges are pure 8.7 security-question exploitation; try the policy with common passwords at signup for 8.6.</p>
+  <p class="muted" style="margin:.4rem 0 0;">The closest platform labs — password-reset logic and brute-force protection — appear in lessons 4.1, 4.3 and 4.5.</p>
+</div>
+
+<div class="next">
+  <a href="0003-remember-me-browser-cache.html">← 4.3 · Remember-me &amp; browser cache</a>
+  <a href="0005-password-change-reset.html">Next: 4.5 · Password change &amp; reset →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

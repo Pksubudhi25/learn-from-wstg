@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 13 · Reporting — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  .gb td:first-child { white-space: normal; font-weight: 400; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/13-reporting/index.html">Ch 13 · Reporting</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 13 · Reporting · WSTG §18</p>
+<h1>Reporting — cheat sheet</h1>
+<p class="subtitle">One lesson, one page. The report is the deliverable — print this, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The finding-writing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>can a stranger read this finding, believe it, and act on it — without me in the room?</b></p>
+<pre><code><span class="c"># 1. Title it in one line + pick a severity (commit before prose)</span>
+Title: Privilege escalation via mass assignment on user registration
+Severity: Critical
+
+<span class="c"># 2. Header block — rating, CVSS vector, CWE, OWASP, asset</span>
+CVSS 3.1: 9.1  —  AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N
+CWE: CWE-915 (mass assignment)   OWASP: A01 Broken Access Control
+Asset: POST /api/Users  (param: role)
+
+<span class="c"># 3. Two impacts, two readers</span>
+Impact (technical):  attacker gains a full admin account, unauthenticated.
+Business Impact:     anyone can take over the app + all customer data
+                     -> fraud, data-protection breach, reputational loss.
+
+<span class="c"># 4. Reproducible steps + evidence (redact secrets)</span>
+1) POST normal body -> role:customer   2) add "role":"admin" -> role:admin [Fig1]
+3) /rest/user/whoami -> admin          4) /#/administration renders         [Fig2]
+
+<span class="c"># 5. Specific remediation + references, then re-read AS THE CLIENT</span>
+Fix: assign roles server-side; reject any role field; allow-list writable attrs.
+Refs: WSTG-IDNT-02; CWE-915; OWASP Mass Assignment Cheat Sheet.</code></pre>
+<p class="muted"><b>Golden discipline:</b> a bug is <em>nothing</em> to the client until the finding carries the whole story — risk in business terms, a defensible rating, reproducible steps, and a fix an engineer can ship. "I found a bug" is not a finding.</p>
+
+<h2><span class="num">02</span>The lesson</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/13-reporting/0001-writing-a-finding.html">13.1</a><br><span class="muted" style="font-weight:400;">§18</span></td>
+      <td>Writing a finding the client acts on</td>
+      <td>Serve two readers: exec (business impact + rating) and engineer (reproduce + fix). Rate with <b>likelihood × impact</b> and a <b>CVSS</b> vector; define the scale in an appendix. Fill the TCS template slot by slot; split technical vs business impact; number the repro steps with evidence (redact secrets); write a <b>specific</b> remediation (not "sanitize input"); map WSTG test ID + CWE. Re-read as the client before you call it done.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— here: turn a bug into a report entry</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom for every bug you write up</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>A finding a non-technical reader grasps and an engineer can reproduce and fix, rated defensibly, backed by evidence.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>TCS template sections: header (title, severity, CVSS, CWE, OWASP, asset) · Observation &amp; Description · Impact · Business Impact · Exploit Scenario &amp; Screenshots · Affected URLs &amp; Parameters · Tactical Recommendations · References.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Write the one-line title + a provisional severity before any prose. Can't title it in a line? You don't understand it well enough to report it.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate (deepen)</b>Compute the CVSS vector; split technical vs business impact; number the repro steps with request/response evidence; list exact URLs/params; map WSTG ID + CWE; write a root-cause remediation.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Re-read as the client: can an outsider reproduce from the steps alone? Does the evidence show the claim? Does the vector match the facts? Redact secrets/PII.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Scanner dump as findings · severity inflation (all "Critical") · no business impact · "sanitize input / best practices" remediation · unredacted secrets · informational dressed as a vuln.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "finding complete"</b>Exec gets the risk; engineer can reproduce + fix; rating justified by CVSS/matrix; evidence supports and is redacted; references tie to WSTG + CWE.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>The report is the output. A clear finding gets fixed and protects the client; a muddled one gets disputed or ignored and the risk stays live.</div></div>
+</div>
+
+<h2><span class="num">04</span>Severity / CVSS quick-reference</h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>Critical</b></td><td>CVSS 9.0–10.0 · full compromise, trivial</td>
+        <td><b>Low</b></td><td>CVSS 0.1–3.9 · minor / hard to exploit</td></tr>
+    <tr><td><b>High</b></td><td>CVSS 7.0–8.9 · serious / easy</td>
+        <td><b>Info</b></td><td>CVSS 0.0 · hardening note</td></tr>
+    <tr><td><b>Medium</b></td><td>CVSS 4.0–6.9 · real but limited</td>
+        <td><b>Engine</b></td><td>Risk = Likelihood × Impact</td></tr>
+    <tr><td colspan="4" style="background:var(--code-bg);"><b>Vector:</b> <code>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N</code> — AV attack vector · AC complexity · PR privileges · UI interaction · S scope · C/I/A impact. Rate with the <a href="https://www.first.org/cvss/calculator/3.1">FIRST 3.1</a> / <a href="https://www.first.org/cvss/calculator/4.0">4.0</a> calculator; define your scale in an appendix.</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>The finding-template skeleton <span class="muted" style="font-weight:400;font-size:.8em;">— TCS VAPT house style</span></h2>
+<table class="cheat-grid">
+  <thead><tr><th>Section</th><th>What goes in it</th></tr></thead>
+  <tbody>
+    <tr><td>Header block</td><td>Title · Severity · CVSS score + vector · CWE · OWASP category · affected asset</td></tr>
+    <tr><td>Observation &amp; Description</td><td>What the issue is and how it works — the root cause, technical but readable</td></tr>
+    <tr><td>Impact</td><td>Technical effect on the system ("attacker gains an admin account")</td></tr>
+    <tr><td>Business Impact</td><td>Plain-language cost to the business — money, data, compliance, reputation</td></tr>
+    <tr><td>Exploit Scenario &amp; Screenshots</td><td>Numbered reproducible steps + figures (redacted); request/response as evidence</td></tr>
+    <tr><td>Affected URLs &amp; Parameters</td><td>Exact endpoints and the parameter(s) involved</td></tr>
+    <tr><td>Tactical Recommendations</td><td>Specific, root-cause fix an engineer can ship and you can retest</td></tr>
+    <tr><td>References</td><td>WSTG test ID, CWE, OWASP cheat sheet / standard</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Good vs bad finding</h2>
+<table class="cheat-grid gb">
+  <thead><tr><th>Bad</th><th>Good</th></tr></thead>
+  <tbody>
+    <tr><td>"XSS found on the site."</td><td>"Stored XSS in the review field runs attacker JS in any viewer's session → account takeover." (named sink, impact)</td></tr>
+    <tr><td>Everything rated Critical</td><td>Rated by likelihood × impact with a CVSS vector; scale defined in an appendix</td></tr>
+    <tr><td>Technical description only</td><td>Technical Impact <em>and</em> a plain-language Business Impact sentence</td></tr>
+    <tr><td>"Sanitize the input."</td><td>"Use parameterised queries here" / "assign roles server-side, reject the role field"</td></tr>
+    <tr><td>"It's broken, trust me."</td><td>Numbered steps + the exact URL/param + request/response evidence (redacted)</td></tr>
+    <tr><td>Raw scanner output pasted in</td><td>Verified, de-duplicated findings; cleaned tool output in an appendix</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">07</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>The report is the deliverable</b> — testing you can't communicate has no value to the client (13.1).</li>
+  <li><b>Write for two readers</b> — business impact + rating for the exec, reproduce + fix for the engineer; keep both in every finding (13.1).</li>
+  <li><b>Rate defensibly</b> — likelihood × impact and a CVSS vector, scale defined in an appendix; the matrix and the vector must agree (13.1).</li>
+  <li><b>Don't inflate severity</b> — "everything's Critical" destroys your credibility and buries the real one (13.1).</li>
+  <li><b>Reproducible or it didn't happen</b> — numbered steps, exact URL/param, request/response evidence; prefer curl/PoC artifacts (13.1).</li>
+  <li><b>Remediation must be actionable</b> — name the specific control tied to the root cause, never "sanitize input" or "best practices" (13.1).</li>
+  <li><b>Translate the risk</b> — the exec needs the consequence (money/data/compliance), not the mechanism (13.1).</li>
+  <li><b>Redact and re-read</b> — mask secrets, tokens and PII; then read the finding as the client before you call it done (13.1).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/13-reporting/0001-writing-a-finding.html">← 13.1 · Writing a finding the client acts on</a>
+  <span class="muted">Course complete 🎉 · revise with the interview bank &amp; cheat sheets</span>
+</div>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.14 · WSTG-INPV-22 · Insecure deserialization</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.14</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.14 · WSTG-INPV-22</p>
+<h1>Insecure deserialization</h1>
+<p class="subtitle">Rebuilding an object from bytes you control — from a flipped boolean to remote code execution.</p>
+<div class="meta">
+  <span><b>Time</b> ~50 min</span>
+  <span><b>You'll be able to</b> recognise serialized formats, tamper objects for privilege escalation, and confirm RCE safely with a gadget chain</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/11-Injection/13-Insecure_Deserialization/">WSTG Insecure Deserialization</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> serialized blobs hide in cookies, hidden fields and API bodies, and when the server rebuilds an object from them without checking, the ceiling is remote code execution. Even the floor — flipping an <code>isAdmin</code> boolean in a PHP object — is a clean privilege-escalation finding. Recognising <code>rO0</code> or an <code>O:4:"User"</code> string in a cookie is a skill that pays off on real engagements.
+  <strong>Interviews:</strong> "Why can deserialization lead to RCE when JSON can't?" tests whether you understand gadget chains, not just the word "deserialization".
+  <strong>OSCP:</strong> a Java or PHP deserialization sink with a known gadget library is a direct foothold — one of the higher-value web-to-shell paths.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (7.11 &amp; 6.6)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 7.11 you flipped an object field (<code>isAdmin</code>) via mass assignment. How is tampering a <em>serialized</em> object a close cousin of that?</li>
+    <li>In JWTs (6.6) you decoded a base64 token and changed a claim. What should you always check before trusting a decoded blob the client sent back?</li>
+    <li>Why is "the server reconstructs an object from my bytes" a more dangerous sentence than "the server reads my string"?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Both set object state from client input; mass assignment binds request fields, deserialization rebuilds the whole object from a blob — so you control even more of it. 2. Its integrity — is it signed/HMAC'd, and is the signature actually verified? An unsigned or unverified blob is attacker-controlled. 3. Because reconstructing an object can run constructors, magic methods and gadget chains during the rebuild — code executes, not just data being stored.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: data that becomes behaviour</h2>
+<p>Serialization turns an in-memory object into a string of bytes so it can be stored or sent; deserialization rebuilds the object from those bytes. <strong>Insecure deserialization</strong> (11.22) is what happens when the server rebuilds an object from <em>untrusted</em> bytes without checking them. The mild case: you tamper the serialized state — flip <code>admin</code> from <code>b:0</code> to <code>b:1</code> in a PHP object, change a type — for privilege escalation or logic abuse. The severe case: the very act of rebuilding runs code. Languages invoke constructors and "magic" methods (PHP <code>__wakeup</code>, Java <code>readObject</code>, Python <code>__reduce__</code> in pickle) during deserialization, and a <em>gadget chain</em> — a sequence of methods in libraries already on the classpath — can be strung together to reach command execution. That's why this bug, unlike editing a plain string, can end in RCE: the bytes you control don't just set a value, they drive what the program <em>does</em> while reconstructing them.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test insecure deserialization — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Find entry points that accept serialized objects from untrusted sources, identify the format, and determine whether tampering the data changes behaviour or whether the reconstruction itself can be driven to unsafe behaviour up to remote code execution.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Serialized blobs hide in cookies, hidden form fields, headers and API bodies. Recognise the format by its signature: Java starts with bytes <code>AC ED 00 05</code> or base64 <code>rO0</code>; PHP is readable like <code>O:4:"User":2:{…}</code>; .NET <code>BinaryFormatter</code> begins <code>AAEAAAD/////</code>; Python pickle protocol 0 is readable and often ends with <code>.</code>; Node <code>node-serialize</code> shows <code>_$$ND_FUNC$$_</code>; JSON type metadata like <code>@class</code> (Jackson) or <code>@type</code> (Fastjson) is a high-priority tell.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Decode the blob and tamper one safe field — flip a boolean, change a username, bump a number — keeping the format valid (PHP needs the length prefixes to match). Replay it and watch for a changed decision, such as gaining an admin link. That proves the object is rebuilt from your input and acted on.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Move toward code execution safely. Identify third-party libraries on the classpath, then use <em>out-of-band</em> gadgets first — for Java, ysoserial's <code>URLDNS</code> fires a DNS lookup to your Collaborator host, confirming deserialization with no payload. Only after confirmation, and only in authorised environments, move to an RCE gadget (ysoserial for Java, PHPGGC for PHP). For JSON, test attacker-controlled type fields (<code>@class</code>/<code>@type</code>).</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>For tampering, show the changed object produced a real outcome (admin access, altered price). For RCE, an out-of-band hit (a DNS/HTTP callback to your host) is clean proof the object was deserialized; a command result is proof of execution. Capture the payload and the callback/response for the report. A blob you changed that the server rejected or ignored is not a finding.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A blob that is signed and the signature is actually verified (tampering just errors). A format that looks serialized but is validated against a schema before use. A length-prefix mismatch that makes PHP reject your edit (you broke the format, not the app). And a DNS callback that was triggered by something other than your gadget — confirm the correlation.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The app either doesn't deserialize untrusted input, or it enforces integrity (verified HMAC/signature) and a class allow-list / safe filter so tampering is rejected and no gadget reaches a sink. You tried tampering and an out-of-band gadget and got nothing. Then record the vector as tested and sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>At minimum, privilege escalation or logic/data tampering by editing object state. At worst, remote code execution on the application server — full compromise — plus denial of service and authentication bypass. For the report this is typically high-to-critical; RCE on a production app server is as serious as web findings get.</div></div>
+</div>
+
+<h2><span class="num">03</span>Recognising the format</h2>
+<p>You can't exploit what you can't identify. The signature in the first few bytes tells you the language and which tooling to reach for.</p>
+<table>
+  <thead><tr><th>Format</th><th>Signature / tell</th><th>Tooling</th></tr></thead>
+  <tbody>
+    <tr><td><b>Java</b></td><td><code>AC ED 00 05</code>, or base64 <code>rO0ABX…</code></td><td>ysoserial (URLDNS to confirm, then gadget)</td></tr>
+    <tr><td><b>PHP</b></td><td>readable <code>O:4:"User":2:{s:8:"isAdmin";b:1;}</code></td><td>PHPGGC; edit by hand (fix length prefixes)</td></tr>
+    <tr><td><b>.NET</b> (BinaryFormatter)</td><td><code>00 01 00 00 00 FF FF FF FF</code> / <code>AAEAAAD/////</code></td><td>ysoserial.net</td></tr>
+    <tr><td><b>Python</b> (pickle)</td><td>protocol 0 readable, often ends with <code>.</code></td><td>custom <code>__reduce__</code> payload</td></tr>
+    <tr><td><b>Node</b> (node-serialize)</td><td><code>_$$ND_FUNC$$_</code> marker</td><td>function-field payload</td></tr>
+    <tr><td><b>JSON type-meta</b></td><td><code>@class</code> (Jackson) / <code>@type</code> (Fastjson)</td><td>type-confusion gadget</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's PHP example flips <code>b:0</code> (false) to <code>b:1</code> (true) to escalate — but keep the length prefixes consistent or the parser rejects the object. For Java, it recommends confirming with ysoserial's <code>URLDNS</code> gadget (a DNS lookup, no code run) <em>before</em> any RCE payload. Trace white-box sinks: <code>readObject()</code> (Java), <code>unserialize()</code> (PHP), <code>pickle.loads()</code> (Python), <code>BinaryFormatter.Deserialize()</code> (.NET).</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A serialized cookie tampered two ways: flip a boolean, or supply a gadget chain for RCE">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Two heights of the same bug</text>
+
+  <g>
+    <rect x="200" y="36" width="240" height="40" rx="6" fill="var(--code-bg)" stroke="var(--rule)"/>
+    <text x="320" y="53" text-anchor="middle" font-weight="700">Serialized blob (cookie / field)</text>
+    <text x="320" y="68" text-anchor="middle" font-family="var(--mono)" font-size="9">O:4:"User":{…"isAdmin";b:0;}  /  rO0ABX…</text>
+  </g>
+
+  <line x1="320" y1="76" x2="150" y2="104" stroke="var(--rule)"/>
+  <line x1="320" y1="76" x2="490" y2="104" stroke="var(--rule)"/>
+
+  <g>
+    <rect x="30" y="106" width="250" height="78" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="155" y="125" text-anchor="middle" font-weight="700">Floor — tamper state</text>
+    <text x="155" y="143" text-anchor="middle" fill="var(--muted)" font-size="10.5">flip b:0 → b:1</text>
+    <text x="155" y="158" text-anchor="middle" fill="var(--muted)" font-size="10.5">(keep length prefixes valid)</text>
+    <text x="155" y="175" text-anchor="middle" fill="var(--accent)" font-size="11" font-weight="700">→ privilege escalation</text>
+  </g>
+
+  <g>
+    <rect x="360" y="106" width="250" height="78" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="485" y="125" text-anchor="middle" font-weight="700">Ceiling — gadget chain</text>
+    <text x="485" y="143" text-anchor="middle" fill="var(--muted)" font-size="10.5">rebuild runs readObject/</text>
+    <text x="485" y="157" text-anchor="middle" fill="var(--muted)" font-size="10.5">__wakeup/__reduce__</text>
+    <text x="485" y="175" text-anchor="middle" fill="var(--bad)" font-size="11" font-weight="700">→ remote code execution</text>
+  </g>
+
+  <text x="320" y="206" text-anchor="middle" fill="var(--accent)" font-weight="700" font-size="11.5">Confirm RCE out-of-band FIRST</text>
+  <g>
+    <rect x="110" y="214" width="190" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="205" y="231" text-anchor="middle" font-weight="700" font-size="11">ysoserial URLDNS</text>
+    <text x="205" y="246" text-anchor="middle" fill="var(--muted)" font-size="10">DNS hit = deserialized</text>
+  </g>
+  <text x="320" y="238" text-anchor="middle" fill="var(--muted)">then</text>
+  <g>
+    <rect x="340" y="214" width="190" height="40" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="435" y="231" text-anchor="middle" font-weight="700" font-size="11" fill="var(--bad)">RCE gadget</text>
+    <text x="435" y="246" text-anchor="middle" fill="var(--muted)" font-size="10">authorised env only</text>
+  </g>
+
+  <rect x="30" y="266" width="580" height="24" rx="5" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="282" text-anchor="middle" fill="var(--muted)" font-size="10.5">never lead with a destructive RCE payload — confirm with a harmless callback, then escalate carefully</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — tamper a serialized object on PortSwigger</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>The object-tampering walk-through uses the PortSwigger <em>Modifying serialized objects</em> lab, decoding the session cookie in Burp's Inspector. For the Java out-of-band confirmation you'll run <code>ysoserial</code> from <code>wsl</code> (<code>java -jar</code>). Payloads are shown as text; run gadget/RCE payloads only against your own authorised labs.</p></div>
+
+<ol class="steps">
+  <li><b>Identify the format (beat 2)</b>
+<pre><code><span class="c"># in the PortSwigger lab, read the session cookie; it's URL+base64, decoding to PHP</span>
+<span class="c"># Burp Inspector shows it as a serialized PHP object:</span>
+O:4:"User":2:{s:8:"username";s:6:"wiener";s:7:"isAdmin";b:0;}</code></pre>
+<p class="explain">The readable <code>O:4:"User"</code> structure is PHP's serialization signature. Spotting the format is step one — it tells you the object can be edited by hand and that <code>b:0</code> is a boolean <code>false</code> you can flip.</p></li>
+
+  <li><b>Tamper one field (beat 3)</b>
+<pre><code><span class="c"># flip isAdmin from false (b:0) to true (b:1); the length prefixes don't change here</span>
+O:4:"User":2:{s:8:"username";s:6:"wiener";s:7:"isAdmin";b:1;}</code></pre>
+<p class="explain">Changing <code>b:0</code> to <code>b:1</code> sets <code>isAdmin</code> true. Burp's Inspector re-encodes the cookie for you. Because PHP lengths here are unchanged, the object stays valid — had you edited the username string you'd also fix its <code>s:N</code> prefix, or the parser rejects it (a common false positive).</p></li>
+
+  <li><b>Confirm the privilege (beat 5)</b>
+<pre><code><span class="c"># resend with the tampered cookie; the response now links to /admin</span>
+GET /my-account   →   response contains a link to /admin</code></pre>
+<p class="explain">The rebuilt object is trusted, so the app now treats you as admin — proof the tampering produced a real decision, not just an accepted value. Browse to <code>/admin</code> and perform the privileged action (delete <code>carlos</code>) to close the loop.</p></li>
+
+  <li><b>Escalate — change a data type (second lab)</b>
+<pre><code><span class="c"># some apps compare loosely; swapping a string field for an integer can bypass a check</span>
+<span class="c"># e.g. an access token field set to the integer 0 may match a lookup it shouldn't</span></code></pre>
+<p class="explain">The "modifying serialized data types" lab shows a subtler escalation: changing a field's <em>type</em> (string → integer) exploits loose comparison in the back end. Same bug, a sharper edit — you're still only tampering object state, no code execution yet.</p></li>
+
+  <li><b>Confirm deserialization out-of-band (Java path)</b>
+<pre><code><span class="c"># generate a URLDNS gadget: it only triggers a DNS lookup, no code runs</span>
+java -jar ysoserial.jar URLDNS http://YOUR-ID.collaborator.net/ | base64 -w0</code></pre>
+<p class="explain">For a Java blob (<code>rO0…</code>), send this as the serialized value and watch Collaborator. A DNS hit from the target proves the object was deserialized — clean, non-destructive confirmation. Only after that, in an authorised lab, would you swap to an RCE gadget matched to a library on the classpath (Commons Collections, etc.).</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You identified the format, tampered a field and a type, confirmed a real privilege change, and (for Java) confirmed deserialization with a harmless DNS callback. If the blob had been HMAC-verified and class-filtered so edits were rejected and no gadget reached a sink, you'd write "tested, not vulnerable". Here it wasn't — document the format, the tampered object, and the proof (admin access / DNS hit) in the TCS template, rated high or critical.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — recognise and tamper</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='O:4:"User":2:{s:8:"username";s:6:"wiener";s:7:"isAdmin";b:1;}'>
+    <p class="task-text"><b>1.</b> Rewrite this PHP object to escalate: <code>O:4:"User":2:{s:8:"username";s:6:"wiener";s:7:"isAdmin";b:0;}</code> — flip the admin flag.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"O:4:\"User\"", "ok":"Keeps the object header valid", "miss":"Keep the O:4:\"User\" header intact"},
+        {"re":"isAdmin", "ok":"Targets the isAdmin field", "miss":"Edit the isAdmin field"},
+        {"re":"b:1", "ok":"Sets the boolean to true", "miss":"Flip the boolean from b:0 to b:1"} ]
+    </script>
+    <p class="model-note">Only the boolean changes, so the length prefixes stay valid.</p>
+  </div>
+  <div class="task" data-model="rO0 means a base64-encoded Java serialized object (AC ED 00 05)">
+    <p class="task-text"><b>2.</b> A cookie value starts with <code>rO0ABX</code>. Name the format and what the raw bytes begin with.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"java", "ok":"Identifies Java", "miss":"This is a Java serialized object"},
+        {"re":"ac\\s?ed|0xac|ac ed", "ok":"Recalls the magic bytes", "miss":"Raw Java serialization starts with AC ED 00 05"},
+        {"re":"base64|rO0", "ok":"Notes it's base64-encoded", "miss":"rO0 is the base64 of those magic bytes"} ]
+    </script>
+    <p class="model-note"><code>rO0</code> is the base64 of <code>AC ED 00</code> — the Java stream header.</p>
+  </div>
+  <div class="task" data-model="java -jar ysoserial.jar URLDNS http://my.collaborator.net/">
+    <p class="task-text"><b>3.</b> Write the ysoserial command that <em>confirms</em> deserialization without running code (DNS callback only).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"ysoserial", "ok":"Uses ysoserial", "miss":"Use ysoserial"},
+        {"re":"URLDNS", "ok":"Picks the safe URLDNS gadget", "miss":"Use the URLDNS gadget for safe confirmation"},
+        {"re":"https?://", "ok":"Points at your callback host", "miss":"Give a http(s) callback URL you control"} ]
+    </script>
+    <p class="model-note">URLDNS triggers a DNS lookup only — confirmation with no code execution.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why can insecure deserialization reach RCE when editing a plain JSON value usually can't?</p>
+    <ol class="q-options">
+      <li>Because JSON is always encrypted and serialized objects are not</li>
+      <li>Because rebuilding an object runs constructors/magic methods, and gadget chains can reach a command sink</li>
+      <li>Because deserialization always runs as root</li>
+      <li>Because JSON cannot store numbers</li>
+    </ol>
+    <div class="q-explain">Deserialization invokes code during reconstruction (<code>readObject</code>, <code>__wakeup</code>, <code>__reduce__</code>); a chain of methods already on the classpath can be driven to execute commands.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. A cookie decodes to <code>O:4:"User":2:{…}</code>. What format is it?</p>
+    <ol class="q-options">
+      <li>A Java serialized object</li>
+      <li>A Python pickle</li>
+      <li>A PHP serialized object</li>
+      <li>A JWT</li>
+    </ol>
+    <div class="q-explain">The readable <code>O:4:"User"</code> (object, 4-char class name) is PHP's serialization format — editable by hand if you keep the length prefixes correct.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why confirm Java deserialization with the URLDNS gadget before anything else?</p>
+    <ol class="q-options">
+      <li>It triggers only a DNS lookup — proof the object was deserialized, with no code run</li>
+      <li>It is the only gadget that works on PHP</li>
+      <li>It encrypts the payload in transit</li>
+      <li>It deletes the server logs to stay stealthy</li>
+    </ol>
+    <div class="q-explain">URLDNS is a safe canary: a DNS callback confirms deserialization happened without executing a command, so you avoid a destructive payload until you've proven the sink.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. You edit the username inside a PHP object but the app errors. Likely cause?</p>
+    <ol class="q-options">
+      <li>PHP objects cannot contain strings</li>
+      <li>The server detected your IP address</li>
+      <li>The cookie expired mid-request</li>
+      <li>The <code>s:N</code> length prefix no longer matches the string you changed</li>
+    </ol>
+    <div class="q-explain">PHP serialization stores a length for each string (<code>s:6:"wiener"</code>). Change the string without fixing the prefix and the parser rejects it — you broke the format, not the app.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Which JSON field is a high-priority deserialization tell?</p>
+    <ol class="q-options">
+      <li><code>timestamp</code></li>
+      <li><code>@type</code> / <code>@class</code> (type metadata the attacker can control)</li>
+      <li><code>page</code></li>
+      <li><code>limit</code></li>
+    </ol>
+    <div class="q-explain">Type-metadata fields like Jackson's <code>@class</code> or Fastjson's <code>@type</code> let the client pick which class is instantiated — a direct path to type-confusion gadgets.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 6.6)</span> How does a verified HMAC on a serialized blob stop tampering?</p>
+    <ol class="q-options">
+      <li>Any edit changes the data, so the signature no longer matches and the server rejects it</li>
+      <li>It encrypts the whole blob so it can't be read</li>
+      <li>It makes the blob shorter and harder to edit</li>
+      <li>It converts the object to JSON automatically</li>
+    </ol>
+    <div class="q-explain">An HMAC the server actually verifies binds the bytes to a secret; tamper the object and the MAC fails. The catch — as with JWTs — is that the signature must truly be checked.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 7.11)</span> How is serialized-object tampering related to mass assignment?</p>
+    <ol class="q-options">
+      <li>They are completely unrelated bugs</li>
+      <li>Both only affect Java</li>
+      <li>Both set object state from client input — mass assignment binds request fields, deserialization rebuilds the whole object</li>
+      <li>Both require remote code execution to work at all</li>
+    </ol>
+    <div class="q-explain">Both let the client control object state. Mass assignment binds individual request fields; deserialization reconstructs the entire object from an attacker-supplied blob — even more control.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is insecure deserialization and why is it so dangerous?</p>
+  <p class="ivsay">"Serialization turns an object into bytes; deserialization rebuilds it. It's insecure when the server rebuilds an object from untrusted bytes without checking them. The danger is that reconstruction runs code — constructors and magic methods like Java's <code>readObject</code> or PHP's <code>__wakeup</code> — so a gadget chain of methods already on the classpath can be strung together to reach command execution. Even without RCE, I can tamper the object's state to escalate privilege."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for it?</p>
+  <p class="ivsay">"I look for serialized blobs in cookies, hidden fields and bodies and identify the format by signature — <code>rO0</code> for Java, <code>O:4:</code> for PHP, <code>@type</code> for Fastjson. I start by decoding and tampering one safe field to see if the object is rebuilt and trusted. To go further I confirm deserialization out-of-band first — ysoserial's URLDNS for a DNS callback — and only then, in an authorised environment, use an RCE gadget matched to a library on the classpath. White-box, I trace input to <code>readObject</code>/<code>unserialize</code>/<code>pickle.loads</code>."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You tamper a serialized cookie and the app just errors. Vulnerable or not?</p>
+  <p class="ivsay">"Depends why it errored. If I broke the format — a PHP length prefix no longer matching the string — that's my mistake, not a control; I fix the prefix and retry. If the error is a signature-verification failure, the blob is HMAC'd and actually checked, so tampering is correctly blocked — likely not vulnerable. The discriminator is proving the object is rebuilt from my input and acted on: a safe field change that produces a real decision, or an out-of-band callback. A rejected edit on its own is not a finding."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is it fixed?</p>
+  <p class="ivsay">"Best is not to deserialize untrusted data at all — use a data-only format like JSON and build objects explicitly from validated fields. If you must deserialize, enforce integrity with a verified HMAC so tampering is rejected, restrict to a class allow-list or a safe filter (Java's <code>ObjectInputFilter</code>), and never use legacy sinks like .NET <code>BinaryFormatter</code> on untrusted input. Keep gadget-rich libraries patched. The fix works because it removes attacker control over which classes and methods run during reconstruction."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A session cookie is a base64 Java object. Walk me through a safe assessment.</p>
+  <p class="ivsay">"I confirm it's Java from the <code>rO0</code> prefix. I don't fire an RCE payload blind. First I send a ysoserial URLDNS gadget pointing at my Collaborator and watch for a DNS hit — that proves the cookie is deserialized, non-destructively. Then I enumerate likely libraries on the classpath and, only in the authorised test environment, try a matching gadget with an out-of-band command (a ping or DNS lookup) rather than anything destructive. I report it as insecure deserialization leading to RCE, critical, with the URLDNS proof and the gadget used, and recommend allow-listing and integrity checks."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the PortSwigger object- and data-type-tampering labs and paste the decoded object before and after your edit. If you want to try the Java path, we'll set up Collaborator and a URLDNS gadget together and talk through gadget chains without touching anything destructive.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/11-Injection/13-Insecure_Deserialization/">WSTG Insecure Deserialization</a>. ~12 minutes. The format-identification table and the "confirm safely with URLDNS before RCE" guidance are the parts that keep you out of trouble on a real engagement — read them before you touch a gadget tool.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/deserialization/exploiting/lab-deserialization-modifying-serialized-objects">Modifying serialized objects</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/deserialization/exploiting/lab-deserialization-modifying-serialized-data-types">Modifying serialized data types</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/insecuredeserialisation">Insecure Deserialisation</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Start with the PortSwigger object-tampering lab (no gadget tooling needed), then the data-type lab. A free Academy account is required.</p>
+</div>
+
+<div class="next">
+  <a href="0013-response-splitting-request-smuggling.html">← 7.13 · Response splitting &amp; request smuggling</a>
+  <a href="0015-prototype-pollution.html">Next: 7.15 · Prototype pollution →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

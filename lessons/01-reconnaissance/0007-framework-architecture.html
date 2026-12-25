@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1.7 · WSTG-INFO-08/09 · Framework &amp; architecture</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 1 · Reconnaissance</a>
+  <span>›</span><span>Lesson 1.7</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 1 · Reconnaissance · Lesson 1.7 · WSTG-INFO-08 + WSTG-INFO-09</p>
+<h1>Framework &amp; architecture</h1>
+<p class="subtitle">Know what it's built on. The stack decides which attacks even apply.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> fingerprint the framework &amp; version, and map the whole stack behind an app</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/05-Information_Gathering/08-Fingerprint_Web_Application_Framework/">WSTG 5.8</a> + <a href="https://wstg.owasp.org/latest/05-Information_Gathering/09-Map_Application_Architecture/">5.9</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> the fastest high-severity win on any engagement is an outdated component with a public CVE — but you can only find it once you've fingerprinted the exact framework and version. Mapping the architecture also tells you what's <em>in scope</em> (the app) versus out (a third-party CDN or payment gateway), so you don't waste time or cross a line.
+  <strong>Interviews:</strong> "How do you work out what an app is built on?" is a standard opener — the six-marker answer (headers, cookies, HTML, files, extensions, errors) is what they want.
+  <strong>OSCP:</strong> identify the stack → map it to a known exploit → foothold. That's the whole game.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.2 &amp; 1.6)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.2 you pulled <code>nginx/1.24.0</code> from a banner. What did you do with that version string?</li>
+    <li>Why are headers and HTTP methods "entry points" too, not just parameters?</li>
+    <li>Why is a single <code>X-Powered-By</code> header a weak signal on its own?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Looked up public exploits for that exact version (<code>searchsploit</code>). 2. The server reads them as input and makes decisions on them — the <code>X-Custom-IP-Authorization</code> bypass is the proof. 3. It can be disabled, faked, or stripped (<code>X-Powered-By: Blood, sweat and tears</code>) — you corroborate with cookies, HTML and errors.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: fingerprint, then map</h2>
+<p>This lesson closes recon with two linked jobs. <strong>Framework fingerprinting</strong> (5.8) answers "what is this app <em>built on</em>?" — WordPress, Laravel, Django, Express, ASP.NET — and crucially <em>which version</em>, because a version maps straight to public CVEs. <strong>Architecture mapping</strong> (5.9) zooms out: what's the whole stack — web server, database, auth backend, CDN, WAF, third-party services — and what's in or out of scope? Together they turn recon into a plan: the stack tells you which attacks are even possible (a SQLi payload must match the database dialect; an SSRF is only interesting if there's cloud metadata to reach), and the version tells you where the quick wins are.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Fingerprint framework &amp; map architecture — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify the frameworks, libraries and components the app is built on (and their <em>versions</em>), and map the wider architecture — servers, database, auth backend, CDN/WAF, third parties — so you know what you're testing, which exploits apply, and what's in scope.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Framework markers in six places: HTTP headers (<code>X-Powered-By</code>, <code>Server</code>, <code>X-Generator</code>), cookies (<code>laravel_session</code>, <code>PHPSESSID</code>, <code>csrftoken</code>, <code>JSESSIONID</code>, <code>ASP.NET_SessionId</code>), HTML source (comments, <code>/wp-content/</code>, framework CSS/JS paths, <code>meta generator</code>), specific files/folders, file extensions, and error messages. Architecture markers: domains (<code>*.s3.amazonaws.com</code>, <code>*.azurewebsites.net</code>), headers (<code>X-Amz-*</code>, duplicate <code>Server</code>), cookies (<code>BIGipServer</code>), WHOIS (CDN), and port-scan behaviour (firewall).</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Run an automated fingerprinter — <code>httpx -td</code>, <code>whatweb</code>, or the Wappalyzer extension — against the target. It compares markers to a signature database and names the stack in seconds.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Read the raw headers and cookies by hand (<code>curl -I</code>); inspect HTML/JS for framework paths and <code>meta generator</code>; trigger error pages for stack and DB leaks; port-scan for database/service ports; WHOIS the resolved IPs for a CDN; and look for WAF / load-balancer tells (<code>BIGipServer</code> cookie, <code>filtered</code> ports).</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Corroborate with several markers, never one — a header can be faked or stripped. A framework is confirmed when the header, the cookie, and the HTML markers agree; then pin the exact version.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Spoofed or obfuscated headers; a reverse proxy's <code>Server</code> masking the real back end (<code>nginx</code> in front of ASP.NET); a CDN's IP hiding the origin; third-party components that aren't the app; and default cookies that have been renamed.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "profiled"</b>You can name the framework and version, the web/app server, the likely database, the auth model, and any CDN/WAF/proxy in front — and you've flagged what's third-party or out of scope. The target is profiled. Recon is complete.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Knowing the stack turns recon into exploitation. An outdated framework version maps straight to public CVEs — the quickest high-severity win there is. The architecture tells you which attacks even apply (SQLi dialect, SSRF to cloud metadata, the auth model), and the scope map stops you burning time on third-party or out-of-scope components.</div></div>
+</div>
+
+<h2><span class="num">03</span>What the framework leaks, and where</h2>
+<table>
+  <thead><tr><th>Framework / stack</th><th>Dead-giveaway tell</th></tr></thead>
+  <tbody>
+    <tr><td><b>WordPress</b> (PHP)</td><td><code>/wp-content/</code>, <code>/wp-login.php</code>, <code>&lt;meta name="generator" content="WordPress"&gt;</code></td></tr>
+    <tr><td><b>Laravel</b> (PHP)</td><td><code>laravel_session</code> + <code>XSRF-TOKEN</code> cookies</td></tr>
+    <tr><td><b>Django</b> (Python)</td><td><code>csrftoken</code> + <code>sessionid</code> cookies, <code>/static/admin/</code></td></tr>
+    <tr><td><b>Express</b> (Node.js)</td><td><code>X-Powered-By: Express</code></td></tr>
+    <tr><td><b>ASP.NET</b></td><td><code>ASP.NET_SessionId</code> cookie, <code>.aspx</code>, <code>X-AspNet-Version</code></td></tr>
+    <tr><td><b>Java</b></td><td><code>JSESSIONID</code> cookie, <code>.jsp</code></td></tr>
+    <tr><td><b>Generic PHP</b></td><td><code>PHPSESSID</code> cookie, <code>X-Powered-By: PHP/8.x</code>, <code>Expires: …1981</code></td></tr>
+  </tbody>
+</table>
+<p class="muted">Cookies are more reliable than headers — they're renamed far less often than <code>X-Powered-By</code> is stripped.</p>
+
+<h2><span class="num">04</span>The architecture, layer by layer</h2>
+<p>Mapping the architecture (5.9) means identifying each layer and what's in front of the app. Each layer has a tell:</p>
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The web application stack, layer by layer, with the tell for each">
+  <g>
+    <rect x="150" y="12" width="250" height="30" rx="5" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="275" y="31" text-anchor="middle" font-weight="700">Client — Angular / React / Vue</text>
+    <text x="415" y="31" fill="var(--muted)" font-size="11">ng-version, main.js, bundle</text>
+  </g>
+  <text x="275" y="55" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="60" width="250" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="275" y="79" text-anchor="middle" font-weight="700">CDN / WAF</text>
+    <text x="415" y="79" fill="var(--muted)" font-size="11">WHOIS = Cloudflare; blocked payloads</text>
+  </g>
+  <text x="275" y="103" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="108" width="250" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="275" y="127" text-anchor="middle" font-weight="700">Reverse proxy / Load balancer</text>
+    <text x="415" y="127" fill="var(--muted)" font-size="11">BIGipServer cookie; dup Server</text>
+  </g>
+  <text x="275" y="151" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="156" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="275" y="175" text-anchor="middle" font-weight="700">Web server — nginx / IIS</text>
+    <text x="415" y="175" fill="var(--muted)" font-size="11">Server header (lesson 1.2)</text>
+  </g>
+  <text x="275" y="199" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="204" width="250" height="30" rx="5" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="275" y="223" text-anchor="middle" font-weight="700">App framework — Express / Laravel</text>
+    <text x="415" y="223" fill="var(--muted)" font-size="11">X-Powered-By, cookies, paths</text>
+  </g>
+  <text x="275" y="247" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="252" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="275" y="271" text-anchor="middle" font-weight="700">Database — MySQL / SQLite / MSSQL</text>
+    <text x="415" y="271" fill="var(--muted)" font-size="11">error msgs, open ports, stack guess</text>
+  </g>
+  <text x="68" y="150" text-anchor="middle" font-weight="700" fill="var(--accent)" transform="rotate(-90 68 150)">fingerprint every layer</text>
+</svg>
+</div>
+<p class="muted">Also map: <b>auth backend</b> (<code>WWW-Authenticate: Basic/NTLM</code>, or OAuth/SAML redirects), <b>static storage</b> (<code>*.s3.amazonaws.com</code>), <b>serverless</b> (<code>X-Amz-*</code> headers), and <b>third-party services</b> (payment, analytics — usually out of scope).</p>
+
+<h2><span class="num">05</span>Hands-on — profile Juice Shop's stack</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Docker Desktop running, Juice Shop up. <code>httpx</code> is in your toolkit; <code>whatweb</code> runs from WSL (<code>sudo apt install whatweb</code>) as in lesson 1.2; <code>curl.exe</code> needs nothing.</p></div>
+
+<ol class="steps">
+  <li><b>Auto-fingerprint with httpx</b>
+<pre><code>httpx -u http://localhost:3000 -td -title -server</code></pre>
+<p class="explain"><code>-td</code> (tech-detect) compares the response against a signature database and names the stack — you'll see <b>Node.js</b> and <b>Express</b>, and the Angular front end. Seconds of work, and it's a tool you already use in your recon pipeline.</p></li>
+
+  <li><b>Second opinion with WhatWeb</b>
+<pre><code>whatweb http://localhost:3000</code></pre>
+<p class="explain">Always corroborate (beat 5). WhatWeb reports the same stack plus extras — the Angular/JS libraries, the headers, the cookies. Two tools agreeing is a confirmed fingerprint; one tool alone is a guess.</p></li>
+
+  <li><b>Read the raw headers by hand</b>
+<pre><code>curl.exe -I http://localhost:3000</code></pre>
+<p class="explain">Inspect <em>every</em> header. Juice Shop ships a custom <code>X-Recruiting: /#/jobs</code> header — a fun real example of a header leaking a hidden route. Note what's <em>missing</em> too: no <code>X-Powered-By</code> (Express can hide it), which is why you never rely on one marker.</p></li>
+
+  <li><b>Check the cookies and the token</b>
+<pre><code>curl.exe -i http://localhost:3000/rest/user/login -X POST -H "Content-Type: application/json" --data "{}"</code></pre>
+<p class="explain">Watch the <code>Set-Cookie</code> and the JWT <code>token</code> the app issues — JWTs point to a Node/Express auth model, and that token is signed with the key you found in <code>/encryptionkeys</code> back in lesson 1.5. The markers all connect.</p></li>
+
+  <li><b>Infer the architecture</b>
+<p class="explain" style="font-family:var(--sans);">Put it together: an <b>Angular</b> SPA front end, a <b>Node.js / Express</b> app, served from a <b>single Docker container</b> (no CDN, no load balancer, no WAF — it's a local lab), backed by a <b>SQLite</b> database. That last point matters for later: when you test the <code>?q=</code> search param for SQL injection, your payloads must use <em>SQLite</em> syntax. The stack decides the attack.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You can name the framework (Express/Node), the front end (Angular), the database (SQLite), the auth model (JWT), and the fact there's no CDN/WAF/proxy in front. The target is profiled — and with that, <strong>all of Chapter 1 recon is done</strong>. Everything from here is active testing against the map you've built.</p></li>
+</ol>
+
+<h2><span class="num">06</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="httpx -u http://localhost:3000 -td">
+    <p class="task-text"><b>1.</b> Auto-fingerprint Juice Shop's technology stack with httpx.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"httpx", "ok":"Uses httpx", "miss":"Use httpx"},
+        {"re":"-td|-tech-detect", "ok":"Tech-detection on", "miss":"Add -td (tech-detect)"},
+        {"re":"localhost:3000", "ok":"Targets Juice Shop", "miss":"Point -u at http://localhost:3000"} ]
+    </script>
+    <p class="model-note">Add <code>-title -server -server</code> for the page title and Server header in the same run.</p>
+  </div>
+  <div class="task" data-model="curl.exe -I http://localhost:3000">
+    <p class="task-text"><b>2.</b> Pull the raw response headers to inspect framework tells by hand.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl", "ok":"Uses curl", "miss":"Use curl.exe"},
+        {"re":"-I|--head", "ok":"Headers only", "miss":"Use -I for headers only"},
+        {"re":"localhost:3000", "ok":"Targets Juice Shop", "miss":"Point it at localhost:3000"} ]
+    </script>
+    <p class="model-note">Scan every header — <code>Server</code>, any <code>X-Powered-By</code>, and custom <code>X-</code> headers like <code>X-Recruiting</code>.</p>
+  </div>
+  <div class="task" data-model="whatweb http://localhost:3000">
+    <p class="task-text"><b>3.</b> Get a second-opinion fingerprint with WhatWeb.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"whatweb", "ok":"Uses WhatWeb", "miss":"Use whatweb"},
+        {"re":"localhost:3000|https?://", "ok":"Targets the app", "miss":"Give it the target URL"} ]
+    </script>
+    <p class="model-note">Two tools agreeing = confirmed; add <code>-v</code> for verbose marker detail.</p>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why fingerprint the exact framework <em>version</em>, not just the framework?</p>
+    <ol class="q-options">
+      <li>The version changes which HTTP methods the server accepts</li>
+      <li>A specific version maps directly to known public CVEs</li>
+      <li>Older versions always run faster and are easier to scan</li>
+      <li>The version determines the TLS cipher suites in use</li>
+    </ol>
+    <div class="q-explain">An outdated version with a published CVE is the fastest high-severity win there is — but only a precise version lets you match it to a working public exploit.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. Which is the <em>most reliable</em> single framework marker?</p>
+    <ol class="q-options">
+      <li>The <code>X-Powered-By</code> header, since it names the framework</li>
+      <li>The page load time, which differs per framework</li>
+      <li>A framework-specific cookie, like <code>laravel_session</code></li>
+      <li>The favicon, which every framework ships by default</li>
+    </ol>
+    <div class="q-explain">Cookies like <code>laravel_session</code> or <code>csrftoken</code> are renamed far less often than <code>X-Powered-By</code> is stripped or faked, so they're the more dependable tell — though you still corroborate.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. The <code>Server</code> header says <code>nginx</code>, but errors look like ASP.NET. What's likely going on?</p>
+    <ol class="q-options">
+      <li>The site is misconfigured and about to crash</li>
+      <li>nginx has a built-in ASP.NET compatibility mode</li>
+      <li>The header is lying and should be ignored entirely</li>
+      <li>nginx is a reverse proxy in front of an ASP.NET back end</li>
+    </ol>
+    <div class="q-explain">A front-end/back-end mismatch (and often duplicate <code>Server</code> headers) is the classic sign of a reverse proxy. The real app stack is behind it — confirm with cookies and error messages.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. Why corroborate a fingerprint across several markers instead of trusting one?</p>
+    <ol class="q-options">
+      <li>Any single header or cookie can be stripped, faked, or renamed</li>
+      <li>Scanners charge per marker, so more is cheaper</li>
+      <li>One marker takes longer to collect than several</li>
+      <li>Frameworks legally must expose at least three markers</li>
+    </ol>
+    <div class="q-explain">A header can read <code>X-Powered-By: Blood, sweat and tears</code>. A fingerprint is only confirmed when header, cookie and HTML markers agree — then you pin the version.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. You confirm the app uses SQLite. Why does that matter for later testing?</p>
+    <ol class="q-options">
+      <li>SQLite apps can never be vulnerable to SQL injection</li>
+      <li>SQLi payloads must use the database's own SQL dialect</li>
+      <li>SQLite disables all HTTP parameters automatically</li>
+      <li>SQLite only accepts GET requests, never POST</li>
+    </ol>
+    <div class="q-explain">The database dialect changes your payloads — SQLite, MySQL and MSSQL differ in functions and syntax. Knowing the DB from architecture mapping is what makes your injection attempts land.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.6)</span> Why are custom headers (like <code>X-Recruiting</code>) worth noting during mapping?</p>
+    <ol class="q-options">
+      <li>They speed up the page's load time</li>
+      <li>They are required by the HTTP specification</li>
+      <li>They are entry points and can leak routes or logic</li>
+      <li>They encrypt the response body automatically</li>
+    </ol>
+    <div class="q-explain">Headers are entry points too — the server sets and reads them. A custom one can leak a hidden route (Juice Shop's <code>X-Recruiting: /#/jobs</code>) or, as in the auth-bypass lab, gate access.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 1.2)</span> You fingerprint the server as <code>nginx/1.24.0</code>. Next move?</p>
+    <ol class="q-options">
+      <li>Report the version string on its own as the finding</li>
+      <li>Search public exploits / CVEs for that exact version</li>
+      <li>Assume it's patched and skip the server entirely</li>
+      <li>Change the Server header so it can't be fingerprinted</li>
+    </ol>
+    <div class="q-explain">Same move for a framework as for a server: a version string is only useful once you check whether that build has known CVEs. The string alone isn't the finding; a matching exploit makes it one.</div>
+  </div>
+</div>
+
+<h2><span class="num">08</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why fingerprint the framework and map the architecture before you start testing?</p>
+  <p class="ivsay">"Because the stack decides which attacks even apply and where the quick wins are. Fingerprinting the framework and version maps straight to public CVEs — the fastest high-severity finding. Mapping the architecture tells me the database dialect for my injection payloads, the auth model, and what's third-party or out of scope so I don't waste time or cross a line. It turns recon into a targeted plan."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you work out what an unknown web app is built on?</p>
+  <p class="ivsay">"Six places: HTTP headers like <code>X-Powered-By</code> and <code>Server</code>, framework cookies like <code>laravel_session</code>, the HTML source for framework paths and the meta generator, specific files and folders, file extensions, and error messages. I start with an automated pass — <code>httpx -td</code> or WhatWeb — then confirm by hand with <code>curl -I</code>, because I never trust one marker. Once the stack agrees across markers, I pin the version and check it for CVEs."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The <code>Server</code> header says nginx. Is that the app's technology?</p>
+  <p class="ivsay">"Not necessarily — nginx is often just a reverse proxy or load balancer in front of the real back end. The tells are a mismatch between the front-end server and the app behaviour, or duplicate <code>Server</code> headers. I look past it: cookies, error messages and framework paths reveal what's actually running behind the proxy. The edge server isn't the stack."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an app reduce what it leaks about its stack?</p>
+  <p class="ivsay">"Strip version-bearing headers — <code>X-Powered-By</code>, <code>Server</code> version, <code>X-AspNet-Version</code> — use custom error pages so stack traces don't leak, and rename default framework cookies where the framework allows it. But I'd be clear with the client that this is defence-in-depth, not a fix: obscurity slows an attacker, it doesn't patch anything. The real control is keeping every component patched."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You fingerprint an app as Laravel, and the version looks outdated. What's your next move?</p>
+  <p class="ivsay">"First, pin the exact version precisely — corroborate the <code>laravel_session</code> cookie and any version tell, don't rely on one marker. Then look up CVEs for that exact release and check for a public exploit or known misconfig for that version. If there's a match, I verify it carefully in scope and document it — an outdated framework with a known RCE is a critical finding. If the version's uncertain, I say so rather than overclaim."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#recon">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–3 against your Juice Shop and paste what <code>httpx -td</code> and <code>whatweb</code> report — we'll build the full stack profile together and note which later attacks it opens up. This is the last recon lesson, so it's also a good moment for a quick Chapter 1 review if you want one.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/05-Information_Gathering/08-Fingerprint_Web_Application_Framework/">WSTG 5.8 — Fingerprint Web Application Framework</a> and <a href="https://wstg.owasp.org/latest/05-Information_Gathering/09-Map_Application_Architecture/">5.9 — Map Application Architecture</a>. ~12 minutes. The 5.9 "Network Components" section (reverse proxy, CDN, WAF, firewall) is worth a careful read — it's what separates a junior fingerprint from a senior one.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/modernwebstacks">Modern Web Stacks</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Perfect fit — fingerprint MERN, Next.js, Django and LAMP, then exploit a CVE in each. (No PortSwigger lab maps to pure fingerprinting.)</p>
+</div>
+
+<div class="next">
+  <a href="0006-entry-points.html">← 1.6 · Entry points &amp; execution paths</a>
+  <span class="muted">Next: Chapter 2 · Configuration &amp; Deployment</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 1 complete</span>
+  <p>That's all seven Reconnaissance lessons. You can now find where a target lives (1.1–1.4), read what it leaks (1.5), inventory its entry points (1.6), and profile its stack (1.7) — the full recon map every later test shoots at. Next up is <strong>Chapter 2 · Configuration &amp; Deployment</strong>: backup files, admin interfaces, and the misconfigurations that hand you the keys. Want a short interleaved review of Chapter 1 first?</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

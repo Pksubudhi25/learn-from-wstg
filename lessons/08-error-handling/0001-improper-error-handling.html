@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8.1 · WSTG-ERRH-01 · Improper error handling</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 8 · Error Handling</a>
+  <span>›</span><span>Lesson 8.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 8 · Error Handling · Lesson 8.1 · WSTG-ERRH-01</p>
+<h1>Improper error handling</h1>
+<p class="subtitle">Break the happy path on purpose, then read everything the app spills when it trips.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> trigger errors at every layer of an app and turn what leaks — stack traces, versions, paths, SQL — into real findings</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/12-Error_Handling/01-Improper_Error_Handling/">WSTG 12.1</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> a verbose error is the cheapest finding on the engagement and a force-multiplier for every other test. One unhandled exception can hand you the framework and version (straight to a CVE), an absolute filesystem path, an internal hostname, or the exact SQL the app runs — which turns a <em>blind</em> injection you couldn't confirm into one you can read off the screen.
+  <strong>Interviews:</strong> "Why is an error message a vulnerability?" is a classic opener. The strong answer names what leaks (stack trace, version, path, secret) <em>and</em> the subtle one — <em>fail-open</em>, where a thrown exception skips an auth or authorization check.
+  <strong>OSCP:</strong> error output is free recon mid-exploit — it tells you which payload the parser choked on and why, so you tune the next one instead of guessing.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (Ch 1 &amp; Ch 7)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In recon you fingerprinted the stack from headers and cookies. How would a leaked <em>stack trace</em> confirm — or sharpen — that fingerprint?</li>
+    <li>In injection testing, what's the difference between an <em>error-based</em> and a <em>blind</em> finding, and which is faster to confirm?</li>
+    <li>Why is a database error message that echoes part of your input more than just "a bug"?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. A stack trace names the framework, the version, and the file paths outright — it upgrades a guess ("probably Express") to a fact, and often pins the exact release. 2. Error-based reflects the database's own complaint, so you confirm in one request; blind makes you infer from true/false or timing over many requests. Error-based is far faster. 3. If the error reflects your input and the DB's reaction to it, the app is passing your input to the query <em>and</em> telling you how it parsed it — that's the injection point confirming itself.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: errors are the app talking out of turn</h2>
+<p>Developers build for the <strong>happy path</strong> — valid input, expected flow — and often forget every other input the code can receive but can't handle. Your whole job here is to feed the app what it didn't plan for (a string where it wants an integer, a broken JSON body, an ID that doesn't exist, a request that breaks the HTTP spec) and read what comes back. <strong>Improper error handling</strong> is when the response leaks internal detail — a stack trace, a framework version, a filesystem path, an internal hostname, a secret, or the raw SQL — or when the error makes a security control <em>fail open</em> and let the request through as if the check had passed. The information itself is rarely the whole finding; it's the <em>leverage</em>. A version maps to a CVE, a path tells you where to write a webshell, a SQL error confirms an injection point, and a fail-open exception is a straight authentication or authorization bypass. Errors live at every layer, too — the CDN, WAF, reverse proxy, web server, application framework and database each have their own error format, so comparing them maps the stack behind the app.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test for improper error handling — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify existing error output, analyse its types, and determine whether errors expose sensitive information or make a security control fail open — across the web server, the application, debug pages, APIs, and cloud/AI back ends.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Anywhere input meets a parser or a boundary: form fields and JSON/XML bodies, query and path parameters, headers and cookies, file uploads, and calls out to a database or another service. The tells are a <code>500</code> with a stack trace, a framework debug page (Django <code>DEBUG=True</code>, Werkzeug, Laravel Ignition, Rails, ASP.NET, Spring Actuator), a <code>SQLITE_ERROR</code>/<code>ORA-</code>/<code>PG::</code> message, a provider-specific XML error from S3 or a serverless gateway, or a GraphQL <code>errors[].extensions</code> block. Watch the <em>response type</em>: an error can hide inside a <code>200</code> body or a <code>302</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Pick one input point and send the single most likely parser-breaker for its type — a lone <code>"</code> or <code>'</code>, a closing <code>}</code> for a JSON body, a string where an integer is expected, or a resource ID that doesn't exist. One malformed value, one response to read. You're not fuzzing everything yet; you're looking for the first crack.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Widen it: fuzz each input type with junk and edge values (<code>ffuf</code>, Burp Intruder); break the HTTP spec to reach the integrated web server (a very large path → <code>414</code>, oversized headers → <code>431</code>, an invalid method, a changed HTTP version); send malformed JSON/XML and a wrong <code>Content-Type</code> to APIs; probe for a reachable debug page; and hit cloud storage or a serverless endpoint directly to draw a provider error. Then compare the error pages each layer returns to map the stack.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Capture the exact request and the raw response showing what leaked — the version string, the absolute path, the hostname, the secret, or the SQL. For <em>fail-open</em>, prove the control was actually skipped: the request that should have been blocked returned data. That request/response pair is your report evidence; a screenshot of "an error appeared" is not.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A tidy custom error page that leaks nothing is the app behaving correctly, not a finding. A generic <code>500</code> with no detail isn't reportable on its own. A stack trace on a deliberately public staging banner, a WAF block page (that's the WAF, not the origin), and an error that reflects input but discloses nothing sensitive are all noise — the finding is <em>sensitive disclosure</em> or <em>fail-open</em>, not the mere existence of an error.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>You've exercised every input point with malformed and out-of-range data, broken the HTTP spec against the web server, probed APIs and any debug endpoints, and triggered an error in each security control to check it fails closed — and every error came back as a uniform, generic message with no stack trace, version, path, secret or SQL, and no control was skipped. Then error handling is sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Leaked internals accelerate every follow-on attack: a version maps to a public exploit, a path or hostname guides file-write and lateral movement, a leaked secret or prompt is immediate exposure, and a reflected SQL error confirms an injection worth far more than the message itself. A fail-open control is a direct bypass of authentication or authorization — critical on its own.</div></div>
+</div>
+
+<h2><span class="num">03</span>What an error leaks, and why it matters</h2>
+<table>
+  <thead><tr><th>What leaks in the error</th><th>Why an attacker cares</th></tr></thead>
+  <tbody>
+    <tr><td><b>Stack trace</b> (file paths, line numbers)</td><td>Names the framework and often the exact version; absolute paths tell you where to drop a webshell or read config</td></tr>
+    <tr><td><b>Framework / library version</b></td><td>Maps straight to public CVEs — the fastest high-severity win (the PortSwigger Struts lab is exactly this)</td></tr>
+    <tr><td><b>Database error</b> (<code>SQLITE_ERROR</code>, <code>ORA-00933</code>)</td><td>Confirms an injection point and reveals the SQL dialect — turns a blind test visible</td></tr>
+    <tr><td><b>Internal hostname / IP / path</b></td><td>Maps the internal network and microservices for lateral movement and SSRF targeting</td></tr>
+    <tr><td><b>Secrets</b> (connection strings, API keys, prompts)</td><td>Direct exposure — a leaked key or system prompt is often the finding by itself</td></tr>
+    <tr><td><b>Debug page</b> (Werkzeug, Ignition, Actuator)</td><td>Interactive consoles and <code>trace</code>/<code>env</code> fields can escalate to RCE or dump the whole environment</td></tr>
+    <tr><td><b>Fail-open behaviour</b></td><td>No data leaks at all — but a thrown exception skipped an auth/authz check and the request went through</td></tr>
+  </tbody>
+</table>
+<p class="muted">The quiet one is the last row: a <em>fail-open</em> control leaks nothing yet is the most severe outcome. Always trigger an error <em>inside</em> a security check (a malformed token, a dead backing service) and watch whether the request is still processed.</p>
+
+<h2><span class="num">04</span>Every layer has its own error — and comparing them maps the stack</h2>
+<p>WSTG makes the point explicitly: a malformed request can make each layer show itself, because the CDN, WAF, proxy, web server and application all return error pages in their own format. Trigger one and compare:</p>
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 310" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A malformed request passing through each stack layer, with the distinct error each layer returns and what it leaks">
+  <text x="320" y="18" text-anchor="middle" font-weight="700" fill="var(--accent)">One malformed request → a different error at each layer</text>
+  <text x="70" y="52" text-anchor="middle" font-weight="700">BREAK</text>
+  <text x="70" y="68" text-anchor="middle" fill="var(--muted)" font-size="11">huge path,</text>
+  <text x="70" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">bad JSON, '</text>
+  <text x="140" y="68" text-anchor="middle" fill="var(--muted)" font-size="16">→</text>
+  <g>
+    <rect x="165" y="44" width="270" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="300" y="63" text-anchor="middle" font-weight="700">CDN / WAF</text>
+    <text x="448" y="63" fill="var(--muted)" font-size="11">Cloudflare / CloudFront block page</text>
+  </g>
+  <text x="300" y="88" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="165" y="92" width="270" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="300" y="111" text-anchor="middle" font-weight="700">Web server — nginx / IIS</text>
+    <text x="448" y="111" fill="var(--muted)" font-size="11">414 / 431, Server banner</text>
+  </g>
+  <text x="300" y="136" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="165" y="140" width="270" height="34" rx="5" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="300" y="155" text-anchor="middle" font-weight="700">App framework — Express / Django</text>
+    <text x="300" y="169" text-anchor="middle" fill="var(--muted)" font-size="11">stack trace · version · file paths · debug page</text>
+  </g>
+  <text x="300" y="188" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="165" y="192" width="270" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="300" y="211" text-anchor="middle" font-weight="700">Database — SQLite / Postgres</text>
+    <text x="448" y="211" fill="var(--muted)" font-size="11">SQLITE_ERROR + the query</text>
+  </g>
+  <rect x="30" y="246" width="580" height="48" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="266" text-anchor="middle" font-weight="700">Read the response type, not just the status</text>
+  <text x="320" y="284" text-anchor="middle" fill="var(--muted)" font-size="11">an error can hide in a 200 body or a 302 — and the finding is sensitive disclosure or fail-open, never "an error appeared"</text>
+</svg>
+</div>
+<p class="muted">Also look beyond HTTP/1.1: malformed HTTP/2 or HTTP/3 pseudo-headers and request-smuggling probes can push a front-end or back-end component to return its own error page and reveal itself.</p>
+
+<h2><span class="num">05</span>Hands-on — make Juice Shop talk</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Open <code>wsl</code> and start Juice Shop in Docker: <code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>. Run the commands with <code>curl</code> inside WSL, or with <code>curl.exe</code> from PowerShell (shown here) — both work. Prefer a GUI? Send the same requests from Burp Repeater. This mirrors Juice Shop's own "provoke an error" challenge.</p></div>
+
+<ol class="steps">
+  <li><b>Get a baseline — a handled error</b>
+<pre><code>curl.exe -i http://localhost:3000/api/Products/99999</code></pre>
+<p class="explain"><code>-i</code> shows headers + body. A sensible app answers a missing ID with a clean, generic error. Read the shape now so you can tell a <em>handled</em> error from a <em>leaky</em> one in the next steps — the difference is the whole point.</p></li>
+
+  <li><b>Break the JSON body a parser expects</b>
+<pre><code>curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{bad"</code></pre>
+<p class="explain">The body parser receives JSON it cannot parse. An app in development mode (Express default) answers with a stack trace instead of a generic message — note the <em>file paths</em> and the framework internals it exposes. That's WSTG's "select inputs most likely to cause parser errors" in one request.</p></li>
+
+  <li><b>Confuse the type — send an object where a string belongs</b>
+<pre><code>curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":{\"a\":1},\"password\":\"x\"}"</code></pre>
+<p class="explain">The login expects <code>email</code> to be a string; you send an object. The mismatch trips the data layer, and the error that comes back names the ORM/database and often part of the query — a far richer leak than a flat "invalid login".</p></li>
+
+  <li><b>Turn a blind flaw visible — the SQL canary</b>
+<pre><code>curl.exe -s "http://localhost:3000/rest/products/search?q='"</code></pre>
+<p class="explain">A single <code>'</code> in the search parameter breaks the query and Juice Shop returns <code>SQLITE_ERROR: unrecognized token</code> <em>with the full SQL statement</em>. This is the money shot: the error confirms the injection point, names the dialect (SQLite), and shows you the exact query to build your payload against — a blind test made visible in one request.</p></li>
+
+  <li><b>Read what leaked, and classify it</b>
+<p class="explain" style="font-family:var(--sans);">Put the leaks side by side: a framework + version (→ CVE lookup), absolute file paths (→ where to write/read), the ORM and SQL dialect (→ tune the injection), and the raw query (→ confirmed SQLi). Each line is leverage for a later test, and each is a reportable disclosure in its own right. Note the <em>response type</em> too — if an error hid inside a <code>200</code> body, say so.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If malformed input, a broken HTTP request and a bad resource ID had all returned the same generic, detail-free message — and no security control was skipped when it threw — you'd write "error handling sound." Here they didn't: you have verbose stack traces and a reflected SQL error. Capture each request/response pair and write them up in the TCS template with the exact leaked strings as evidence.</p></li>
+</ol>
+
+<h2><span class="num">06</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{bad"'>
+    <p class="task-text"><b>1.</b> Trigger a parser error by POSTing a malformed JSON body to Juice Shop's login API, showing headers in the output.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe (or curl in WSL)"},
+        {"re":"rest/user/login|/rest/user", "ok":"Hits the login API", "miss":"Target /rest/user/login"},
+        {"re":"-i|--include|--head", "ok":"Shows the response headers", "miss":"Add -i to include headers"},
+        {"re":"--data|-d |application/json", "ok":"Sends a JSON body", "miss":"POST a JSON body (--data + Content-Type: application/json)"} ]
+    </script>
+    <p class="model-note">In WSL drop the <code>.exe</code> and use single quotes around the body. A broken body like <code>{bad</code> is enough to trip the parser.</p>
+  </div>
+  <div class="task" data-model="curl.exe -s http://localhost:3000/rest/products/search?q=%27">
+    <p class="task-text"><b>2.</b> Fire the SQL-injection canary at the product-search parameter to make a blind flaw visible (URL-encode the quote so the shell leaves it alone).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"products/search|search\\?q", "ok":"Hits the search endpoint", "miss":"Target /rest/products/search"},
+        {"re":"q=.*('|%27)", "ok":"Injects a single quote", "miss":"Put a ' (or %27) in the q parameter"} ]
+    </script>
+    <p class="model-note">Both <code>q='</code> (quote the URL in PowerShell) and <code>q=%27</code> work; <code>%27</code> is the URL-encoded single quote and needs no shell quoting.</p>
+  </div>
+  <div class="task" data-model="curl.exe -i http://localhost:3000/api/Products/99999">
+    <p class="task-text"><b>3.</b> Request a non-existent product ID to capture the application's default (baseline) error shape.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/api/Products|/rest/products|api/products", "ok":"Hits a product resource", "miss":"Target /api/Products/<id>"},
+        {"re":"[0-9]{4,}", "ok":"Uses an out-of-range ID", "miss":"Use an ID that won't exist, e.g. 99999"} ]
+    </script>
+    <p class="model-note">Baseline first: you can only call a later error "verbose" once you know what a handled one looks like.</p>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Why is a verbose stack trace a security risk and not just a cosmetic bug?</p>
+    <ol class="q-options">
+      <li>It slows the page down and annoys legitimate users</li>
+      <li>It proves the application was written in a compiled language</li>
+      <li>It leaks internals — framework, version, paths — that fuel the next attack</li>
+      <li>It automatically grants the attacker a valid session cookie</li>
+    </ol>
+    <div class="q-explain">The trace itself is leverage: a version maps to a CVE, an absolute path shows where to write or read files, and the framework name narrows every later test. The information is the risk, not the crash.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. An authorization check throws an exception and the request is then served anyway. What is this called?</p>
+    <ol class="q-options">
+      <li>A race condition between two threads</li>
+      <li>Failing open — the control is skipped and access is granted</li>
+      <li>A cache poisoning side effect</li>
+      <li>A normal timeout that the client should simply retry</li>
+    </ol>
+    <div class="q-explain">Fail-open (CWE-636) is the quiet, severe case: nothing sensitive is printed, but the thrown exception bypassed the check and the request went through as if it had passed. Always error a control deliberately and watch.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Which request most reliably forces the <em>integrated web server</em> (not the app) to reveal itself?</p>
+    <ol class="q-options">
+      <li>A perfectly valid GET to the home page</li>
+      <li>A login with correct credentials</li>
+      <li>A request for a product image that exists</li>
+      <li>One that breaks the HTTP spec — a huge path, oversized headers, an invalid method</li>
+    </ol>
+    <div class="q-explain">Even when the app handles its own errors, a malformed HTTP request (414, 431, bad method, changed version) is parsed by the web server first, and developers rarely override its default error pages.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. An API returns HTTP <code>200</code> but the body contains an error. Why does that matter to a tester?</p>
+    <ol class="q-options">
+      <li>Errors can hide in a 200 or a 302, so you must read the body, not just the status</li>
+      <li>A 200 guarantees the request was fully authenticated</li>
+      <li>The HTTP spec forbids error content in a 200 response</li>
+      <li>It means the server has already patched the vulnerability</li>
+    </ol>
+    <div class="q-explain">WSTG warns to examine the response type carefully: apps return success status with an error body, bury errors in a 302, or use a custom format. Status alone will make you miss leaks.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A GraphQL endpoint answers an invalid field with "Did you mean …?". What has leaked?</p>
+    <ol class="q-options">
+      <li>The user's current session token</li>
+      <li>Schema details — even when introspection is disabled</li>
+      <li>The server's TLS private key</li>
+      <li>Nothing of any value to an attacker</li>
+    </ol>
+    <div class="q-explain">Field-suggestion messages and the <code>errors[].extensions</code> block (which may even hold a stack trace) reveal schema structure the team thought they had hidden by turning introspection off.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.7)</span> A stack trace names "Apache Struts 2 2.3.31". What's the immediate next move?</p>
+    <ol class="q-options">
+      <li>Report the version string on its own as a critical finding</li>
+      <li>Change the response so the version can't be read</li>
+      <li>Look up public CVEs and exploits for that exact version</li>
+      <li>Assume it's patched because the app is in production</li>
+    </ol>
+    <div class="q-explain">Same reflex as fingerprinting a server: a precise version is only useful once you check it against known CVEs. The leaked version plus a matching public exploit is what makes it a finding.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 7.1)</span> How does a reflected database error turn a <em>blind</em> injection into a confirmed one?</p>
+    <ol class="q-options">
+      <li>It disables the WAF for the rest of the session</li>
+      <li>It encrypts your payload so the filter can't see it</li>
+      <li>It proves the database is running on a separate host</li>
+      <li>It shows the dialect and the query, so you confirm the point in one request</li>
+    </ol>
+    <div class="q-explain">Blind means inferring from true/false or timing. An echoed <code>SQLITE_ERROR</code> with the query removes the guessing — the injection point announces itself and tells you the exact syntax to target.</div>
+  </div>
+</div>
+
+<h2><span class="num">08</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why is improper error handling a security vulnerability?</p>
+  <p class="ivsay">"Because an error is the application telling an attacker what it's made of. A verbose error can leak the framework and version — which maps to a public CVE — plus file paths, internal hostnames, secrets, or the raw SQL, and each of those accelerates the next attack. There's also a quieter case: a control that <em>fails open</em>, where a thrown exception skips an authentication or authorization check and the request is served anyway. So the risk isn't the crash, it's the disclosure or the bypass the crash causes."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an application for error-handling problems?</p>
+  <p class="ivsay">"I pick each input point and feed it what it didn't plan for — a wrong data type, a malformed JSON or XML body, a missing or out-of-range value, a resource ID that doesn't exist. If nothing leaks, I widen it: fuzz with junk, break the HTTP spec to reach the web server with a huge path or bad method, probe for a live debug page, and hit cloud or serverless endpoints directly for a provider error. I compare the error each layer returns to map the stack, and I always trigger an error inside a security control to check it fails closed, not open."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The app shows an error page on bad input. When is that actually a finding, and when isn't it?</p>
+  <p class="ivsay">"It's only a finding if the error discloses something sensitive — a stack trace, a version, a path, a secret, the SQL — or if it makes a control fail open. A clean, generic custom error page that leaks nothing is the app behaving correctly. A WAF block page is the WAF, not the origin. So I don't report 'an error appeared'; I capture the request and the raw response and point to the exact string that leaked, or I prove the request that should have been blocked went through."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is this fixed, and why does the fix work?</p>
+  <p class="ivsay">"A global error handler that returns a generic, uniform message to the client while the full detail goes only to server-side logs — so diagnostics survive for developers but nothing internal reaches the attacker. Turn off debug modes and framework debuggers in production (Django <code>DEBUG=False</code>, no Werkzeug/Ignition, no Actuator <code>trace</code>). And make controls <em>fail closed</em>: a security check that throws must deny, never default to allow. It works because it removes both the disclosure channel and the bypass — the two ways an error becomes a vulnerability."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You send a bad ID and get a stack trace naming the framework and an absolute file path. What next?</p>
+  <p class="ivsay">"First I pin the exact framework version from the trace and look up CVEs and public exploits for it — an outdated component with a known RCE is my highest-severity lead. I note the absolute path, because it tells me where config or a webshell could live, and it feeds LFI/file-write tests. I check whether the same endpoint leaks a secret or SQL I can pivot on. Then I capture the request and response as evidence, rate the disclosure on its own, and cross-reference anything it unlocks — the version is the finding; the path and SQL are the force-multipliers."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#errors">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–4 against your Juice Shop and paste the three responses — the JSON parser error, the type-confusion error, and the <code>SQLITE_ERROR</code> with the query. We'll decide which are reportable disclosures, pin any version to a CVE, and write up the SQL leak as the confirmation step of an injection finding.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/12-Error_Handling/01-Improper_Error_Handling/">WSTG 12.1 — Improper Error Handling</a>. ~10 minutes. Read the "Fail-Open Behavior" and "APIs" sections closely — the fail-open case is the one most testers miss, and the GraphQL/`problem+json` leaks are the modern, API-relevant part.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/information-disclosure/exploiting/lab-infoleak-in-error-messages">Information disclosure in error messages</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/information-disclosure/exploiting/lab-infoleak-on-debug-page">Information disclosure on debug page</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/enumerationbruteforce">Enumeration &amp; Brute Force</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The first PortSwigger lab makes a verbose error reveal a vulnerable framework version (pin it, then CVE it); the second pulls a secret from a leftover debug page. The THM room's "Enumerating Users via Verbose Errors" task is the error-leakage angle in a login flow.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <span class="muted">Next: Chapter 9 · Cryptography</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 8 complete</span>
+  <p>Error Handling is a one-lesson chapter, and that was it. You can now break the happy path on purpose, read what leaks at every layer, tell a genuine disclosure (or a fail-open bypass) from a harmless error page, and turn a reflected SQL error into the confirmation step of an injection finding. Next up is <strong>Chapter 9 · Cryptography</strong>: weak TLS, secrets over plaintext, padding oracles and weak primitives.</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

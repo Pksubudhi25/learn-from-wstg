@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.2 · WSTG-SESS-03/04 · Session fixation &amp; exposed session variables</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 6 · Session Management</a>
+  <span>›</span><span>Lesson 6.2</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 6 · Session Management · Lesson 6.2 · WSTG-SESS-03 + 04</p>
+<h1>Session fixation &amp; exposed session variables</h1>
+<p class="subtitle">Two ways a session is lost before it's even attacked: a token that never refreshes, and one that travels where it can be read.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> test whether login refreshes the session token (fixation) and whether that token is ever exposed in transit, in a URL, or in a cache</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/10-Session_Management/03-Session_Fixation/">WSTG 10.3</a> + <a href="https://wstg.owasp.org/latest/10-Session_Management/04-Exposed_Session_Variables/">10.4</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> fixation is a classic that scanners miss because it needs a human to reason about the login flow. If the app hands you a cookie <em>before</em> login and keeps the same value <em>after</em>, you can plant that value in a victim's browser and ride their session the moment they authenticate — a high-severity takeover with a clean before/after proof. Exposed-variable findings (a session ID in a URL, a cookie over HTTP, a token cached on a shared PC) are concrete and easy to demonstrate.
+  <strong>Interviews:</strong> "What is session fixation and how does it differ from hijacking?" is a staple. The one-line answer — <em>fixation plants a known token before login; hijacking steals a valid one after</em> — shows you understand the session lifecycle.
+  <strong>OSCP / engagements:</strong> a session ID in a URL turns up in proxy logs, <code>Referer</code> headers and browser history — free credentials if you can read any of those.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (6.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 6.1 you read the whole <code>Set-Cookie</code> line. Which flag stops the cookie travelling over plain HTTP?</li>
+    <li>Why is a session ID in a <code>GET</code> URL worse than the same ID in a cookie?</li>
+    <li>What does the <code>__Host-</code> cookie prefix give you that <code>Secure</code> alone does not?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. <code>Secure</code> — the cookie is only sent over HTTPS. 2. A URL leaks into proxy/firewall logs, <code>Referer</code> headers, browser history and bookmarks — all places a cookie never goes. 3. <code>__Host-</code> forces <code>Secure</code>, a host-only scope and <code>Path=/</code>, and (crucially here) stops a network attacker overwriting the cookie from a subdomain — which is what fixation relies on.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: lose the session before the fight starts</h2>
+<p>Both tests here are about a session being compromised <em>around</em> authentication rather than by cracking the token. <strong>Session fixation</strong> (10.3) is the failure to issue a <em>new</em> session token when a user logs in. If the token the app gives an anonymous visitor survives unchanged through login, an attacker can grab such a token, force it into a victim's browser, wait for them to authenticate, and then present that same token to inherit the now-authenticated session. <strong>Exposed session variables</strong> (10.4) is the failure to keep the token confidential in transit and at rest — sending it over HTTP, placing it in a URL or hidden field, or letting a proxy or browser cache store it. The common thread: the token can be known or planted by someone other than its owner, so protecting <em>how it's issued and carried</em> matters as much as how it's built.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test session fixation &amp; exposed session variables — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Analyse the authentication flow and confirm the session token is regenerated on login (fixation), and verify the token is always carried over an encrypted channel, never in a URL, and never cached — so it can't be read or planted by anyone but its owner.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The pre-login and post-login <code>Set-Cookie</code> headers, the login response, any token in a <code>GET</code> query string or hidden field, the <code>Cache-Control</code>/<code>Expires</code> directives on responses carrying a token, and the cookie's name prefix. Tells: the same session ID before and after login, a cookie without a <code>__Host-</code>/<code>__Secure-</code> prefix on a non-HSTS site, a <code>?sid=</code> in the URL, or a missing <code>Cache-Control: no-store</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Capture the session cookie <em>before</em> logging in, authenticate, and compare: does the login response issue a brand-new token with <code>Set-Cookie</code>? If the value is unchanged, fixation is likely. In parallel, scan the login response's <code>Cache-Control</code> and look for any token in the URL.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Run the <em>forced-cookie</em> test: snapshot the pre-login cookie jar (minus <code>__Host-</code>/<code>__Secure-</code> cookies), log in as the victim, restore the snapshot, and trigger an authenticated action — if it succeeds, the forced cookie is enough. For exposure, replace <code>https://</code> with <code>http://</code> to see if the token is sent in clear, re-send a <code>POST</code> login as a <code>GET</code>, and check whether responses carrying the token are cacheable.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Fixation is confirmed when a token fixed <em>before</em> login works <em>after</em> the victim authenticates, end-to-end, ideally shown across two browsers. Exposure is confirmed by capturing the token actually travelling over HTTP or sitting in a URL/cache — not merely by a missing directive.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A site with <em>full HSTS</em> adoption (apex + subdomains) is secure against the network-attacker fixation path — don't report it there. A cookie that <em>does</em> carry a <code>__Host-</code>/<code>__Secure-</code> prefix has integrity and can't be force-overwritten. Fingerprint-based session binding can make a forced cookie look rejected, so test from a clean second browser. <code>Cache-Control: private</code> still allows a local cache.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Login always issues a fresh token and invalidates the pre-login one, forced cookies without integrity fail to act on the victim's behalf (or the site is full-HSTS / prefixed), and every response carrying the token is HTTPS-only, never in a URL, and marked <code>no-store</code>. Then fixation and exposure are both handled — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Fixation is a full account takeover triggered by a single crafted link, needing no password and leaving the victim's own login looking normal. An exposed token is harvested from logs, history or a shared machine and replayed — the same takeover, sourced from somewhere the owner never expected their session to appear.</div></div>
+</div>
+
+<h2><span class="num">03</span>Two failures, one lifecycle</h2>
+<table>
+  <thead><tr><th>Test</th><th>The failure</th><th>How you prove it</th></tr></thead>
+  <tbody>
+    <tr><td><b>10.3 Session fixation</b></td><td>The session token is <em>not</em> regenerated at login, so a pre-auth value survives into the authenticated session</td><td>Capture the cookie before login, authenticate, confirm the value is unchanged; then run the forced-cookie test across two browsers</td></tr>
+    <tr><td><b>10.4 Exposed session variables</b></td><td>The token travels or rests where it can be read — over HTTP, in a URL/<code>GET</code>, or in a proxy/browser cache</td><td>Downgrade HTTPS→HTTP, swap <code>POST</code>→<code>GET</code>, and inspect <code>Cache-Control</code> on token-bearing responses</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's integrity note matters: the network-attacker fixation test only applies to sites <em>without</em> full HSTS. A cookie with the <code>__Host-</code> or <code>__Secure-</code> prefix, or a site with full HSTS on the apex and all subdomains, already has cookie integrity — a network attacker can't force a value in, so there's nothing to report on that path.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 320" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Session fixation attack flow, versus the secure behaviour of refreshing the token on login">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Session fixation — token not refreshed on login</text>
+
+  <!-- vulnerable flow -->
+  <g>
+    <rect x="24" y="44" width="120" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="84" y="62" text-anchor="middle" font-weight="700" font-size="11">1 · Attacker</text>
+    <text x="84" y="77" text-anchor="middle" fill="var(--muted)" font-size="10">gets SID=ABC (anon)</text>
+  </g>
+  <text x="156" y="68" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="168" y="44" width="130" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="233" y="62" text-anchor="middle" font-weight="700" font-size="11">2 · Plants SID=ABC</text>
+    <text x="233" y="77" text-anchor="middle" fill="var(--muted)" font-size="10">into victim's browser</text>
+  </g>
+  <text x="310" y="68" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="322" y="44" width="130" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="387" y="62" text-anchor="middle" font-weight="700" font-size="11">3 · Victim logs in</text>
+    <text x="387" y="77" text-anchor="middle" fill="var(--muted)" font-size="10">server keeps SID=ABC</text>
+  </g>
+  <text x="464" y="68" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="476" y="44" width="140" height="40" rx="6" fill="var(--bad)" opacity="0.12" stroke="var(--bad)"/>
+    <text x="546" y="62" text-anchor="middle" font-weight="700" font-size="11">4 · Attacker reuses</text>
+    <text x="546" y="77" text-anchor="middle" fill="var(--muted)" font-size="10">SID=ABC → is victim</text>
+  </g>
+
+  <text x="320" y="112" text-anchor="middle" fill="var(--bad)" font-weight="700" font-size="11">the one token ABC is valid before AND after login — the attacker already knows it</text>
+
+  <line x1="30" y1="134" x2="610" y2="134" stroke="var(--rule)" stroke-dasharray="4 4"/>
+
+  <!-- secure flow -->
+  <text x="320" y="162" text-anchor="middle" font-weight="700" fill="var(--ok)">Secure — a new token is issued at login</text>
+  <g>
+    <rect x="80" y="182" width="150" height="44" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="155" y="202" text-anchor="middle" font-weight="700" font-size="11">Before login</text>
+    <text x="155" y="218" text-anchor="middle" font-family="var(--mono)" font-size="11">SID=ABC</text>
+  </g>
+  <text x="250" y="208" text-anchor="middle" fill="var(--muted)">→ login →</text>
+  <g>
+    <rect x="330" y="182" width="150" height="44" rx="6" fill="var(--ok)" opacity="0.12" stroke="var(--ok)"/>
+    <text x="405" y="202" text-anchor="middle" font-weight="700" font-size="11">After login</text>
+    <text x="405" y="218" text-anchor="middle" font-family="var(--mono)" font-size="11">SID=XYZ (new)</text>
+  </g>
+  <text x="405" y="246" text-anchor="middle" fill="var(--muted)" font-size="10">ABC is invalidated</text>
+
+  <rect x="30" y="266" width="580" height="44" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="288" text-anchor="middle" font-weight="700">The test is one comparison</text>
+  <text x="320" y="304" text-anchor="middle" fill="var(--muted)" font-size="11">capture the token before login, log in, and check: did the value change? If not → fixation.</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — the refresh test, then the exposure checks</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Juice Shop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>) is fine for the exposure and refresh checks. For a textbook PHP fixation target with a classic reusable <code>PHPSESSID</code>, run DVWA in <code>wsl</code>: <code>docker run --rm -p 8080:80 vulnerables/web-dvwa</code> (log in <code>admin</code>/<code>password</code>, set security to Low). <code>curl.exe</code> and <code>-c</code>/<code>-b</code> cookie-jar flags do everything; mirror it in Burp if you like.</p></div>
+
+<ol class="steps">
+  <li><b>Grab a pre-login token and save the cookie jar</b>
+<pre><code><span class="c"># -c writes received cookies to jar.txt; hit any page to get an anonymous session cookie</span>
+curl.exe -c jar.txt -s http://localhost:8080/login.php -o nul; type jar.txt</code></pre>
+<p class="explain">Beat 3 starts here. <code>-c</code> captures the <code>Set-Cookie</code> into <code>jar.txt</code>; on DVWA you'll see a <code>PHPSESSID</code>. Note its value — this is the "known" token an attacker would plant. (On Juice Shop there's no pre-auth session cookie, which is itself the point: nothing to fix.)</p></li>
+
+  <li><b>Log in reusing that jar, then compare the token</b>
+<pre><code><span class="c"># -b sends the saved cookie; -c re-captures. Then diff old vs new value</span>
+curl.exe -b jar.txt -c jar2.txt -s http://localhost:8080/login.php --data "username=admin&amp;password=password&amp;Login=Login" -o nul
+fc jar.txt jar2.txt</code></pre>
+<p class="explain">The whole test in one comparison. If <code>PHPSESSID</code> is <em>identical</em> before and after login, the app failed to regenerate it — fixation. If a <em>new</em> value appears and the old one stops working, it's safe. (<code>fc</code> is Windows file-compare; use <code>diff</code> in WSL.)</p></li>
+
+  <li><b>Run the forced-cookie proof across two browsers</b>
+<pre><code><span class="c"># conceptual, two browser profiles: attacker fixes the victim's cookie, victim logs in, attacker reuses it</span>
+Browser A (victim): set PHPSESSID=&lt;known value&gt; -&gt; log in
+Browser B (attacker): set PHPSESSID=&lt;same value&gt; -&gt; open the account page</code></pre>
+<p class="explain">Beat 5 — prove impact end-to-end. Set the <em>same</em> known <code>PHPSESSID</code> in both profiles; the victim logs in in A, and B (never authenticated) now reaches the authenticated page. Two separate browsers rule out false positives from device fingerprinting.</p></li>
+
+  <li><b>Exposure check — can the token be forced over HTTP?</b>
+<pre><code><span class="c"># -I = headers only; watch whether the Set-Cookie carries the Secure flag</span>
+curl.exe -I http://localhost:3000/rest/user/login -X POST</code></pre>
+<p class="explain">10.4 in action. If the session cookie has no <code>Secure</code> flag, the browser will send it on any <code>http://</code> request — and an attacker who can trigger one (a forced image load, a downgrade) reads it in clear. The finding is the token travelling unencrypted, so capture that request as evidence.</p></li>
+
+  <li><b>Exposure check — token in the URL, and caching</b>
+<pre><code><span class="c"># re-send a POST login as a GET; if accepted, the session/creds land in the query string</span>
+curl.exe -i "http://localhost:8080/login.php?username=admin&amp;password=password&amp;Login=Login"</code></pre>
+<p class="explain">If the server honours the <code>GET</code>, the token (and here the credentials) end up in proxy logs, <code>Referer</code> headers and history. Also read the <code>Cache-Control</code> on token-bearing responses: it should be <code>no-store</code>. <code>private</code> still lets a shared-PC cache keep the token — a real risk in a web-café.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You compared the token before and after login, ran the forced-cookie proof, and checked HTTP downgrade, <code>GET</code>-interchange and caching. Write "not applicable" only when login always mints a fresh token (and kills the old one) <em>and</em> the token is HTTPS-only, never in a URL and <code>no-store</code> — or the site is full-HSTS / prefixed, which closes the network-attacker path. Anything else is a documented finding with the before/after capture attached.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="curl.exe -c jar.txt -s http://localhost:8080/login.php">
+    <p class="task-text"><b>1.</b> Fetch the login page and save the pre-login session cookie to a jar file.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-c ?\\w|--cookie-jar", "ok":"Saves received cookies", "miss":"Use -c to write the cookie jar"},
+        {"re":"login|http", "ok":"Targets the login page", "miss":"Point it at the login URL"} ]
+    </script>
+    <p class="model-note">The saved <code>PHPSESSID</code> is the value you'll compare after login.</p>
+  </div>
+  <div class="task" data-model='curl.exe -b jar.txt -c jar2.txt http://localhost:8080/login.php --data "username=admin&password=password&Login=Login"'>
+    <p class="task-text"><b>2.</b> Log in while <em>reusing</em> the saved cookie and re-capturing the result, so you can diff the token.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-b ?\\w|--cookie ", "ok":"Sends the saved cookie", "miss":"Use -b to replay the saved jar"},
+        {"re":"--data|-d |password", "ok":"Submits login creds", "miss":"POST the username/password body"} ]
+    </script>
+    <p class="model-note">If the <code>PHPSESSID</code> is unchanged after this, that's fixation.</p>
+  </div>
+  <div class="task" data-model="curl.exe -I http://localhost:3000/rest/user/login -X POST">
+    <p class="task-text"><b>3.</b> Pull only the response headers from the login endpoint to check whether the session cookie carries <code>Secure</code>.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-I|--head", "ok":"Headers only", "miss":"Use -I for headers only"},
+        {"re":"http", "ok":"Targets the endpoint", "miss":"Give it the login URL"} ]
+    </script>
+    <p class="model-note">No <code>Secure</code> on the <code>Set-Cookie</code> means the token can leak over HTTP.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is the root cause of session fixation?</p>
+    <ol class="q-options">
+      <li>The session token is encrypted with a weak cipher</li>
+      <li>The session token is not regenerated when the user authenticates</li>
+      <li>The server uses HTTP instead of HTTPS for images</li>
+      <li>The cookie is marked <code>HttpOnly</code> but not <code>Secure</code></li>
+    </ol>
+    <div class="q-explain">Fixation exists because a pre-login token survives into the authenticated session. The fix is to issue a brand-new token at login and invalidate the old one.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. How does session fixation differ from session hijacking?</p>
+    <ol class="q-options">
+      <li>Fixation needs HTTPS; hijacking needs HTTP</li>
+      <li>They are two names for the same attack</li>
+      <li>Fixation targets admins only; hijacking targets normal users</li>
+      <li>Fixation plants a known token before login; hijacking steals a valid one after</li>
+    </ol>
+    <div class="q-explain">In fixation the attacker chooses the token in advance and waits for the victim to authenticate it. In hijacking (lesson 6.5) the attacker steals an already-valid token. Different timing, different root cause.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. What single comparison most quickly reveals fixation?</p>
+    <ol class="q-options">
+      <li>Whether the session token value changes between pre-login and post-login</li>
+      <li>Whether the login page loads over HTTP or HTTPS</li>
+      <li>Whether the cookie has an <code>Expires</code> attribute</li>
+      <li>Whether the server returns a 302 after login</li>
+    </ol>
+    <div class="q-explain">Capture the token before authenticating, log in, and compare. If the value is identical, login didn't refresh it — fixation is likely, and you confirm with the forced-cookie test.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. Why is a session ID carried in a <code>GET</code> URL a finding under 10.4?</p>
+    <ol class="q-options">
+      <li>GET requests are blocked by most firewalls</li>
+      <li>The URL cannot be sent over HTTPS</li>
+      <li>The ID leaks into proxy logs, <code>Referer</code> headers, history and bookmarks</li>
+      <li>GET requests always disable the <code>Secure</code> flag</li>
+    </ol>
+    <div class="q-explain">URLs end up in many logs and headers a cookie never touches. WSTG says to also test whether a <code>POST</code> endpoint can be re-sent as a <code>GET</code>, which would push the token into the query string.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. On which kind of site does the network-attacker fixation test <em>not</em> apply?</p>
+    <ol class="q-options">
+      <li>A site that uses a load balancer</li>
+      <li>A site with full HSTS adoption (apex and all subdomains)</li>
+      <li>A site written in PHP</li>
+      <li>A site that returns JSON rather than HTML</li>
+    </ol>
+    <div class="q-explain">Full HSTS gives cookies integrity against a network attacker, so they can't force a value in — WSTG says the forced-cookie strategy only needs to run on sites <em>without</em> full HSTS. Cookie prefixes (<code>__Host-</code>/<code>__Secure-</code>) give the same protection per-cookie.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 6.1)</span> Which cookie property both locks a cookie to HTTPS <em>and</em> blocks a network attacker overwriting it — exactly what fixation needs?</p>
+    <ol class="q-options">
+      <li>An <code>Expires</code> date far in the future</li>
+      <li>A <code>SameSite=None</code> setting</li>
+      <li>A short <code>Max-Age</code></li>
+      <li>The <code>__Host-</code> name prefix</li>
+    </ol>
+    <div class="q-explain">The <code>__Host-</code> prefix forces <code>Secure</code>, host-only scope and <code>Path=/</code>, and the browser rejects any attempt to set it insecurely — so a network attacker can't plant the value fixation relies on.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 3.2)</span> Why test from two <em>different</em> browsers during the forced-cookie proof?</p>
+    <ol class="q-options">
+      <li>To avoid a false positive where the app binds the session to device fingerprint</li>
+      <li>Because one browser cannot store a <code>PHPSESSID</code></li>
+      <li>To make the attack twice as fast</li>
+      <li>Because fixation only works in Chrome</li>
+    </ol>
+    <div class="q-explain">Just like calibrating an enumeration oracle, you control variables: if the app fingerprints the client, reusing the cookie in the same browser could pass by accident. Two browsers prove the token alone grants access.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is session fixation, and why does it work?</p>
+  <p class="ivsay">"It's when the application doesn't issue a new session token at login, so a token that was valid before authentication is still valid after. An attacker gets such a token while anonymous, plants it in the victim's browser, and when the victim logs in the server upgrades <em>that same token</em> to an authenticated session — which the attacker already knows. The root cause is a missing session regeneration on privilege change."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for fixation and exposed session variables?</p>
+  <p class="ivsay">"For fixation I capture the session token before login, authenticate, and compare — if it's unchanged I run the forced-cookie test: snapshot the pre-login jar, log in as the victim, restore the snapshot and trigger an authenticated action, ideally across two browsers. For exposure I check the token is HTTPS-only by trying to force it over HTTP, re-send a <code>POST</code> login as a <code>GET</code> to see if it lands in the URL, and inspect <code>Cache-Control</code> for <code>no-store</code> on token-bearing responses."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The session token looks the same before and after login. Is that definitely fixation?</p>
+  <p class="ivsay">"Not until I prove impact. First I rule out false positives: if the site has full HSTS or the cookie carries a <code>__Host-</code>/<code>__Secure-</code> prefix, a network attacker can't force the value in, so the network-attacker path isn't exploitable. Then I run the forced-cookie test end-to-end across two browsers — a fixed token must actually act on the victim's authenticated account. If the app also fingerprints the device, I confirm from a clean second browser so I'm not fooled by same-browser reuse."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is fixation fixed, and why does the fix work?</p>
+  <p class="ivsay">"Regenerate the session identifier on every privilege change — at minimum, invalidate the existing session and issue a fresh one immediately after successful authentication. That works because any token the attacker pre-planted is dead the moment the victim logs in, so there's nothing valid left to replay. I'd pair it with <code>Secure</code>, <code>HttpOnly</code>, a <code>__Host-</code> prefix and full HSTS so the token can't be force-set or read in the first place."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You spot a session ID in the URL of a logged-in user. How far do you take it?</p>
+  <p class="ivsay">"I treat it as an exposed-variable finding and chase where that URL ends up — proxy and server logs, the <code>Referer</code> sent to third-party resources on the page, browser history and bookmarks. I test whether the ID in the URL is actually a working session by replaying it in a fresh browser; if it is, that's a live token leaking to all those places. I'd also check if a <code>POST</code> flow can be downgraded to <code>GET</code> to create the same leak, capture the evidence, and recommend keeping the token in a cookie with <code>no-store</code> responses."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#session">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–2 against DVWA and paste the before/after <code>PHPSESSID</code> — if it's unchanged we'll finish the forced-cookie proof together across two browser profiles, then write it up as a fixation finding with the severity and the regenerate-on-login remediation.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/10-Session_Management/03-Session_Fixation/">WSTG 10.3 — Testing for Session Fixation</a> and <a href="https://wstg.owasp.org/latest/10-Session_Management/04-Exposed_Session_Variables/">10.4 — Testing for Exposed Session Variables</a>. ~10 minutes. The 10.3 "Test with Forced Cookies" eleven-step procedure and its HSTS/cookie-prefix integrity note are the parts that separate a guess from a confirmed finding.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="muted" style="margin:.25rem 0 0;">Neither PortSwigger nor TryHackMe has a dedicated session-fixation lab — practise the refresh and forced-cookie tests against a local DVWA (<code>vulnerables/web-dvwa</code>) and the exposure checks against Juice Shop. The broad TryHackMe <a href="https://tryhackme.com/room/sessionmanagement">Session Management</a> <span class="tier tier-P">Premium</span> room (assigned in 6.1) also covers fixation if you want a guided walkthrough.</p>
+</div>
+
+<div class="next">
+  <a href="0001-session-schema-cookie-attributes.html">← 6.1 · Session schema &amp; cookie attributes</a>
+  <a href="0003-cross-site-request-forgery.html">Next: 6.3 · Cross-site request forgery (CSRF) →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.2 · WSTG-IDNT-04 · Account enumeration</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 3 · Identity Management</a>
+  <span>›</span><span>Lesson 3.2</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 3 · Identity Management · Lesson 3.2 · WSTG-IDNT-04</p>
+<h1>Account enumeration</h1>
+<p class="subtitle">If the app tells you <em>who exists</em>, you've turned an impossible attack into a feasible one.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> find an oracle that separates valid from invalid usernames, calibrate it against false positives, and build a confirmed user list</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/07-Identity_Management/04-Account_Enumeration_and_Guessable_User_Account/">WSTG 7.4</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> username enumeration is the finding that unlocks the others. On its own it's often rated low, but it's the multiplier for password spraying, brute force and targeted phishing — so it belongs in every report with that linkage spelled out. The modern twist is the false-positive trap: soft 404s, SPA shells and WAF challenges all return <code>200 OK</code>, and a sloppy tester reports a list of users that don't exist.
+  <strong>Interviews:</strong> "How do you test for username enumeration, and how do you avoid false positives?" is a classic VAPT discriminator question — the calibration answer is what separates a junior from a senior.
+  <strong>OSCP:</strong> a valid-user list plus a weak-password policy is a foothold. Enumerate, then spray.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (3.1 &amp; 1.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 3.1 you proved a finding by making the account <em>act</em> as admin. What's the equivalent proof for an enumerated username?</li>
+    <li>From 1.4: an Angular SPA returned <code>200</code> for every path. What single ffuf flag saved you, and why is that relevant here?</li>
+    <li>Why might a "forgot password" form be a better enumeration oracle than the login form?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. A consistent, reproducible difference between "exists" and "doesn't" across many samples — not one lucky response. 2. <code>-fs</code> (filter by size): the catch-all served the same shell at the same length, so filtering it leaves the real signals — the exact move you'll make against soft 404s here. 3. It often leaks "this user exists / doesn't," and its email-sending adds a measurable timing delay you can read even when the message is generic.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: find the oracle, then distrust it</h2>
+<p>Account enumeration exists whenever the application answers <em>differently</em> for a username that exists than for one that doesn't. The difference is the <strong>oracle</strong>, and it hides in more places than the login message: the exact error text ("wrong password" vs "no such user"), the HTTP status (<code>403</code> for a real profile directory vs <code>404</code>), a redirect's <code>error=</code> parameter, the page <code>&lt;title&gt;</code>, the response <em>length</em>, a forgot-password confirmation — and even the response <em>time</em>, because sending a reset email to a real account takes measurable extra milliseconds. The hard part in a modern stack is the second half of the sentence: <strong>distrust the oracle</strong>. Soft 404s, single-page-app fallbacks and WAF challenge pages all reply <code>200 OK</code>, so a tool that treats every <code>200</code> as "user exists" produces a list full of ghosts. The professional move is to <em>calibrate</em> against known controls before you believe any result.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Enumerate valid accounts — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Collect a set of valid usernames by interacting with the application until you find any observable difference between "this account exists" and "it doesn't" — then confirm which identifiers are real.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any endpoint keyed by a user: login, registration ("username already taken"), forgot-password, profile pages, and user-lookup APIs. The signal can be the error <em>message</em>, the status code (<code>403</code> vs <code>404</code>), a redirect parameter (<code>?user=x&amp;error=2</code>), the page <code>&lt;title&gt;</code>, the response <em>length</em>, or the response <em>time</em>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Submit a known-good username and a random nonexistent one, each with a wrong password, at the login and the forgot-password forms. Diff the message, status, length and timing. Any difference is an oracle.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Try the empty-password trick; read the forgot-password / recovery wording; measure response <em>times</em>; probe profile URIs for <code>403</code> vs <code>404</code>; and inspect page titles and redirect params. Then automate with a wordlist, calibrating against three controls (valid, random-invalid, malformed) and filtering with <code>ffuf -ac</code> / <code>-fs</code> / <code>-fw</code> / <code>-fr</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>A genuine oracle is <em>consistent</em> across many samples and tied to a positive presence marker (a profile <code>&lt;title&gt;</code>, a known JSON field), not just a bare <code>200</code> or the absence of "not found". Re-probe a known-valid control mid-run, and confirm a guessed username with the same oracle. Mind account lockout and IP bans while you do.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Soft 404s and SPA shells that render a custom "not found" at <code>200 OK</code>; WAF / anti-bot interstitials that answer probes with <code>200</code> plus a challenge cookie or refresh tag; throttling that silently flips <em>every</em> later response to a challenge page; and apps that treat usernames as public by design.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Every failed login, reset and registration returns the <em>same</em> generic message, status, length and timing, and no URL parameter, URI status, or page title betrays the account. With calibrated controls confirming no difference, enumeration isn't present — record it, don't guess.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A list of valid usernames turns a hopeless credential attack into a practical one — brute force, password spraying and convincing phishing all become feasible. Reserved-name and identifier-collision variants escalate further into impersonation and password-reset account takeover.</div></div>
+</div>
+
+<h2><span class="num">03</span>Where the oracle hides</h2>
+<table>
+  <thead><tr><th>Oracle</th><th>Valid username</th><th>Invalid username</th></tr></thead>
+  <tbody>
+    <tr><td><b>Login error text</b></td><td>"The password for <code>admin</code> is incorrect"</td><td>"The username <code>nobody</code> is not registered"</td></tr>
+    <tr><td><b>Forgot-password msg</b></td><td>"Reset link sent to your email"</td><td>"That email address was not found"</td></tr>
+    <tr><td><b>HTTP status (URI probe)</b></td><td><code>403 Forbidden</code> (profile exists, hidden)</td><td><code>404 Not Found</code></td></tr>
+    <tr><td><b>Redirect parameter</b></td><td><code>?user=good&amp;error=2</code> (bad password)</td><td><code>?user=bad&amp;error=0</code> (bad user)</td></tr>
+    <tr><td><b>Page title</b></td><td>normal title</td><td><code>Invalid user</code></td></tr>
+    <tr><td><b>Response time</b></td><td>slower — email/DB work for a real account</td><td>fast — rejected early</td></tr>
+    <tr><td><b>Response length</b></td><td>length X</td><td>length Y (X ≠ Y)</td></tr>
+  </tbody>
+</table>
+<p class="muted">The remediation is the mirror image of all of these: one generic message ("Credentials submitted are not valid") returned with the <em>same</em> status, length and timing for every failure — plus deleting default and test accounts before production.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 290" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="How a differing response becomes an enumeration oracle, and how calibration filters false positives">
+  <rect x="245" y="16" width="150" height="40" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="34" text-anchor="middle" font-weight="700">Submit a username</text>
+  <text x="320" y="49" text-anchor="middle" fill="var(--muted)" font-size="11">with a wrong password</text>
+
+  <path d="M300 56 L170 92" stroke="var(--rule)" fill="none"/>
+  <path d="M340 56 L470 92" stroke="var(--rule)" fill="none"/>
+
+  <g>
+    <rect x="40" y="94" width="250" height="52" rx="6" fill="none" stroke="var(--accent)"/>
+    <text x="165" y="114" text-anchor="middle" font-weight="700" fill="var(--accent)">Exists</text>
+    <text x="165" y="131" text-anchor="middle" fill="var(--muted)" font-size="11">"wrong password" · 403 · len X · slow</text>
+  </g>
+  <g>
+    <rect x="350" y="94" width="250" height="52" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="475" y="114" text-anchor="middle" font-weight="700">Doesn't exist</text>
+    <text x="475" y="131" text-anchor="middle" fill="var(--muted)" font-size="11">"no such user" · 404 · len Y · fast</text>
+  </g>
+
+  <text x="320" y="172" text-anchor="middle" font-weight="700" fill="var(--accent)">the difference IS the oracle</text>
+
+  <rect x="40" y="188" width="560" height="86" rx="8" fill="var(--bg)" stroke="var(--rule)" stroke-dasharray="4 4"/>
+  <text x="320" y="208" text-anchor="middle" font-weight="700">…but first, calibrate against 3 controls</text>
+  <g font-size="11">
+    <rect x="58" y="222" width="168" height="40" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="142" y="240" text-anchor="middle" font-weight="700">1 · known valid</text>
+    <text x="142" y="255" text-anchor="middle" fill="var(--muted)">record its real markers</text>
+    <rect x="236" y="222" width="168" height="40" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="320" y="240" text-anchor="middle" font-weight="700">2 · random invalid</text>
+    <text x="320" y="255" text-anchor="middle" fill="var(--muted)">baseline for "missing"</text>
+    <rect x="414" y="222" width="168" height="40" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="498" y="240" text-anchor="middle" font-weight="700">3 · malformed</text>
+    <text x="498" y="255" text-anchor="middle" fill="var(--muted)">spot 400/422 validation</text>
+  </g>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — enumerate Juice Shop through its forgot-password oracle</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Docker Desktop running, Juice Shop up. <code>curl.exe</code> needs nothing; <code>ffuf</code> is already on your PATH from your recon toolkit. Juice Shop's <em>login</em> is deliberately generic ("Invalid email or password"), so it teaches the secure case — the real oracle is the password-recovery endpoint, which leaks a user's security question.</p></div>
+
+<ol class="steps">
+  <li><b>See the secure case first — the login message is generic</b>
+<pre><code>curl.exe -i -s http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"admin@juice-sh.op\",\"password\":\"wrong\"}"</code></pre>
+<p class="explain">A known-good email with a bad password returns the same <code>401</code> and body as a nonsense email would. This is beat 3's baseline and shows the login form is <em>not</em> an oracle — good. So you look elsewhere.</p></li>
+
+  <li><b>Find the oracle — the recovery endpoint leaks existence</b>
+<pre><code>curl.exe -s "http://localhost:3000/rest/user/security-question?email=admin@juice-sh.op"</code></pre>
+<p class="explain">For a real account this returns the user's <em>security question</em> in JSON — which both confirms the account exists and leaks a reset detail. This is WSTG's "message received from a recovery facility" oracle, live.</p></li>
+
+  <li><b>Set the negative control</b>
+<pre><code>curl.exe -s "http://localhost:3000/rest/user/security-question?email=nope-9f4c2a1b@test.local"</code></pre>
+<p class="explain">A high-entropy nonexistent email returns an empty object <code>{}</code>. Now you have two calibrated controls (valid → question; invalid → empty) — the length difference is your reliable signal, not a guessed <code>200</code>.</p></li>
+
+  <li><b>Automate with ffuf, filtering the empty baseline</b>
+<pre><code>ffuf -w emails.txt -u "http://localhost:3000/rest/user/security-question?email=FUZZ" -fs 2</code></pre>
+<p class="explain"><code>FUZZ</code> is replaced by each line of <code>emails.txt</code>; <code>-fs 2</code> filters out the 2-byte empty <code>{}</code> responses, so only real accounts survive. This is exactly the catch-all-filtering move from 1.4, applied to an enumeration oracle instead of content discovery.</p></li>
+
+  <li><b>Re-probe the control and watch for lockout</b>
+<pre><code>curl.exe -s "http://localhost:3000/rest/user/security-question?email=admin@juice-sh.op"</code></pre>
+<p class="explain">Mid-run, re-query a known-valid account (beat 5). If throttling or a WAF has kicked in, every later response flips to a challenge and your run is poisoned past that point — re-probing the control is how you catch it. On real targets, aggressive enumeration can also trigger account lockout or an IP ban.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You confirmed login is generic, but the recovery endpoint is a clean oracle calibrated against valid and invalid controls — a real finding. Had every endpoint returned identical responses with matching length and timing, you'd write "no enumeration." Report this one with the linkage: the leaked user list (and security questions) feeds password-reset abuse and spraying.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s "http://localhost:3000/rest/user/security-question?email=admin@juice-sh.op"'>
+    <p class="task-text"><b>1.</b> Probe the recovery oracle for a known account and read whether it leaks a security question.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"security-question", "ok":"Hits the recovery oracle", "miss":"Target /rest/user/security-question"},
+        {"re":"email=", "ok":"Passes an email to test", "miss":"Add the email= query parameter"} ]
+    </script>
+    <p class="model-note">A JSON question back = the account exists; an empty <code>{}</code> = it doesn't.</p>
+  </div>
+  <div class="task" data-model='ffuf -w emails.txt -u "http://localhost:3000/rest/user/security-question?email=FUZZ" -fs 2'>
+    <p class="task-text"><b>2.</b> Automate the oracle over a wordlist of emails, filtering out the empty "no such user" baseline.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"ffuf", "ok":"Uses ffuf", "miss":"Use ffuf"},
+        {"re":"FUZZ", "ok":"Injects the wordlist at email=", "miss":"Put FUZZ where the email goes"},
+        {"re":"-fs|-fw|-fr|-ac|-mr", "ok":"Filters/matches to beat false positives", "miss":"Filter the empty baseline (-fs / -fw / -fr / -ac)"} ]
+    </script>
+    <p class="model-note">Calibrate <code>-fs</code> to the exact length of the empty-response control first.</p>
+  </div>
+  <div class="task" data-model='curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{email:admin@juice-sh.op,password:wrong}"'>
+    <p class="task-text"><b>3.</b> Establish the login baseline: a valid email with a wrong password, to confirm the error is generic.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"login", "ok":"Hits the login endpoint", "miss":"Target /rest/user/login"},
+        {"re":"--data|-d |password", "ok":"Sends credentials", "miss":"POST an email + password body"} ]
+    </script>
+    <p class="model-note">Compare this response's status, length and message against a nonexistent email's — same = secure.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What exactly makes an application vulnerable to username enumeration?</p>
+    <ol class="q-options">
+      <li>It stores usernames in a database rather than a flat file</li>
+      <li>It answers differently for a username that exists than one that doesn't</li>
+      <li>It allows usernames longer than sixteen characters</li>
+      <li>It sends the login form over an encrypted connection</li>
+    </ol>
+    <div class="q-explain">The vulnerability is the observable difference — in message, status, length or timing — between "exists" and "doesn't". That difference is the oracle an attacker reads.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Why can response <em>timing</em> be an oracle even when the message is identical?</p>
+    <ol class="q-options">
+      <li>Valid usernames are always stored earlier in the database</li>
+      <li>The browser caches invalid usernames but not valid ones</li>
+      <li>Timing is random and reveals nothing about accounts</li>
+      <li>A real account triggers extra work, like sending a reset email, adding measurable delay</li>
+    </ol>
+    <div class="q-explain">WSTG notes that a request causing an external interaction — emailing a reset to a real account — can add hundreds of milliseconds, letting you tell valid from invalid by time alone.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. An enumeration tool flags every username that returns <code>200 OK</code>. Why is its list unreliable?</p>
+    <ol class="q-options">
+      <li>Soft 404s, SPA shells and WAF challenges all return <code>200</code> for missing accounts</li>
+      <li>HTTP <code>200</code> is only ever sent for accounts that truly exist</li>
+      <li>The tool should have used <code>301</code> responses as the signal instead</li>
+      <li>A <code>200</code> response always means the server has crashed</li>
+    </ol>
+    <div class="q-explain">Modern stacks answer missing accounts and blocked probes with <code>200 OK</code> plus a custom template, SPA fallback, or challenge page — so bare status is a false-positive factory.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. Before running an enumeration wordlist, which three controls should you calibrate against?</p>
+    <ol class="q-options">
+      <li>A GET, a POST, and a PUT to the same endpoint</li>
+      <li>Three different browsers rendering the login page</li>
+      <li>A known-valid account, a random-invalid one, and a malformed identifier</li>
+      <li>Three copies of the same valid username in a row</li>
+    </ol>
+    <div class="q-explain">WSTG's calibration: the valid control records real markers, the random-invalid one sets the "missing" baseline, and the malformed one separates input-validation errors (<code>400</code>/<code>422</code>) from genuine absence.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. During a long automated run, why re-query a known-valid control account periodically?</p>
+    <ol class="q-options">
+      <li>To keep the account's session token from expiring mid-scan</li>
+      <li>To catch throttling or a WAF silently flipping every later response to a challenge</li>
+      <li>To re-send the wordlist from the beginning each time</li>
+      <li>To confirm the username wordlist is sorted alphabetically</li>
+    </ol>
+    <div class="q-explain">Progressive throttling or IP-reputation rules can switch all subsequent responses — even for real accounts — to a <code>200</code> bot-challenge page, invalidating the rest of the run unless you detect it by re-probing the control.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 3.1)</span> You guess the username <code>rtaylor</code> from a naming pattern. When is it a finding?</p>
+    <ol class="q-options">
+      <li>Only once the enumeration oracle confirms that account actually exists</li>
+      <li>As soon as it fits the pattern, whether or not it exists</li>
+      <li>Never — guessed usernames can't be reported at all</li>
+      <li>Only if the username is shorter than eight characters</li>
+    </ol>
+    <div class="q-explain">Same discipline as 3.1's role proof: a predictable structure (<code>fmercury</code> → <code>rtaylor</code>) only becomes a confirmed user once the oracle says it's real. The guess is a lead; the confirmation is the finding.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 1.4)</span> A profile fuzz returns <code>200</code> for every name on an SPA. What do you do?</p>
+    <ol class="q-options">
+      <li>Report every name returned as a valid account</li>
+      <li>Switch to scanning the TLS certificate instead</li>
+      <li>Recognise the catch-all shell and filter by response size or a positive marker</li>
+      <li>Conclude the application has no user accounts at all</li>
+    </ol>
+    <div class="q-explain">The SPA serves the same <code>index.html</code> for every path — the identical length is the catch-all. Filter it (<code>-fs</code>) or match a real profile marker, exactly as you did for content discovery in 1.4.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is username enumeration and why does it matter if the password is still secret?</p>
+  <p class="ivsay">"It's when the app lets me tell which usernames exist by answering differently for valid and invalid ones. It matters because it's a force multiplier: a confirmed user list turns an impossible blind attack into a focused one — password spraying, brute force, and phishing all become realistic. On its own it may be low severity, but I always report it with that downstream linkage, because that's where the real risk is."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for username enumeration?</p>
+  <p class="ivsay">"I submit a known-good and a random-bad username with a wrong password at the login and forgot-password forms, and diff the message, status code, response length and timing. If nothing obvious, I try the empty-password trick, read the recovery messages, measure timing, probe profile URIs for <code>403</code> versus <code>404</code>, and check redirect params and page titles. Then I automate with a wordlist — but only after calibrating three controls and filtering soft 404s with <code>ffuf -ac</code> or <code>-fs</code>."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your scanner lists 300 valid users, all returning <code>200</code>. How do you know they're real?</p>
+  <p class="ivsay">"I don't trust a bare <code>200</code>. Soft 404s, SPA shells and WAF challenges all return <code>200</code> for missing accounts, so I calibrate against a known-valid, a random-invalid and a malformed control, and I confirm hits by a positive presence marker — a profile title or an expected JSON field — not the absence of 'not found'. I also re-probe a valid control mid-run, because throttling can flip every later response to a challenge and fill the list with ghosts. If the three controls look identical, there's no oracle and I report no enumeration."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is username enumeration fixed, and why does the fix work?</p>
+  <p class="ivsay">"Return one generic message — 'credentials submitted are not valid' — with the <em>same</em> status, length and timing for every failure across login, registration and password reset, so there's no difference to read. Make the reset flow respond identically whether or not the address exists, and normalise the timing so email-sending doesn't leak. Delete default and test accounts before production. The fix works because it removes the oracle: with no observable difference, there's nothing to enumerate."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">Login is generic, but the forgot-password form says "email not found" for bad addresses. What next?</p>
+  <p class="ivsay">"That recovery message is the oracle. I calibrate it with a known-valid and a random-invalid address, confirm the difference is consistent, then automate over an email wordlist, filtering the 'not found' baseline. I watch for lockout and throttling and re-probe my control. I report it as username enumeration via password recovery, rated with its impact on spraying and phishing, and recommend the recovery flow return an identical 'if the address exists, we've sent a link' response either way."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#identity">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–4 and paste what the security-question endpoint returns for a valid vs an invalid email, plus your <code>ffuf -fs</code> result — we'll calibrate the filter together and write it up with the password-reset linkage that lifts it from informational to a real finding.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/07-Identity_Management/04-Account_Enumeration_and_Guessable_User_Account/">WSTG 7.4 — Account Enumeration and Guessable User Account</a>. ~15 minutes. Don't skip the "Soft 404s, SPA fallbacks and 200 bot-protection challenges" and "Identifier collisions" sections — they're the modern core (and where the Django CVE-2019-19844 and Spotify takeover stories live).</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/authentication/password-based/lab-username-enumeration-via-different-responses">Username enumeration via different responses</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/authentication/password-based/lab-username-enumeration-via-subtly-different-responses">…via subtly different responses</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/enumerationbruteforce">Enumeration &amp; Brute Force</a> <span class="tier tier-F">Free</span> &nbsp;·&nbsp; <a href="https://tryhackme.com/room/authenticationbypass">Authentication Bypass</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0001-roles-registration-provisioning.html">← 3.1 · Roles, registration &amp; provisioning</a>
+  <a href="0003-email-verification.html">Next: 3.3 · Email address verification →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

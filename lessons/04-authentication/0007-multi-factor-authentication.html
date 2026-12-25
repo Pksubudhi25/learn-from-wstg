@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.7 · WSTG-ATHN-10 · Multi-factor authentication (MFA)</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Lesson 4.7</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · Lesson 4.7 · WSTG-ATHN-10</p>
+<h1>Multi-factor authentication (MFA)</h1>
+<p class="subtitle">A second factor only helps if every door enforces it — and if the code can't be guessed, skipped, or recovered around.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> bypass MFA by force-browsing, flow tampering, OTP brute force, weak recovery, or IP/back-end routes</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/08-Authentication/10-Multi-Factor_Authentication/">WSTG 8.10</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> MFA is everywhere now, and so are its gaps — a second step you can force-browse past, an OTP with no lockout you can brute-force, a recovery flow or a security question that quietly replaces the factor, an API that never asks for it. Each is a high-severity bypass that defeats the control the client paid for.
+  <strong>Interviews:</strong> "How would you try to bypass MFA?" is a senior-level favourite. The structured answer — enforcement gaps, flow bypass, OTP brute force, recovery downgrade, IP/back-end routes — separates you from "I'd phish the code."
+  <strong>OSCP / engagements:</strong> completing step one and force-browsing past step two is a reliable, exploit-free bypass you'll reach for again and again.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (4.2 &amp; 4.5)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 4.2 you force-browsed past a redirect to reach a protected page. How does that same move defeat a two-step login?</li>
+    <li>In 4.5 you learned recovery must be at least as strong as the login. Why does that apply doubly to MFA recovery?</li>
+    <li>A 2FA login accepts a 6-digit code with no lockout. Which earlier lesson's flaw just reappeared?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Complete step one (username + password), then force-browse (or hit the API) straight to the authenticated area without ever submitting the second-step code — if the app only <em>shows</em> the OTP page but doesn't <em>enforce</em> it, you're in. 2. Because MFA recovery (backup codes, reset, "answer a question instead") effectively <em>is</em> a way to bypass the second factor — if it's weaker, it becomes the real attack. 3. Weak lockout from 4.2 (WSTG 8.2) — a 6-digit OTP with no rate limit is brute-forcible, just like the password was.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: a second factor is only as strong as its weakest enforcement</h2>
+<p><strong>MFA</strong> means requiring at least two <em>different</em> factors — <em>something you know</em> (password, PIN), <em>something you have</em> (a TOTP app, a security key, SMS, email), <em>something you are</em> (biometrics), and sometimes <em>location</em> (IP) — and because it <em>adds complexity to authentication, credential management and recovery, it is critical that it be implemented correctly.</em> The test has three objectives: identify the type of MFA, judge whether it's robust, and <strong>attempt to bypass it.</strong> Bypasses cluster into a few families: <em>enforcement gaps</em> (a login method, API, or back-end route that never asks for the factor), <em>flow bypass</em> (finish step one, skip step two), <em>OTP weakness</em> (guessable, reusable, no lockout, or multiple codes valid at once), <em>recovery downgrade</em> (backup codes, an MFA reset, or a security question that replaces the factor), and <em>factor-specific flaws</em> (IP spoofing via <code>X-Forwarded-For</code>, a loose client-certificate CA, SMS SIM-swap risk). Note the definitional trap: two instances of one factor — a password <em>and</em> a PIN — is not MFA; it's two-step verification.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom wherever a second factor appears.</p>
+<div class="method">
+  <div class="mhead">Test multi-factor authentication — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify the MFA type(s) in use, determine whether the implementation is robust and secure, and attempt to bypass the second factor on login, on sensitive actions, and on every alternative login path.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The multi-step login, and every other way in: federated/SSO login, API endpoints (web <em>and</em> mobile), test or debug routes, and the back-end if MFA is bolted on at a proxy. Also the MFA <em>management</em> screen and the <em>recovery</em> path (backup codes, reset, "use a security question instead"). Tells: a separate OTP page after the password, a <code>step</code>/flow name in the request, an <code>X-Forwarded-For</code>-based trust, a six-digit code field.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Log in with valid credentials to reach the second-step page, then — without submitting the code — force-browse to an authenticated page or call an authenticated API directly. If it serves you, MFA is displayed but not enforced: the cleanest bypass there is.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Check enforcement across <em>all</em> login methods and sensitive actions. Tamper the flow/policy name (<code>…SignInWithMFA</code> → <code>…SignIn</code>). Brute-force the OTP — is there lockout, is the code reusable, are <em>multiple</em> codes valid at once (which sharply raises guess odds), is it bound to the right account? Attack recovery: are backup codes single-use and rate-limited, is the MFA reset as strong as MFA itself, can a security question stand in? Try factor-specific routes: spoof a trusted IP with <code>X-Forwarded-For</code>, connect to the back-end behind an MFA proxy, test the certificate CA restrictions, and check SMS/push for rate-limit and number-matching weaknesses. Test MFA management for CSRF and IDOR.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Reach the authenticated account <em>without</em> a valid second factor and perform an action as that user — or guess/replay an OTP successfully, or disable/change another user's MFA. Capture the request that skipped or beat the factor and the authenticated result. A step you clicked past is nothing until protected content is in hand.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Two instances of one factor (password + PIN) looks like MFA but isn't — don't overclaim. A TOTP window accepting the previous/current/next code is normal clock-skew tolerance, not a bug — unless it accepts a <em>wide</em> window that materially eases brute force. Email as a factor is weak (NIST disallows it for out-of-band) but its presence is a design note, not automatically a bypass. And an OTP that's correctly rate-limited and single-use resists brute force even though it's "only six digits".</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>MFA is enforced consistently on every login method, API and sensitive action; the OTP is strong, single-use, account-bound, time-limited and rate-limited with lockout; recovery (backup codes, reset) is at least as strong as the MFA and no weaker factor can replace it; management requires re-auth and resists CSRF/IDOR; and factor-specific routes (IP trust, back-end, certificate CA) can't be abused. Then MFA is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>An MFA bypass reduces the account to single-factor security while the business believes it's protected — so a phished or reused password is once again full account takeover, including for high-value admin accounts the control was bought to defend. A brute-forcible OTP or a weak recovery path scales that to any targeted user.</div></div>
+</div>
+
+<h2><span class="num">03</span>The MFA bypass families — and the OTP brute-force maths</h2>
+<table>
+  <thead><tr><th>Family</th><th>The move</th><th>What makes it work</th></tr></thead>
+  <tbody>
+    <tr><td><b>Enforcement gap</b></td><td>Use a login method / API / back-end that never asks for MFA</td><td>Inconsistent enforcement across paths</td></tr>
+    <tr><td><b>Flow bypass</b></td><td>Finish step 1, force-browse / call API past step 2</td><td>OTP page shown but not enforced server-side</td></tr>
+    <tr><td><b>OTP brute force</b></td><td>Guess the 6-digit code at speed</td><td>No lockout; code reusable; multiple codes valid</td></tr>
+    <tr><td><b>Recovery downgrade</b></td><td>Backup codes, MFA reset, "answer a question instead"</td><td>Recovery weaker than the factor it replaces</td></tr>
+    <tr><td><b>Factor-specific</b></td><td><code>X-Forwarded-For</code> IP spoof · back-end direct · weak cert CA · SIM swap</td><td>Trust placed in a spoofable or looser signal</td></tr>
+  </tbody>
+</table>
+<p class="muted">The maths is why rate limiting matters. At 10 guesses/second against a 6-digit TOTP, WSTG's table shows the odds of a hit climb fast when <b>multiple codes are accepted</b>: with one valid code it's ~4% after an hour, but with five valid codes it's ~16% after an hour and ~88% after 12 hours. Accepting a wide window to tolerate clock skew quietly multiplies the attacker's chances.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 280" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A two-step login and the five families of MFA bypass around the second factor">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Five ways around the second factor</text>
+
+  <!-- step 1 and 2 -->
+  <g>
+    <rect x="60" y="44" width="150" height="42" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="135" y="63" text-anchor="middle" font-weight="700">Step 1: password ✓</text>
+    <text x="135" y="78" text-anchor="middle" fill="var(--muted)" font-size="11">first factor passed</text>
+  </g>
+  <text x="222" y="66" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="234" y="44" width="150" height="42" rx="6" fill="none" stroke="var(--accent)"/>
+    <text x="309" y="63" text-anchor="middle" font-weight="700">Step 2: OTP</text>
+    <text x="309" y="78" text-anchor="middle" fill="var(--muted)" font-size="11">the factor to beat</text>
+  </g>
+  <text x="396" y="66" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="408" y="44" width="160" height="42" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="488" y="63" text-anchor="middle" font-weight="700">Authenticated</text>
+    <text x="488" y="78" text-anchor="middle" fill="var(--muted)" font-size="11">the goal</text>
+  </g>
+
+  <!-- bypass families -->
+  <g font-size="10.5">
+    <rect x="20" y="118" width="116" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="78" y="137" text-anchor="middle" font-weight="700">flow bypass</text>
+    <text x="78" y="152" text-anchor="middle" fill="var(--muted)">force-browse</text>
+    <text x="78" y="164" text-anchor="middle" fill="var(--muted)">past step 2</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="144" y="118" width="116" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="202" y="137" text-anchor="middle" font-weight="700">OTP brute</text>
+    <text x="202" y="152" text-anchor="middle" fill="var(--muted)">no lockout /</text>
+    <text x="202" y="164" text-anchor="middle" fill="var(--muted)">many valid</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="268" y="118" width="116" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="326" y="137" text-anchor="middle" font-weight="700">enforcement</text>
+    <text x="326" y="152" text-anchor="middle" fill="var(--muted)">API/SSO path</text>
+    <text x="326" y="164" text-anchor="middle" fill="var(--muted)">skips MFA</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="392" y="118" width="116" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="450" y="137" text-anchor="middle" font-weight="700">recovery</text>
+    <text x="450" y="152" text-anchor="middle" fill="var(--muted)">backup code /</text>
+    <text x="450" y="164" text-anchor="middle" fill="var(--muted)">reset / Q&amp;A</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="516" y="118" width="104" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="568" y="137" text-anchor="middle" font-weight="700">factor-spec</text>
+    <text x="568" y="152" text-anchor="middle" fill="var(--muted)">XFF spoof /</text>
+    <text x="568" y="164" text-anchor="middle" fill="var(--muted)">back-end</text>
+  </g>
+
+  <g stroke="var(--accent)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55" fill="none">
+    <path d="M78,118 C78,100 300,96 408,76"/>
+    <path d="M202,118 L250,86"/>
+    <path d="M326,118 C326,104 420,96 470,86"/>
+    <path d="M450,118 C450,104 470,96 480,86"/>
+    <path d="M568,118 C568,104 540,96 520,86"/>
+  </g>
+
+  <rect x="20" y="206" width="600" height="56" rx="8" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="320" y="228" text-anchor="middle" font-weight="700">OTP brute force at 10 req/s (WSTG) — accepting multiple codes is what kills it</text>
+  <text x="320" y="248" text-anchor="middle" fill="var(--muted)" font-size="11">1 valid code: ~4% in 1h · 5 valid codes: ~16% in 1h, ~88% in 12h — so: single code, lockout, short window</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — beat the second factor</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>The PortSwigger 2FA labs below are the cleanest targets and need only <b>Burp</b> and a free Academy account. Juice Shop at <code>http://localhost:3000</code> also supports TOTP 2FA (its <em>Two Factor Authentication</em> challenge). Use Burp Intruder for the OTP brute force and Burp's request-replay for the flow bypass. <code>curl.exe</code> for direct API calls.</p></div>
+
+<ol class="steps">
+  <li><b>Map every authentication path (beat 2)</b>
+<pre><code><span class="c"># list where MFA should be enforced: login, API, SSO, sensitive actions, debug routes</span>
+curl.exe -s -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"2fa@test.local\",\"password\":\"Pentest123\"}"</code></pre>
+<p class="explain">Before attacking the code, enumerate the paths. MFA is only as strong as its least-protected door — an API or SSO login that never prompts for the factor is a bypass before you touch an OTP. Note the multi-step shape of the login response.</p></li>
+
+  <li><b>Try the flow bypass — finish step 1, skip step 2 (ties to 4.2)</b>
+<pre><code><span class="c"># after submitting the password, request an authenticated resource WITHOUT the OTP step</span>
+curl.exe -s -i http://localhost:3000/rest/user/whoami -H "Authorization: Bearer &lt;step1-token&gt;"</code></pre>
+<p class="explain">This is 4.2's force-browse applied to 2FA. If the token from step one already grants access to authenticated resources — or the app lets you jump to the post-login page without submitting the code — the OTP page is decorative. That's the PortSwigger <em>2FA simple bypass</em> in one move.</p></li>
+
+  <li><b>Brute-force the OTP (Burp Intruder)</b>
+<pre><code>POST /login2 HTTP/1.1
+Host: lab
+Cookie: session=&lt;step1-session&gt;
+
+mfa-code=§0000§</code></pre>
+<p class="explain">Point Intruder at the code field with a numbers payload <code>0000–9999</code> (or <code>000000–999999</code>). The question is whether the app locks out, invalidates the session after a few misses, or lets you grind. No lockout = the 6-digit code falls — this is the <em>2FA broken logic</em> class. Watch the response length to spot the success.</p></li>
+
+  <li><b>Test OTP binding and reuse</b>
+<pre><code><span class="c"># does an OTP issued for victim work when you are logged in as attacker?</span>
+<span class="c"># can the same OTP be submitted twice?</span></code></pre>
+<p class="explain">Two WSTG checks in one step: is the OTP <em>tied to the right account</em> (request one as the victim, try it on your own half-authenticated session), and is it <em>single-use</em> (replay a used code)? Either flaw is a bypass even when brute force is blocked.</p></li>
+
+  <li><b>Attack the recovery / management path (ties to 4.5)</b>
+<pre><code><span class="c"># can MFA be removed without re-auth? is there a weaker "security question instead"?</span>
+curl.exe -s -i http://localhost:3000/rest/2fa/disable -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Recovery is where MFA quietly dies. Check whether disabling or changing MFA requires re-authentication (CSRF/IDOR risk), whether backup codes are single-use and rate-limited, and whether a security question or a weak reset can stand in for the factor — the 4.5 "recovery must be as strong as the login" rule, applied to the second factor.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You mapped every login path, tried the flow bypass, brute-forced the OTP, tested binding/reuse, and probed recovery and management. Any single success reduces the account to one factor — a high-severity finding for the TCS template, with the bypassing request and the authenticated result as proof. Where every path enforces a strong, single-use, rate-limited, account-bound factor and recovery is equally strong, write "MFA sound."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -i http://localhost:3000/rest/user/whoami -H "Authorization: Bearer STEP1TOKEN"'>
+    <p class="task-text"><b>1.</b> Attempt the flow bypass: request an authenticated resource using only the first-step token, skipping the OTP.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"whoami|rest/user|account|admin", "ok":"Targets an authenticated resource", "miss":"Request a post-login resource"},
+        {"re":"Authorization|Bearer|Cookie|session", "ok":"Carries the step-1 session", "miss":"Send the step-1 token/session without the OTP"} ]
+    </script>
+    <p class="model-note">If the step-1 token already works, the second step is shown but never enforced — the simplest MFA bypass.</p>
+  </div>
+  <div class="task" data-model='POST /login2 HTTP/1.1
+Cookie: session=STEP1
+mfa-code=§000000§   (Intruder numbers 000000-999999)'>
+    <p class="task-text"><b>2.</b> Set up the OTP brute force: mark the code field and describe the payload and what you'd watch for.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"mfa|otp|code|login2|verify", "ok":"Targets the OTP field", "miss":"Target the MFA code field"},
+        {"re":"000000|0000|§|payload|numbers|brute", "ok":"Uses a numeric brute-force payload", "miss":"Brute-force the numeric code space"},
+        {"re":"session|Cookie|token", "ok":"Keeps the step-1 session", "miss":"Carry the step-1 session into the brute force"} ]
+    </script>
+    <p class="model-note">Only works without lockout, single-use invalidation, or session reset after N misses — note which protection is missing.</p>
+  </div>
+  <div class="task" data-model='curl.exe -i http://localhost:3000/rest/2fa/disable -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>3.</b> Test whether MFA can be removed without re-authentication via the management endpoint.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"2fa|mfa|disable|totp", "ok":"Hits the MFA management endpoint", "miss":"Target the MFA disable/manage endpoint"},
+        {"re":"Authorization|Bearer|Cookie", "ok":"Uses the session", "miss":"Send the authenticated session"} ]
+    </script>
+    <p class="model-note">If disabling MFA needs no current password/OTP, it's CSRF-able — recovery/management undoes the factor.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Which of these is genuinely multi-factor authentication?</p>
+    <ol class="q-options">
+      <li>A password plus a PIN, both typed on the login form</li>
+      <li>Two different passwords stored in the same account</li>
+      <li>A password plus a TOTP code from an authenticator app</li>
+      <li>A password entered twice to confirm it</li>
+    </ol>
+    <div class="q-explain">MFA needs two <em>different</em> factors. A password and a PIN are both "something you know" — that's two-step verification, not MFA. A password (know) plus a TOTP (have) is two distinct factors.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. What is the simplest MFA bypass to try first?</p>
+    <ol class="q-options">
+      <li>Phishing the user's one-time code in real time</li>
+      <li>Completing step one, then force-browsing or calling an API past the OTP step</li>
+      <li>Replacing the TOTP app's shared secret on the server</li>
+      <li>Cracking the TLS certificate used by the login page</li>
+    </ol>
+    <div class="q-explain">If the OTP page is displayed but not enforced server-side, finishing the password step and then requesting an authenticated resource directly walks straight past the second factor.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Why does accepting several valid TOTP codes at once weaken brute-force resistance so much?</p>
+    <ol class="q-options">
+      <li>It makes each code longer and harder to type</li>
+      <li>It causes the authenticator app to desynchronise</li>
+      <li>It shortens how long each code stays valid</li>
+      <li>More valid codes at any moment means a far higher chance each guess hits one</li>
+    </ol>
+    <div class="q-explain">WSTG's table shows it: at 10 guesses/second, one valid code is ~4% in an hour but five valid codes is ~16% in an hour and ~88% in 12 hours. A wide clock-skew window multiplies the attacker's odds.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. An app skips MFA when the request comes from a "trusted" office IP. How might an attacker abuse that?</p>
+    <ol class="q-options">
+      <li>Spoof the trusted IP with an <code>X-Forwarded-For</code> header if the app trusts it</li>
+      <li>Send the OTP code twice to confuse the server</li>
+      <li>Request a new TOTP secret from the authenticator app</li>
+      <li>Change the TLS cipher suite to a weaker one</li>
+    </ol>
+    <div class="q-explain">If the app derives the client IP from <code>X-Forwarded-For</code> without validation, an attacker sets a trusted value and is treated as "on the office network" — no second factor required (and the header may also be injectable).</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">5. Why are MFA recovery options (backup codes, MFA reset) a common weak point?</p>
+    <ol class="q-options">
+      <li>Because they make the login page load more slowly</li>
+      <li>Because they are required by the HTTP specification</li>
+      <li>They effectively allow the second factor to be bypassed, so if weaker they become the real attack</li>
+      <li>Because recovery codes are always stored in plaintext by design</li>
+    </ol>
+    <div class="q-explain">Recovery is a sanctioned way around the factor. If backup codes aren't single-use and rate-limited, or the reset is weaker than the MFA, or a security question can stand in, the attacker just uses recovery instead of the code.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 4.2)</span> How is the MFA flow bypass the same idea as the schema bypass from 4.2?</p>
+    <ol class="q-options">
+      <li>Both reach a protected state by skipping a check the server shows but doesn't enforce</li>
+      <li>Both require cracking the password hash first</li>
+      <li>Both only work against applications written in PHP</li>
+      <li>Both depend on the account lockout being disabled</li>
+    </ol>
+    <div class="q-explain">4.2 force-browsed past a login the server didn't really enforce; the MFA flow bypass force-browses past a second step the server shows but doesn't enforce. Same root cause: a check that lives in the UI, not the server.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 4.5)</span> How does the 4.5 rule "recovery must be at least as strong as the login" apply to MFA?</p>
+    <ol class="q-options">
+      <li>MFA recovery must always use a six-digit SMS code</li>
+      <li>An MFA reset or backup path weaker than the factor becomes the easiest way to bypass it</li>
+      <li>Recovery codes must be longer than the user's password</li>
+      <li>MFA can only be reset by contacting the call centre</li>
+    </ol>
+    <div class="q-explain">Same principle, applied to the second factor: if the MFA reset or a "security question instead" option is weaker than the MFA, attackers recover around the factor rather than beating it. WSTG says the reset must be at least as strong as the MFA.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What actually counts as multi-factor authentication, and why does the distinction matter?</p>
+  <p class="ivsay">"MFA is at least two <em>different</em> factors — something you know, something you have, something you are, and sometimes location. The distinction matters because two instances of one factor, like a password plus a PIN, isn't MFA; it's two-step verification, and it fails to the same attack that gets the password. Real MFA forces the attacker to compromise two independent things. And the strength depends on the factor: a TOTP app or a security key is strong, SMS is restricted because of SIM swapping, and email only counts if that inbox itself has MFA."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How would you try to bypass MFA on an application?</p>
+  <p class="ivsay">"I start by mapping every authentication path — the main login, SSO, APIs for web and mobile, sensitive actions, and debug routes — because MFA is only as strong as its least-protected door. Then I try the flow bypass: finish the password step and force-browse or hit an authenticated API without the code. I brute-force the OTP to check for lockout, reuse, multiple valid codes, and account binding. I attack recovery — backup codes, MFA reset, 'use a security question instead'. And I test factor-specific routes: spoofing a trusted IP with <code>X-Forwarded-For</code>, connecting to the back-end behind an MFA proxy, and the certificate CA restrictions. I confirm by reaching the account without a valid second factor."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You brute-force a 6-digit OTP and eventually one works. Is that always a reportable bypass?</p>
+  <p class="ivsay">"It depends on the protections. If there's no lockout, the code is reusable, or several codes are valid at once, then yes — the WSTG maths shows a wide window makes this very feasible, and that's a real finding. But if the app locked the attempt out, invalidated the session after a few misses, or the window is just the normal previous/current/next for clock skew and tightly rate-limited, then a single eventual hit under lab conditions may not be practical in reality. I report based on whether the controls make online brute force feasible, and I capture the rate and the success."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should MFA be implemented and protected?</p>
+  <p class="ivsay">"Enforce it consistently on every login method, API and sensitive action, server-side, so no path skips it. Use strong factors — authenticator apps or security keys over SMS — and bind each OTP to the account, make it single-use, short-lived, and rate-limited with lockout, accepting only a minimal clock-skew window. Make recovery at least as strong as the MFA: single-use backup codes with lockout and notifications, no security-question fallback, and an MFA reset as strong as the factor. Require re-authentication to change MFA settings and protect that against CSRF and IDOR. And log all MFA activity."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client enforces MFA on the web login, but the mobile API accepts username and password alone. What's your finding?</p>
+  <p class="ivsay">"An MFA enforcement gap — the control is inconsistent across login paths, so the API reduces the account back to single-factor while the business thinks it's protected. I'd confirm by authenticating through the API with just the password and reaching authenticated functionality without any second factor, capturing the request and response. I'd rate it high because it defeats the entire purpose of the MFA, and recommend enforcing the second factor server-side on every authentication path, including all APIs and any SSO or back-end routes — which ties straight back to the alternative-channel test."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#authn">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the two PortSwigger 2FA labs and paste the request that bypassed the second factor in each — the force-browse in <em>simple bypass</em> and the brute force / logic flaw in <em>broken logic</em>. We'll map each to its bypass family, write them up for the TCS template, and talk through why an API that skips MFA is the same finding as the alternative-channel one from 4.6.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/08-Authentication/10-Multi-Factor_Authentication/">WSTG 8.10 — Multi-Factor Authentication</a>. ~15 minutes. The "Check for MFA Bypasses" section and the OTP brute-force probability table are the heart of it — the table is the single best argument for "single code, short window, hard lockout" you can put in a report.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/authentication/multi-factor/lab-2fa-simple-bypass">2FA simple bypass</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/authentication/multi-factor/lab-2fa-broken-logic">2FA broken logic</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The first is the flow bypass; the second the logic/binding flaw. A PortSwigger lab needs a free Academy account. For OTP brute force, graduate to PortSwigger's <em>2FA bypass using a brute-force attack</em> (Expert).</p>
+</div>
+
+<div class="next">
+  <a href="0006-weaker-alternative-channels.html">← 4.6 · Weaker alternative channels</a>
+  <a href="0008-saml-authentication.html">Next: 4.8 · SAML authentication →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

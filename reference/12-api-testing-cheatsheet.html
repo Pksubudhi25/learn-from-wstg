@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 12 · API Testing — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/12-api-testing/index.html">Ch 12 · API Testing</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 12 · API Testing · WSTG-APIT-00 → 10 + GraphQL</p>
+<h1>API Testing — cheat sheet</h1>
+<p class="subtitle">All six lessons on one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The API-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>what endpoints exist, who can reach each object and function, and what's unbounded?</b></p>
+<pre><code><span class="c"># 1. Recon — find every endpoint, documented or not (match all, filter not-found)</span>
+curl.exe -s http://localhost:3000/main.js | Select-String "/rest/","/api/"
+ffuf -u http://localhost:3000/FUZZ -w api-endpoints.txt -mc all -fc 404
+echo "target.tld" | waybackurls | Select-String "/api/","v1"    <span class="c"># old versions still live</span>
+
+<span class="c"># 2. BOLA / excessive exposure — two accounts; swap the id; compare UI vs raw JSON</span>
+curl.exe -s http://localhost:3000/rest/basket/1 -H "Authorization: Bearer $T"   <span class="c"># 200 w/ another user = BOLA</span>
+curl.exe -s http://localhost:3000/api/Users/1 -H "Authorization: Bearer $T" | jq "keys"  <span class="c"># hidden fields?</span>
+
+<span class="c"># 3. BFLA / auth — low-priv token at an admin function, every method; probe the token</span>
+curl.exe -s http://localhost:3000/api/Users -H "Authorization: Bearer $T"          <span class="c"># admin fn as user?</span>
+curl.exe -s "http://localhost:3000/api/Users?access_token=$T"                       <span class="c"># key in URL = logged</span>
+
+<span class="c"># 4. Rate limiting / mass assignment — burst for 429; inject a field, then RE-GET to confirm</span>
+for i in $(seq 1 50); do curl -s -o /dev/null -w "%{http_code}\n" .../rest/user/login; done
+curl.exe -s -X PATCH .../api/Users/1 -H "Authorization: Bearer $T" --data "{\"role\":\"admin\"}"
+curl.exe -s .../api/Users/1 -H "Authorization: Bearer $T" | jq ".data.role"         <span class="c"># did it stick?</span>
+
+<span class="c"># 5. Webhooks / gRPC — forge/replay the callback; reflect + call the binary methods</span>
+curl.exe -s -X POST .../webhooks/payment --data "@event.json"      <span class="c"># acted on unsigned event?</span>
+grpcurl -plaintext localhost:9001 list                             <span class="c"># reflection = whole API</span>
+
+<span class="c"># 6. GraphQL — introspect (or leak via suggestions); test resolver authz; alias/batch</span>
+curl -s .../graphql -d '{"query":"{ __schema { types { name } } }"}'     <span class="c"># schema dump</span>
+curl -s .../graphql -d '{"query":"{ userss { id } }"}'                   <span class="c"># "Did you mean users?"</span></code></pre>
+<p class="muted"><b>Golden discipline:</b> a reachable endpoint, a <code>200</code> on a write, a valid-looking query result, or an unsigned event accepted is <em>nothing</em> until you confirm it — the object is genuinely another user's, the injected field actually changed (re-GET), the method really ran without auth, the forged event really changed state.</p>
+
+<h2><span class="num">02</span>The six lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/12-api-testing/0001-api-overview-reconnaissance.html">12.1</a><br><span class="muted" style="font-weight:400;">APIT-00/01</span></td>
+      <td>API overview &amp; reconnaissance</td>
+      <td>Know the styles (REST/GraphQL/gRPC/SOAP/WS). Find <b>all</b> endpoints &amp; params: OpenAPI/Swagger, well-known paths, JS bundle + <code>.map</code>, Wayback (<code>waybackurls</code>), GitDork, <code>naabu</code> ports, <code>ffuf -mc all -fc 404</code>, <code>Arjun</code>. Confirm app-routed vs router 404. <b>Improper inventory = API9</b>; old <code>v1</code> stays live.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/12-api-testing/0002-bola-excessive-data-exposure.html">12.2</a><br><span class="muted" style="font-weight:400;">APIT-02/03</span></td>
+      <td>BOLA &amp; excessive data exposure</td>
+      <td>BOLA (API1) = swap the id, two accounts, every method, loop it. <code>403</code>/<code>401</code> good, <code>200</code> w/ another user's data = finding. Exposure (API3) = compare UI vs raw JSON (<code>jq keys</code>), nested/list/error/source-map/GraphQL fields. Confirm it's genuinely A's object as B.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/12-api-testing/0003-function-level-auth-api-authentication.html">12.3</a><br><span class="muted" style="font-weight:400;">APIT-04/05</span></td>
+      <td>Function-level auth &amp; API authentication</td>
+      <td>BFLA (API5) = low-priv token at admin fn, <b>every method</b> (GET guard misses POST/DELETE); confirm the action ran. Auth (API2): key in URL vs header, staging key on prod, read-only for writes, old key post-rotation, token after logout/password-change, implicit flow, scope escalation, cookie-auth CSRF, token-endpoint rate limit. Stateless JWT after logout = <b>lifetime</b>, not bypass.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/12-api-testing/0004-rate-limiting-mass-assignment.html">12.4</a><br><span class="muted" style="font-weight:400;">APIT-06/07</span></td>
+      <td>Rate limiting &amp; mass assignment</td>
+      <td>API4: burst for <code>429</code>/<code>X-RateLimit-*</code>; bypass via IP header spoof, path/case/slash, param pollution; abuse pagination (<code>per_page=100000</code>/<code>0</code>), batches, GraphQL depth/alias, uploads, concurrency. Mass assignment (API3): add <code>role</code>/<code>isAdmin</code>/<code>credits</code> — PUT vs PATCH, nested/dot, content-type switch, GraphQL input types. <b>Re-GET to confirm</b>; a <code>200</code> ≠ applied.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/12-api-testing/0005-webhooks-grpc.html">12.5</a><br><span class="muted" style="font-weight:400;">APIT-09/10</span></td>
+      <td>Webhooks &amp; gRPC</td>
+      <td>Webhook (inbound): replay no/garbage sig; tamper one byte + keep sig (byte-exact?); cross-tenant id swap; replay/duplicate (idempotent?); downgrade algo; post-rotation/uninstall. IP allowlist ≠ auth. gRPC: <code>grpcurl list/describe</code> (reflection); recover <code>.proto</code> if off; built-ins (health/channelz); call every method unauth across <b>all call types</b> &amp; entry points; unused fields = mass assignment.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/12-api-testing/0006-graphql.html">12.6</a><br><span class="muted" style="font-weight:400;">APIT-99 (OWASP: 08)</span></td>
+      <td>GraphQL</td>
+      <td>Introspect (<code>__schema</code>); if off, <b>field suggestions</b> ("Did you mean?") + Clairvoyance. No authz by default → resolver checks: sensitive query/mutation unauth, id-swap BOLA. Injection via args/scalars. DoS = deep/circular. Batching + <b>aliases</b> (<code>s: adminUsers</code>) brute-force &amp; bypass name denylists. CSRF via GET/form/text-plain. graphw00f to fingerprint.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every test</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every API test, in every lesson</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>What are you actually looking for — which endpoint, object, function, field or limit?</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Object IDs in path/body/GraphQL, admin/role endpoints, credentials (key/token/OAuth/cookie), write bodies (JSON/XML/form), pagination/batch params, webhook paths &amp; signatures, gRPC methods, <code>/graphql</code> + introspection.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Baseline a normal request; swap one id; add one privileged field; burst once; replay unsigned; introspect. One lever at a time.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Every HTTP method; key/token transport &amp; scope; nested/array/content-type; bypass variants (IP header, path, param pollution, alias); all call types &amp; entry points; suggestions when introspection is off.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Another user's object as you · the field actually changed (re-GET) · the admin action ran · no <code>429</code> at volume · the forged/cross-tenant event changed state · the method ran unauth. Capture evidence.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Empty/filtered <code>200</code>; silently-dropped field; <code>OPTIONS</code> preflight; stateless-JWT lifetime vs revocation; IP allowlist as "auth"; reflection on ≠ vuln alone; introspection off but suggestions leak; validation/type errors ≠ results.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop</b>Object/function authz enforced per request &amp; method; responses field-filtered; keys header-only/scoped/revocable; limits hold across bypasses; webhooks verify+bind+idempotent; gRPC authz every method/call type; GraphQL introspection+suggestions off &amp; resolver authz.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>BOLA/BFLA = mass data theft &amp; escalation; exposure/mass assignment = PII leak &amp; self-made admin; no limits = DoS/brute force/cost; forged webhook = fraud; GraphQL = whole-graph compromise behind one endpoint.</div></div>
+</div>
+
+<h2><span class="num">04</span>Quick reference <span class="muted" style="font-weight:400;font-size:.8em;">— the distinctions you get asked</span></h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>BOLA (API1)</b></td><td>wrong <em>object</em> — swap an id</td>
+        <td><b>BFLA (API5)</b></td><td>wrong <em>function</em> — call admin op</td></tr>
+    <tr><td><b>Excessive exposure</b></td><td>fields <em>out</em> (API3)</td>
+        <td><b>Mass assignment</b></td><td>fields <em>in</em> (API3) · re-GET to confirm</td></tr>
+    <tr><td><b>Mass-assign tells</b></td><td colspan="3"><code>role</code>, <code>isAdmin</code>, <code>credits</code>, <code>verified</code>, <code>owner_id</code> — present in GET, absent from write docs</td></tr>
+    <tr><td><b>API unknown route</b></td><td colspan="3"><code>400</code>/<code>401</code>/<code>405</code> as often as <code>404</code> → fuzz with <code>-mc all -fc 404</code></td></tr>
+    <tr><td><b>GraphQL introspection</b></td><td colspan="3"><code>{ __schema { types { name } } }</code>; off? → misspell a field for "Did you mean?"; alias (<code>s: field</code>) beats name denylists</td></tr>
+    <tr><td><b>JWT after logout</b></td><td colspan="3">stateless → valid till expiry (report <em>lifetime</em>); opaque/session-backed → surviving logout is a revocation defect</td></tr>
+    <tr><td><b>Webhook auth</b></td><td colspan="3">HMAC over <em>raw body</em> + per-tenant secret, constant-time; IP allowlist is defence-in-depth only</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td>Burp Suite</td><td>intercept, Repeater, Intruder; import OpenAPI/WSDL/Postman; Autorize for BOLA/BFLA</td><td>edit id/role/method &amp; resend; replay as low-priv user</td></tr>
+    <tr><td>ZAP</td><td>proxy + OpenAPI/SOAP/GraphQL add-ons; fuzzer</td><td>import a definition, scan the endpoints</td></tr>
+    <tr><td>ffuf / feroxbuster</td><td>endpoint &amp; id brute force</td><td><code>ffuf -u .../FUZZ -w api-endpoints.txt -mc all -fc 404</code></td></tr>
+    <tr><td>curl / Postman / Bruno</td><td>build &amp; replay any request</td><td><code>curl -X PATCH --data "{…}" -H "Authorization: Bearer …"</code></td></tr>
+    <tr><td>jq</td><td>list &amp; compare JSON fields</td><td><code>curl … | jq "keys"</code> · <code>jq ".data.role"</code></td></tr>
+    <tr><td>Arjun / Param Miner</td><td>hidden parameter &amp; property discovery</td><td>find undocumented write fields (mass assignment)</td></tr>
+    <tr><td>waybackurls / gau</td><td>historical endpoints</td><td><code>echo target | waybackurls</code> → old <code>v1</code> routes</td></tr>
+    <tr><td>grpcurl / grpcui</td><td>call gRPC from reflection or <code>.proto</code></td><td><code>grpcurl -plaintext host:port list / describe</code></td></tr>
+    <tr><td>graphw00f / Clairvoyance / InQL</td><td>GraphQL fingerprint, schema recovery, Burp tooling</td><td>enumerate via suggestions; batch/alias attacks</td></tr>
+    <tr><td>Stripe CLI / webhook.site / smee.io</td><td>capture, replay &amp; forward webhook deliveries</td><td>replay unsigned/tampered/duplicate events (test data only)</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>Inventory first</b> — you can't test what you didn't find; the forgotten endpoint (API9) is usually the vulnerable one, so map documented <em>and</em> undocumented routes before attacking (12.1).</li>
+  <li><b>On an API, fuzz with <code>-mc all -fc 404</code></b> — unknown routes answer <code>400</code>/<code>401</code>/<code>405</code> as often as <code>404</code> (12.1).</li>
+  <li><b>BOLA needs two accounts</b> — a <code>200</code> isn't the finding; proving it's genuinely another user's object is (12.2).</li>
+  <li><b>Exposure and mass assignment are one coin</b> — fields out vs fields in; both are property-level (API3) (12.2, 12.4).</li>
+  <li><b>Test every HTTP method</b> — a role or auth guard on <code>GET</code> routinely misses <code>POST</code>/<code>PUT</code>/<code>DELETE</code> (12.3).</li>
+  <li><b>A write <code>200</code> proves nothing</b> — frameworks drop unknown fields silently; the re-GET showing the changed value is the finding (12.4).</li>
+  <li><b>Keys belong in headers, not URLs</b>, scoped and revocable; a key in a query string is already leaked to logs and <code>Referer</code> (12.3).</li>
+  <li><b>Name the JWT precisely</b> — a stateless token surviving logout is a lifetime/revocation issue, not a "bypass" (12.3).</li>
+  <li><b>Verify the sender, not the claim</b> — webhooks need an HMAC over the raw body bound to a tenant; an IP allowlist is not authentication (12.5).</li>
+  <li><b>Binary ≠ safe</b> — gRPC has the same flaws as REST; reflection, per-call-type interceptors and multiple entry points are where they hide (12.5).</li>
+  <li><b>Disabling introspection isn't security</b> — suggestions still leak the schema, aliases beat name denylists, and authorization still has to live in every resolver (12.6).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/12-api-testing/0006-graphql.html">← 12.6 · GraphQL</a>
+  <span class="muted">Chapter 12 complete · Next: Chapter 13 · Reporting</span>
+</div>
+
+</main>
+</body>
+</html>

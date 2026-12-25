@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.11 · WSTG-INPV-03/19 · Parameter pollution &amp; mass assignment</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.11</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.11 · WSTG-INPV-03 + 19</p>
+<h1>Parameter pollution &amp; mass assignment</h1>
+<p class="subtitle">Two ways to send parameters the app's logic never expected — and win on the ones it trusts.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> exploit duplicate-parameter parsing mismatches (HPP) and bind hidden object fields like <code>isAdmin</code> (mass assignment)</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/11-Injection/18-HTTP_Parameter_Pollution/">WSTG HTTP Parameter Pollution</a> + <a href="https://wstg.owasp.org/latest/11-Injection/16-Mass_Assignment/">Mass Assignment</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> both bugs live in the gap between what a form shows and what the server actually reads. Mass assignment is a self-service privilege escalation — add <code>"isAdmin":true</code> to a signup and you're staff. HPP is the quieter one: a validation layer checks the first copy of a parameter and the business logic acts on the second, slipping a payload past a WAF or a price check. Both are findings scanners routinely miss because the request looks ordinary.
+  <strong>Interviews:</strong> "How can two requests with the same parameter names behave differently?" is a sharp question; the duplicate-parameter parsing table is the answer that lands.
+  <strong>OSCP / API work:</strong> mass assignment is the API foothold — frameworks that auto-bind JSON to models hand you fields the UI never exposed.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (3.1 &amp; 7.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 3.1 you minted an admin on Juice Shop by adding a <code>role</code> key to the registration JSON. What was the server doing with that extra key?</li>
+    <li>Why is a hidden JSON key an "entry point" even though no form field shows it?</li>
+    <li>In NoSQL (7.4) you changed the <em>structure</em> of a query, not a value. How is that a different idea from just sending a bad value?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Mass-assigning it — the framework bound every key in the body onto the User object, including one the form never sent. 2. Because the server reads it and acts on it; the UI deciding not to send a field doesn't stop you adding it. 3. Changing structure steers the interpreter's logic; a bad value just gets validated or rejected. HPP and mass assignment both change what the server <em>processes</em>, not merely what it stores.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: exploit the gap between the form and the parser</h2>
+<p>These two tests share a root cause — the server reads parameters the developer didn't account for — but they split in how. <strong>HTTP Parameter Pollution</strong> (11.3) sends the <em>same</em> parameter name more than once and exploits the fact that no standard says which copy wins. One component (a WAF, a validator) reads the first; another (the business logic, an internal API) reads the second or concatenates both. That mismatch bypasses filters, confuses price/quantity checks, or injects parameters into a server-side request. <strong>Mass assignment</strong> (11.19) sends <em>extra</em> fields that the framework auto-binds onto an internal object — <code>isAdmin</code>, <code>role</code>, <code>balance</code>, an object <code>id</code> — fields the form was never meant to expose. One abuses duplicate names; the other abuses extra names. Both come down to the same discipline failure: the app trusts the request shape instead of defining exactly which inputs it will accept.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test parameter pollution &amp; mass assignment — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine how the app parses duplicate parameters and whether that mismatch bypasses a control (HPP), and whether the framework binds request fields that were never meant to be user-editable (mass assignment) — leading to filter bypass, logic abuse, or privilege escalation.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>HPP lives anywhere a parameter is both validated and acted on, and anywhere input is forwarded into a server-side request (search, filters, redirects, internal API calls). Mass assignment lives in create/update handlers — <code>POST</code>/<code>PUT</code>, bracket-style names like <code>user[name]</code>, and JSON bodies that mirror a database model. Fingerprint the stack first: duplicate-parameter behaviour differs by framework, and binding behaviour differs by ORM.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>HPP: send the parameter twice with different values and compare — <code>?q=val1&amp;q=HPP_TEST</code> — then run the three-request check (<code>q=val1</code>, <code>q=HPP_TEST</code>, both). Mass assignment: add one unexpected key to a create/update request, such as a nonexistent attribute <code>user[xyz]=1</code>, and watch for a type/validation error that confirms the body is being bound.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>HPP: send the value in two places (query string <em>and</em> body) with different values and see which one validation versus the action uses; for server-side parameter pollution, inject encoded separators (<code>%26</code> for <code>&amp;</code>, <code>%23</code> for <code>#</code>) to add or truncate parameters in the internal request. Mass assignment: fuzz for hidden fields with a wordlist (<code>isAdmin</code>, <code>is_admin</code>, <code>role</code>, <code>admin</code>, <code>approved</code>, <code>balance</code>), replay a privileged user's extra fields as a low-privilege user, and tamper an object <code>id</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The injected field or parameter must change a security outcome end-to-end: the account comes back privileged and can perform a privileged action, the price/quantity actually changes the order, or the filter is genuinely bypassed. Capture the request and the response that proves the effect. A <code>role</code> the server silently dropped is not a finding.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Duplicate parameters that are simply concatenated with no security effect. A <code>role</code>/<code>isAdmin</code> field the framework ignores because it uses an allow-list. Array type-confusion that looks like a bypass but changes nothing downstream. A 500 error that is the validator rejecting your input rather than logic acting on it. And a WAF that normalises duplicates before the app sees them.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You mapped how duplicates are parsed, tested query-vs-body and server-side parameter injection, enumerated and fuzzed for bindable fields, and either the app binds only an explicit allow-list / rejects extras, or duplicate handling has no security consequence. Then record both vectors as tested and sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Mass assignment is often a critical privilege escalation or a direct money bug (changing <code>balance</code>, <code>price</code>, <code>discount</code>). HPP can defeat a WAF, break a maker-checker or quantity control, or poison an internal request — turning an ordinary-looking request into fraud or access-control bypass that the business is accountable for.</div></div>
+</div>
+
+<h2><span class="num">03</span>How duplicate parameters are parsed — and why it matters</h2>
+<p>There's no RFC that says what <code>color=red&amp;color=blue</code> means, so every stack picks its own answer. HPP exploitation turns on the mismatch between two components that disagree.</p>
+<table>
+  <thead><tr><th>Stack</th><th>Result for <code>color=red&amp;color=blue</code></th></tr></thead>
+  <tbody>
+    <tr><td><b>PHP</b> (Apache)</td><td><code>blue</code> — last occurrence wins</td></tr>
+    <tr><td><b>ASP.NET / IIS</b></td><td><code>red,blue</code> — concatenated</td></tr>
+    <tr><td><b>Java Servlet</b> (Tomcat)</td><td><code>red</code> — first occurrence wins</td></tr>
+    <tr><td><b>Node / Express</b> <code>req.query</code></td><td><code>['red','blue']</code> — an array</td></tr>
+    <tr><td><b>Python / Flask</b></td><td><code>red</code> — first (use <code>.getlist()</code> for all)</td></tr>
+    <tr><td><b>Python / Django</b></td><td><code>blue</code> — last (use <code>.getlist()</code> for all)</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's classic example: a ModSecurity filter blocking <code>select 1,2,3 from table</code> was bypassed with <code>page=select 1&amp;page=2,3 from table</code> — the WAF saw two harmless-looking values, the back end reassembled the full query. Verify on the target, because a proxy or WAF can change the behaviour the framework would otherwise show.</p>
+
+<h3>Mass assignment: the extra field</h3>
+<p>A framework that binds the whole body onto a model lets you set fields the form never exposed. The classic shapes:</p>
+<table>
+  <thead><tr><th>Body style</th><th>Hidden-field payload</th></tr></thead>
+  <tbody>
+    <tr><td>Form-encoded</td><td><code>username=bob&amp;password=x&amp;isAdmin=true</code></td></tr>
+    <tr><td>JSON</td><td><code>{"username":"bob","role":"admin"}</code></td></tr>
+    <tr><td>Bracket syntax</td><td><code>user[username]=bob&amp;user[isAdmin]=true</code></td></tr>
+  </tbody>
+</table>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="HPP: validator reads the first parameter, business logic reads the second">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">HPP — two components read different copies</text>
+
+  <g>
+    <rect x="30" y="44" width="180" height="46" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="120" y="63" text-anchor="middle" font-weight="700">Your request</text>
+    <text x="120" y="80" text-anchor="middle" font-family="var(--mono)" font-size="10">role=user&amp;role=admin</text>
+  </g>
+
+  <text x="222" y="71" text-anchor="middle" fill="var(--muted)">→</text>
+
+  <g>
+    <rect x="235" y="30" width="170" height="36" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="320" y="48" text-anchor="middle" font-weight="700">Validation / WAF</text>
+    <text x="320" y="62" text-anchor="middle" fill="var(--muted)" font-size="10.5">reads 1st: role=user ✓ allowed</text>
+  </g>
+  <g>
+    <rect x="235" y="76" width="170" height="36" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="320" y="94" text-anchor="middle" font-weight="700">Business logic</text>
+    <text x="320" y="108" text-anchor="middle" fill="var(--muted)" font-size="10.5">reads 2nd: role=admin ✗</text>
+  </g>
+
+  <text x="417" y="95" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="430" y="58" width="180" height="46" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="520" y="77" text-anchor="middle" font-weight="700" fill="var(--bad)">Admin granted</text>
+    <text x="520" y="93" text-anchor="middle" fill="var(--muted)" font-size="10.5">control bypassed</text>
+  </g>
+
+  <line x1="320" y1="140" x2="320" y2="150" stroke="var(--rule)"/>
+  <text x="320" y="140" text-anchor="middle" fill="var(--accent)" font-weight="700">Mass assignment — one extra field the form never sent</text>
+
+  <g>
+    <rect x="30" y="166" width="250" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="155" y="184" text-anchor="middle" font-weight="700">Form sends</text>
+    <text x="155" y="199" text-anchor="middle" font-family="var(--mono)" font-size="10">{username, password}</text>
+  </g>
+  <text x="300" y="191" text-anchor="middle" fill="var(--muted)">+</text>
+  <g>
+    <rect x="320" y="166" width="290" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="465" y="184" text-anchor="middle" font-weight="700">You add</text>
+    <text x="465" y="199" text-anchor="middle" font-family="var(--mono)" font-size="10">"isAdmin":true</text>
+  </g>
+
+  <text x="320" y="224" text-anchor="middle" fill="var(--muted)" font-size="16">↓ framework binds the whole body onto the model ↓</text>
+
+  <rect x="30" y="236" width="580" height="50" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="257" text-anchor="middle" font-weight="700">Confirm the effect, not the field</text>
+  <text x="320" y="275" text-anchor="middle" fill="var(--muted)" font-size="11">the account must truly act as admin, or the price/quantity must truly change — a dropped field is nothing</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — mass assignment on PortSwigger, HPP with curl</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>The mass-assignment walk-through uses the PortSwigger <em>Exploiting a mass assignment vulnerability</em> lab (Burp's browser + Repeater). The HPP probes run from <code>curl.exe</code> against any target — here shown against a local Node/Express app you can spin up in <code>wsl</code> with Docker, or your lab of choice. Payloads are shown as text; send them in Repeater or curl, in authorised labs only.</p></div>
+
+<ol class="steps">
+  <li><b>Mass assignment — find the hidden field (beat 3)</b>
+<pre><code><span class="c"># in the PortSwigger lab, place an order; compare the GET and POST /api/checkout bodies</span>
+<span class="c"># the GET response shows a field the POST never sends:</span>
+GET /api/checkout   →   {"chosen_discount":{"percentage":0},"chosen_products":[...]}</code></pre>
+<p class="explain">The server reveals its own object shape in the <code>GET</code> response — <code>chosen_discount</code> is a bindable field the form never submits. Diffing what the server <em>returns</em> against what the form <em>sends</em> is the fastest way to find a mass-assignable field.</p></li>
+
+  <li><b>Mass assignment — prove the field is processed</b>
+<pre><code><span class="c"># add the field with a wrong type; an error means the server reads and validates it</span>
+POST /api/checkout   {"chosen_discount":{"percentage":"x"}, "chosen_products":[...]}</code></pre>
+<p class="explain">Sending <code>"x"</code> where a number is expected throws a type error — that's your confirmation the extra field is being bound and processed, not ignored. It's the mass-assignment equivalent of the single-quote canary.</p></li>
+
+  <li><b>Mass assignment — exploit it</b>
+<pre><code><span class="c"># now set the discount to 100% — the server trusts the bound field</span>
+POST /api/checkout   {"chosen_discount":{"percentage":100}, "chosen_products":[...]}</code></pre>
+<p class="explain">The order completes at zero cost — a direct money bug. In an auth context the same move is <code>{"username":"bob","role":"admin"}</code> or <code>...&amp;isAdmin=true</code>; confirm by logging in and performing a privileged action, not just by seeing the field accepted.</p></li>
+
+  <li><b>HPP — the three-request parsing check (beat 3)</b>
+<pre><code><span class="c"># send each value alone, then both, and compare the three responses</span>
+curl.exe -s "http://localhost:3000/search?q=cat"
+curl.exe -s "http://localhost:3000/search?q=HPP_TEST"
+curl.exe -s "http://localhost:3000/search?q=cat&q=HPP_TEST"</code></pre>
+<p class="explain">If the third response matches neither of the first two, the stack is combining or choosing a copy in a way you can exploit. This tells you whether the back end takes the first, the last, concatenates, or builds an array — which decides your attack.</p></li>
+
+  <li><b>HPP — query-vs-body split and a WAF bypass</b>
+<pre><code><span class="c"># same name in the URL and the body with different values; see which one wins where</span>
+curl.exe -s "http://localhost:3000/update?role=user" --data "role=admin"</code></pre>
+<p class="explain">If validation reads the query (<code>role=user</code>, allowed) and the action reads the body (<code>role=admin</code>), you've slipped past the check. The WSTG WAF-bypass variant splits a blocked payload across two copies — <code>page=select 1&amp;page=2,3 from table</code> — so the filter sees fragments while the back end reassembles the whole.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You mapped duplicate-parameter handling, tested the query-vs-body split, enumerated and bound hidden fields, and confirmed a real effect (free order / privileged account / filter bypass). If the app had used an allow-list for binding and had no parsing mismatch with a security consequence, you'd write "tested, not vulnerable". Here it didn't — document each as a finding in the TCS template with the request and the proof of impact.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the request</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='{"username":"bob","email":"bob@test.local","isAdmin":true}'>
+    <p class="task-text"><b>1.</b> Write a JSON registration body that mass-assigns an <code>isAdmin</code> flag to escalate privilege.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"username", "ok":"Includes the expected fields", "miss":"Keep the normal fields like username"},
+        {"re":"isAdmin|is_admin|role", "ok":"Adds a privileged field", "miss":"Add a hidden field such as isAdmin or role"},
+        {"re":"true|admin", "ok":"Sets the privileged value", "miss":"Set it to true (or admin)"} ]
+    </script>
+    <p class="model-note">The whole trick is one extra key the form never sends — classic mass assignment.</p>
+  </div>
+  <div class="task" data-model="curl.exe http://localhost:3000/search?q=cat&q=HPP_TEST">
+    <p class="task-text"><b>2.</b> Write the HPP probe that sends the same parameter <code>q</code> twice with different values.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"q=[^&]+&.*q=", "ok":"Repeats the q parameter", "miss":"Send q twice: q=...&q=..."},
+        {"re":"HPP_TEST|[a-z]", "ok":"Uses distinct values", "miss":"Give the two copies different values"} ]
+    </script>
+    <p class="model-note">Compare this against each value sent alone — the three-request check.</p>
+  </div>
+  <div class="task" data-model="curl.exe http://localhost:3000/update?role=user --data role=admin">
+    <p class="task-text"><b>3.</b> Write the query-vs-body split: <code>role=user</code> in the URL, <code>role=admin</code> in the POST body.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"\\?role=user", "ok":"role=user in the query string", "miss":"Put role=user in the URL query string"},
+        {"re":"--data|-d ", "ok":"Sends a POST body", "miss":"Add a POST body with --data"},
+        {"re":"role=admin", "ok":"role=admin in the body", "miss":"Put role=admin in the body"} ]
+    </script>
+    <p class="model-note">If validation reads the query and the action reads the body, you've bypassed the check.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is the root cause of HTTP Parameter Pollution?</p>
+    <ol class="q-options">
+      <li>The HTTP spec forbids duplicate parameters, so servers crash on them</li>
+      <li>No standard defines how duplicate parameters are handled, so components can disagree</li>
+      <li>Duplicate parameters are always concatenated with a comma</li>
+      <li>Browsers randomly drop one copy of each parameter</li>
+    </ol>
+    <div class="q-explain">Because the behaviour is undefined, a WAF/validator and the business logic can read different copies — and that mismatch is the vulnerability, not the duplication itself.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Which is the clearest sign a create/update endpoint may be mass-assignable?</p>
+    <ol class="q-options">
+      <li>It returns a 301 redirect after the update</li>
+      <li>It only accepts GET requests</li>
+      <li>It sets a long random CSRF token</li>
+      <li>Its response exposes object fields (like <code>isAdmin:false</code>) that the form never submitted</li>
+    </ol>
+    <div class="q-explain">When the server returns more fields than the form sends, those fields are part of the bound object — prime candidates to set yourself.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. You add <code>"role":"admin"</code> to a signup and the account is still a normal user. What's the likely reason?</p>
+    <ol class="q-options">
+      <li>The framework binds only an allow-list of fields and ignored <code>role</code></li>
+      <li>The server always grants admin but hides it</li>
+      <li>JSON cannot contain a <code>role</code> key</li>
+      <li>The password was too weak to allow escalation</li>
+    </ol>
+    <div class="q-explain">An allow-list (or DTO) that accepts only user-editable fields silently drops <code>role</code> — the correct fix, and a false positive for the attacker.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. On a Java/Tomcat app, <code>color=red&amp;color=blue</code> is read as which value?</p>
+    <ol class="q-options">
+      <li><code>blue</code> — last wins</li>
+      <li><code>red,blue</code> — concatenated</li>
+      <li><code>red</code> — first wins</li>
+      <li>An error, because duplicates are rejected</li>
+    </ol>
+    <div class="q-explain">Java Servlet containers take the first occurrence. PHP takes the last; ASP.NET concatenates; Express builds an array. Knowing the stack tells you which copy your payload must be.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. In server-side parameter pollution, why inject an encoded <code>%26</code>?</p>
+    <ol class="q-options">
+      <li>It base64-decodes the rest of the request</li>
+      <li>It decodes to <code>&amp;</code>, letting you add a parameter to the app's internal request</li>
+      <li>It forces the server to use HTTPS</li>
+      <li>It comments out the remaining parameters</li>
+    </ol>
+    <div class="q-explain"><code>%26</code> becomes <code>&amp;</code> when the app builds a downstream request from your input, so <code>name=peter%26isAdmin=true</code> can inject a whole new parameter into that internal call.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 3.1)</span> The Juice Shop admin-registration bug — which test is it an instance of?</p>
+    <ol class="q-options">
+      <li>Mass assignment — the API bound a <code>role</code> key the form never sent</li>
+      <li>HTTP response splitting</li>
+      <li>Session fixation</li>
+      <li>SQL injection in the login</li>
+    </ol>
+    <div class="q-explain">Adding <code>"role":"admin"</code> to the registration body and having it bound onto the User object is textbook mass assignment — the same bug, seen earlier through an identity-management lens.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 2.x)</span> Why does fingerprinting the framework first help you exploit HPP?</p>
+    <ol class="q-options">
+      <li>It tells you the TLS version in use</li>
+      <li>It reveals the admin password</li>
+      <li>It disables the WAF</li>
+      <li>Duplicate-parameter handling differs by stack, so the stack decides which copy your payload must be</li>
+    </ol>
+    <div class="q-explain">PHP takes the last value, Java the first, ASP.NET concatenates — if you know the stack you know whether to make your payload the first or second copy to land it on the component you're targeting.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is mass assignment and why does it happen?</p>
+  <p class="ivsay">"It's when a framework automatically binds every field in the request body onto an internal object or model. If the developer doesn't restrict which fields are bindable, I can add ones the form never exposed — <code>isAdmin</code>, <code>role</code>, <code>balance</code>, an object <code>id</code> — and the framework sets them. The root cause is trusting the shape of the request instead of defining exactly which inputs the handler accepts."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for HPP and mass assignment?</p>
+  <p class="ivsay">"For HPP I send a parameter twice with different values and run the three-request check — each alone, then both — to see whether the stack takes the first, the last, concatenates, or arrays them. Then I split the value between query string and body to see whether validation and the action read different copies. For mass assignment I diff what the server returns against what the form sends to spot bindable fields, confirm with a wrong-typed value, then fuzz for hidden ones like <code>is_admin</code> and <code>approved</code>. Everything I confirm by proving a real effect."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You send <code>isAdmin=true</code> and it's accepted without error. Is that a finding?</p>
+  <p class="ivsay">"Not yet. Accepted isn't the same as honoured — the server might take the field and ignore it, or strip it with an allow-list. I confirm by checking the outcome: does the account now load the admin area and perform a privileged action end to end? Only when the extra field changes a real security decision do I report it. I prove the privilege, never the field I sent."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are these fixed properly?</p>
+  <p class="ivsay">"For mass assignment, bind an explicit allow-list of user-editable fields — ideally a Data Transfer Object that only contains those fields — so extras are never set, and derive sensitive values like roles and prices server-side from trusted state. For HPP, decide and enforce one canonical reading of each parameter across every component — the WAF, the validator and the logic must agree — and reject or normalise duplicates. Both come down to the server defining its inputs instead of trusting the request."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A checkout API returns a <code>chosen_discount</code> field the form never sends. What do you do?</p>
+  <p class="ivsay">"I treat it as a bindable field and test it. First I echo it back in the <code>POST</code> with a wrong type to confirm it's processed, then I set the discount to 100% and see whether the order completes at zero cost. If it does, that's a critical money bug via mass assignment — the server trusts a client-supplied price field. I capture the request and the completed zero-cost order as evidence and recommend computing the discount server-side, never binding it from the request."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the PortSwigger mass-assignment lab and paste the <code>POST /api/checkout</code> that bought the jacket for free, plus any HPP three-request results from your local app. We'll decide severity and write both as TCS findings together.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/11-Injection/18-HTTP_Parameter_Pollution/">WSTG HTTP Parameter Pollution</a> and <a href="https://wstg.owasp.org/latest/11-Injection/16-Mass_Assignment/">Mass Assignment</a>. ~12 minutes. The HPP server-side section (injecting <code>%26</code>/<code>%23</code> into an internal request) and the duplicate-parameter-by-stack table are the parts that turn theory into a working attack.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/api-testing/lab-exploiting-mass-assignment-vulnerability">Exploiting a mass assignment vulnerability</a> <span class="lvl lvl-P">Practitioner</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/api-testing/server-side-parameter-pollution/lab-exploiting-server-side-parameter-pollution-in-query-string">Exploiting server-side parameter pollution in a query string</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">No dedicated TryHackMe room maps cleanly to these two tests — the PortSwigger API-testing labs are the best practice. A PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0010-ldap-xpath-ssi-mail-injection.html">← 7.10 · LDAP, XPath, SSI &amp; mail injection</a>
+  <a href="0012-host-header-injection-server-side-redirects.html">Next: 7.12 · Host header injection &amp; server-side redirects →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

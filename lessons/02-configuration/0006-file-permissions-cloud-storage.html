@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.6 · WSTG-CONF-07/09 · File permissions &amp; cloud storage</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Lesson 2.6</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · Lesson 2.6 · WSTG-CONF-07 + WSTG-CONF-09</p>
+<h1>File permissions &amp; cloud storage</h1>
+<p class="subtitle">Who can read, write or list this? Get the answer wrong on one secret file or one bucket and it's a breach — no exploit required.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> review filesystem, container and cloud-object permissions for over-broad access, and run the list/get/write probe against a storage bucket</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/07-File_Permissions/">WSTG 6.7</a> + <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/09-Cloud_Storage/">6.9</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> a public S3 bucket or a world-readable <code>.env</code> is a direct data breach reachable without touching the application at all — and it's one of the most common real-world incident causes. The list/get/write probe is a five-minute check that can be the headline finding of an engagement.
+  <strong>Interviews:</strong> "How would you test whether a cloud bucket is misconfigured?" and "what's the difference between <code>allUsers</code> and <code>allAuthenticatedUsers</code>?" come up constantly as cloud creeps into every scope. The framing that cloud ACLs are just file permissions in another coat is the insight they want.
+  <strong>OSCP / engagements:</strong> a world-writable file owned by a privileged process, or a writable bucket feeding the site, is a tampering and sometimes code-execution path.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (2.1, 2.2 &amp; 2.5)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 2.2 you learned forgotten backups also live in cloud buckets. How do you even find a bucket to test?</li>
+    <li>In 2.1 you used <code>docker history</code> to spot secrets baked into image layers. How is a file's <em>mode</em> a related concern?</li>
+    <li>In 2.5 you distinguished "present" from "effective." What's the cloud equivalent of that distinction for a bucket?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. From references in HTTP responses — <code>&lt;img&gt;</code>/<code>&lt;script&gt;</code> tags, JS bundles, API responses point at <code>*.s3.amazonaws.com</code> or <code>*.blob.core.windows.net</code> — plus guessable/common names. 2. A secret in a layer is only exploitable if its permissions let the wrong user read it; both are "who can access this resource" questions. 3. "Reachable" vs "public by design" — a bucket answering a request isn't a finding if those objects are meant to be public; intent, not just reachability, decides.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: cloud ACLs are file permissions in another coat</h2>
+<p>Both WSTG tests ask the same question — <em>who can read, write or list this resource, and is that wider than it should be?</em> <strong>File permissions</strong> (6.7) covers the host filesystem, container images and mounted volumes, and Kubernetes secret mounts: a secret file (<code>.env</code>, a private key, a service-account JSON) that's group- or world-readable, a container running as root with a writable bind mount, a <code>Secret</code> volume left at the default <code>0644</code>. <strong>Cloud storage</strong> (6.9) is the same idea applied to object storage — S3, Azure Blob, GCS — where a bucket or object can be made public deliberately (too broadly) or by mistake. WSTG gives you a crisp, portable test for the cloud side: three probes against each provider — <strong>list</strong> (does it expose its contents unauthenticated?), <strong>get</strong> (can a specific object be read?), and <strong>write</strong> (can an object be uploaded or overwritten?). The subtlety that keeps you honest: on both sides you must separate "public/world-readable by design" (static assets) from the unintended exposure of config, backups or credentials — reachability alone isn't the finding.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Review file &amp; cloud-object permissions — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify resources — files on the host or in container images/volumes, Kubernetes secret mounts, and cloud storage objects — whose permissions grant wider access than required, exposing secrets or allowing unintended modification; and review signed/presigned URL scope and expiry, and object versioning/lifecycle.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Host files (web, config, log, key, DB, upload directories); container image layers (<code>docker history</code>) and mounted volumes (<code>find / -perm -0002</code>); Kubernetes <code>securityContext</code> and <code>Secret</code>/<code>ConfigMap</code> <code>defaultMode</code>; cloud buckets (S3 <code>*.s3.amazonaws.com</code>, Azure <code>*.blob.core.windows.net</code>, GCS <code>storage.googleapis.com</code>) with their ACLs/IAM; presigned URLs (<code>X-Amz-Expires</code>, SAS <code>se=</code>); and prior object versions.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>For cloud: find the bucket URL (from HTTP responses / JS / source), then run the <em>list</em> probe unauthenticated. For filesystem: <code>ls</code>/<code>namei -l</code> the sensitive files, <code>docker inspect --format '{{.Config.User}}'</code> to see if the container runs as root, and <code>find / -perm -0002 -type f</code> for world-writable files.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Run the <em>get</em> and <em>write</em> probes; read the ACL/policy/IAM gray-box (<code>aws s3api get-bucket-acl</code>/<code>get-bucket-policy</code>, <code>az storage container show-permission</code>, <code>gsutil iam get</code>) for <code>AllUsers</code>/<code>allAuthenticatedUsers</code>/<code>Principal:"*"</code> grants; test signed-URL tampering and over-long expiry; enumerate object versions for supposedly-deleted data; and check image layers and K8s <code>defaultMode</code>/<code>runAsNonRoot</code>/<code>fsGroup</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The unauthenticated list returns a <code>ListBucketResult</code> (not <code>AccessDenied</code>); the get returns the object's content; the write <em>succeeds</em> rather than returning <code>AccessDenied</code>; the secret file is genuinely group/world-readable; the old version is actually retrievable. And confirm the exposed object is sensitive, not a public-by-design asset.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Objects that are public <em>by design</em> (static site assets, public downloads); a permissive-looking IAM grant that S3 Block Public Access still blocks; a world-readable file that holds nothing sensitive; and <code>allAuthenticatedUsers</code> mistaken for private — it means <em>any</em> cloud account, not just the app's users.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Filesystem secrets are <code>600</code>/<code>400</code> and least-privilege, containers run non-root with tight <code>defaultMode</code> on secret volumes, buckets block public access or use scoped IAM, signed URLs are short-lived and object/action-scoped, and versioning/lifecycle doesn't resurrect deleted secrets — with black-box probes confirming no unintended read or write. Record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A world-readable secret or a public bucket is a direct data breach, reachable without touching the app. A writable bucket or file is tampering — and if it feeds the site, potentially code execution. A long-lived signed URL is a de-facto permanent credential once it leaks, and versioning can keep "deleted" sensitive data recoverable long after the business thinks it's gone.</div></div>
+</div>
+
+<h2><span class="num">03</span>The three cloud-storage probes</h2>
+<table>
+  <thead><tr><th>Probe</th><th>AWS S3 (unauthenticated curl)</th><th>Evidence of a finding</th></tr></thead>
+  <tbody>
+    <tr><td><b>List</b></td><td><code>curl "https://&lt;bucket&gt;.s3.amazonaws.com/"</code></td><td>Returns an XML <code>&lt;ListBucketResult&gt;</code> body (contents enumerable).</td></tr>
+    <tr><td><b>Get</b></td><td><code>curl "https://&lt;bucket&gt;.s3.amazonaws.com/&lt;key&gt;"</code></td><td>Returns the object's content to an anonymous caller.</td></tr>
+    <tr><td><b>Write</b></td><td><code>curl -X PUT -d 'test' "https://&lt;bucket&gt;.s3.amazonaws.com/test.txt"</code></td><td>Succeeds instead of returning <code>AccessDenied</code> — anonymous upload/overwrite.</td></tr>
+  </tbody>
+</table>
+<p class="muted">The same three probes map onto Azure Blob (<code>?restype=container&amp;comp=list</code>; a <code>Container</code> public-access level lists, <code>Blob</code> reads known names, <code>Private</code> neither) and GCS (<code>/storage/v1/b/&lt;bucket&gt;/o</code>; public listing usually means an <code>allUsers</code>/<code>allAuthenticatedUsers</code> IAM binding). Remember <code>allAuthenticatedUsers</code> is <em>any</em> Google account — frequently mistaken for "still private."</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 250" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The list, get and write probes against a bucket, and the decision that a reachable object is only a finding if it was not public by design">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">List → Get → Write: three probes, one decision</text>
+  <g>
+    <rect x="30" y="40" width="175" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="117" y="62" text-anchor="middle" font-weight="700">1 · LIST</text>
+    <text x="117" y="80" text-anchor="middle" fill="var(--muted)" font-size="11">ListBucketResult?</text>
+  </g>
+  <text x="217" y="72" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="232" y="40" width="175" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="319" y="62" text-anchor="middle" font-weight="700">2 · GET</text>
+    <text x="319" y="80" text-anchor="middle" fill="var(--muted)" font-size="11">object content returned?</text>
+  </g>
+  <text x="419" y="72" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="434" y="40" width="175" height="56" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="521" y="62" text-anchor="middle" font-weight="700">3 · WRITE</text>
+    <text x="521" y="80" text-anchor="middle" fill="var(--muted)" font-size="11">PUT succeeds (not AccessDenied)?</text>
+  </g>
+  <text x="320" y="116" text-anchor="middle" fill="var(--muted)">↓ any "yes" → candidate ↓</text>
+  <rect x="80" y="130" width="480" height="48" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+  <text x="320" y="150" text-anchor="middle" font-weight="700">Is this object public BY DESIGN?</text>
+  <text x="320" y="167" text-anchor="middle" fill="var(--muted)" font-size="11">static asset = expected · config / backup / credentials / user data = finding</text>
+  <text x="320" y="192" text-anchor="middle" fill="var(--muted)">↓</text>
+  <rect x="120" y="204" width="400" height="34" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="225" text-anchor="middle" font-weight="700">Intent, not just reachability, decides the finding</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — the bucket probe and the container check</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop doesn't use cloud storage, so for the bucket probe we use <b>flaws.cloud</b> — an intentionally-misconfigured AWS training site by a well-known security researcher, built for exactly this practice. <code>curl.exe</code> is enough; <code>aws</code> CLI (if installed) is the gray-box alternative. For the filesystem side we check the Juice Shop container with <code>docker</code> from WSL or Docker Desktop.</p></div>
+
+<ol class="steps">
+  <li><b>List an intentionally-public S3 bucket, unauthenticated</b>
+<pre><code>curl.exe -s "https://flaws.cloud.s3.amazonaws.com/"</code></pre>
+<p class="explain">The <em>list</em> probe. A hardened bucket returns <code>AccessDenied</code>; this one returns an XML <code>&lt;ListBucketResult&gt;</code> enumerating its objects — the exact black-box evidence beat 5 asks for. Note what's inside: object keys you can then fetch one by one.</p></li>
+
+  <li><b>Fetch a listed object (the get probe)</b>
+<pre><code>curl.exe -s "https://flaws.cloud.s3.amazonaws.com/secret-dd02c7c.html"</code></pre>
+<p class="explain">Take a key from the listing and request it directly. It returns the object's content to an anonymous caller — read access confirmed. On a client engagement, this is where you decide whether the object is public-by-design or a leaked secret.</p></li>
+
+  <li><b>Test write access (expect a refusal on a sane bucket)</b>
+<pre><code>curl.exe -s -X PUT -d "test" "https://flaws.cloud.s3.amazonaws.com/pentest.txt"</code></pre>
+<p class="explain">The <em>write</em> probe. <code>AccessDenied</code> here is the correct, safe result — read-public but not write-public. A success would be a far more serious finding (anonymous upload/overwrite), and you'd stop immediately and document it rather than leave content behind.</p></li>
+
+  <li><b>Check the container doesn't run as root</b>
+<pre><code>docker inspect --format "{{.Config.User}}" bkimminich/juice-shop</code></pre>
+<p class="explain">The filesystem side (6.7). An empty value or <code>0</code> means the image runs as root — a root process plus a writable mount is a classic escalation route. Pair it with <code>docker exec &lt;id&gt; find / -perm -0002 -type f 2>/dev/null</code> to list world-writable files inside the running container.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">On the cloud side you ran list/get/write and judged intent; on the filesystem side you checked the run-as-user and world-writable files. Write each real exposure as its own finding — "public S3 bucket listing/read," "container runs as root." If the bucket had refused anonymous list/get, the container ran non-root, and secrets were <code>600</code>, you'd record "permissions reviewed, least-privilege enforced."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s "https://flaws.cloud.s3.amazonaws.com/"'>
+    <p class="task-text"><b>1.</b> Run the unauthenticated <em>list</em> probe against an S3 bucket.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|aws\\s+s3", "ok":"Uses curl (or the AWS CLI)", "miss":"Use curl.exe (or aws s3 ls)"},
+        {"re":"s3", "ok":"Targets S3 storage", "miss":"Target the S3 bucket endpoint"},
+        {"re":"amazonaws|flaws|s3://", "ok":"Points at a bucket", "miss":"Point at a bucket URL like <bucket>.s3.amazonaws.com"} ]
+    </script>
+    <p class="model-note">CLI equivalent: <code>aws s3 ls s3://flaws.cloud --no-sign-request</code> — <code>--no-sign-request</code> is the unauthenticated form.</p>
+  </div>
+  <div class="task" data-model="aws s3api get-bucket-acl --bucket flaws.cloud">
+    <p class="task-text"><b>2.</b> Read a bucket's ACL (gray-box) to see exactly who is granted access.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"aws\\s+s3api|gsutil|az\\s+storage", "ok":"Uses a provider CLI", "miss":"Use aws s3api (or gsutil / az storage)"},
+        {"re":"get-bucket-acl|get-bucket-policy|iam\\s+get|show-permission", "ok":"Reads the ACL/policy", "miss":"Read the ACL/policy (get-bucket-acl)"},
+        {"re":"--bucket|gs://|--container", "ok":"Names the bucket/container", "miss":"Name the bucket with --bucket"} ]
+    </script>
+    <p class="model-note">Look for grants to <code>AllUsers</code> or <code>AuthenticatedUsers</code>, or a bucket policy with <code>"Principal": "*"</code>.</p>
+  </div>
+  <div class="task" data-model='docker inspect --format "{{.Config.User}}" bkimminich/juice-shop'>
+    <p class="task-text"><b>3.</b> Check whether a container image runs as root by default.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"docker\\s+inspect", "ok":"Inspects the image", "miss":"Use docker inspect"},
+        {"re":"Config\\.User|--format", "ok":"Reads the configured user", "miss":"Format out .Config.User"},
+        {"re":"juice-shop|[a-z0-9]+/[a-z0-9-]+|<image>", "ok":"Names an image", "miss":"Name the image to inspect"} ]
+    </script>
+    <p class="model-note">Empty or <code>0</code> = runs as root. Follow up with <code>find / -perm -0002 -type f</code> inside the container.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Your unauthenticated request to a bucket returns an XML <code>ListBucketResult</code>. What have you confirmed?</p>
+    <ol class="q-options">
+      <li>The bucket is encrypted at rest with a customer-managed key</li>
+      <li>Anonymous users can enumerate the bucket's contents</li>
+      <li>The bucket is correctly configured as private</li>
+      <li>The HTTP method used was automatically converted to <code>PUT</code></li>
+    </ol>
+    <div class="q-explain">WSTG: a successful unauthenticated list returns an XML <code>ListBucketResult</code>, which means the list probe succeeded and the contents are enumerable without credentials — a candidate finding to judge against intent.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. Why is a GCS binding to <code>allAuthenticatedUsers</code> dangerous even though it isn't <code>allUsers</code>?</p>
+    <ol class="q-options">
+      <li>It only ever grants access to the bucket owner</li>
+      <li>It encrypts objects so nobody can read them</li>
+      <li>It grants access to any Google account, not just the app's users</li>
+      <li>It automatically deletes objects after 24 hours</li>
+    </ol>
+    <div class="q-explain">WSTG warns that <code>allAuthenticatedUsers</code> means any authenticated Google account — often mistaken for "still private" — so effectively anyone with a Google login can access it.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. A bucket returns objects to anyone. When is that <em>not</em> a finding?</p>
+    <ol class="q-options">
+      <li>When the objects are public static assets by design</li>
+      <li>Whenever the bucket name is longer than ten characters</li>
+      <li>Whenever the request uses HTTPS instead of HTTP</li>
+      <li>Only if the bucket is hosted in the eu-west-1 region</li>
+    </ol>
+    <div class="q-explain">WSTG stresses distinguishing "public by design" (static site assets, public downloads) from unintended exposure of config, backups or credentials — intent decides, not reachability alone.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. Why is a signed/presigned URL with a multi-year expiry a problem?</p>
+    <ol class="q-options">
+      <li>Long URLs are rejected by most web servers</li>
+      <li>The signature algorithm becomes invalid after one hour</li>
+      <li>It forces the bucket to become fully public</li>
+      <li>If it leaks, it's effectively a permanent credential that's hard to revoke</li>
+    </ol>
+    <div class="q-explain">WSTG notes a long-lived signed URL acts like a permanent credential if it leaks (via logs, referrer, history), and most schemes can't revoke a single URL short of rotating the underlying key — so expiry should be as short as the use case allows.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A Kubernetes <code>Secret</code> volume is mounted at the default <code>0644</code> mode. Why flag it?</p>
+    <ol class="q-options">
+      <li>Because <code>0644</code> means no process can read the secret at all</li>
+      <li>Because it makes the secret files group/world-readable inside the pod</li>
+      <li>Because Kubernetes forbids any octal mode on volumes</li>
+      <li>Because it encrypts the secret twice and breaks the app</li>
+    </ol>
+    <div class="q-explain">WSTG: the default <code>0644</code> makes secret files group/world-readable inside the pod; sensitive mounts should set a tighter mode like <code>0400</code>/<code>0440</code> via <code>defaultMode</code>.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 2.2)</span> How do you usually find a bucket to run the probes against in a black-box test?</p>
+    <ol class="q-options">
+      <li>From references in HTTP responses, JS bundles and API responses</li>
+      <li>By asking the cloud provider for a list of all buckets</li>
+      <li>By reading the server's <code>Strict-Transport-Security</code> header</li>
+      <li>Buckets can only be found with physical access to the data centre</li>
+    </ol>
+    <div class="q-explain">As in 2.2's cloud-artifact angle, bucket URLs surface in <code>&lt;img&gt;</code>/<code>&lt;script&gt;</code> tags, JS bundles and API responses — plus guessable/common names — which is how you get a target to probe.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 2.1)</span> A container runs as root and bind-mounts a writable host path. Why does that matter for file permissions?</p>
+    <ol class="q-options">
+      <li>Root containers always run faster and never crash</li>
+      <li>It encrypts the host filesystem automatically</li>
+      <li>A root process plus a writable mount is a classic escalation route</li>
+      <li>It forces the image to use a distroless base layer</li>
+    </ol>
+    <div class="q-explain">WSTG flags a container running as root combined with a writable bind-mounted host path as a common escalation route — the same "who can write where" question as a world-writable file, at the container boundary.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why do file permissions and cloud storage ACLs get tested together?</p>
+  <p class="ivsay">"They're the same question in two settings: who can read, write or list a resource, and is that broader than it needs to be? A world-readable <code>.env</code> on a host, a Kubernetes secret mounted <code>0644</code>, and a public S3 bucket are all the same failure — least privilege not applied to a resource that holds something sensitive. The cloud version is often worse because it's reachable directly over the internet without ever touching the application, so a single misconfigured bucket is a breach with no exploit chain at all."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test whether a cloud bucket is misconfigured?</p>
+  <p class="ivsay">"First I find the bucket — references in HTTP responses, JS bundles and API responses, plus guessable names. Then I run three probes: list, to see if contents enumerate unauthenticated; get, to read a specific or guessed object; and write, to see if I can upload or overwrite. Where I have credentials I read the ACL and bucket policy directly — <code>aws s3api get-bucket-acl</code> and <code>get-bucket-policy</code> — looking for <code>AllUsers</code>, <code>allAuthenticatedUsers</code> or a wildcard principal, and I confirm Block Public Access is on. I also check signed-URL expiry and scope, and whether versioning keeps 'deleted' data retrievable. And I judge every reachable object against whether it was meant to be public."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You can read objects from a bucket. How do you decide if it's actually a finding?</p>
+  <p class="ivsay">"Reachability isn't the finding — intent is. A bucket serving the site's images and CSS is supposed to be public, so anonymous read there is by design. It becomes a finding when the readable objects are configuration, backups, database dumps, user data or credentials that were never meant to be public. I also rule out the reverse false positive: a permissive-looking ACL that S3 Block Public Access actually overrides, so the object isn't really reachable. I confirm with the black-box probe and then classify by the sensitivity and intent of what I can read."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should storage and file permissions be configured safely?</p>
+  <p class="ivsay">"Least privilege everywhere. On the filesystem, secrets at <code>600</code>/<code>400</code> owned by only the service that needs them, containers running non-root with a read-only root filesystem and a tight <code>defaultMode</code> on secret volumes. In the cloud, block public access by default and grant access through scoped IAM roles rather than broad ACLs or wildcard principals — and never confuse <code>allAuthenticatedUsers</code> with private. Signed URLs should be short-lived and scoped to a single object and action. And because versioning and lifecycle can resurrect or relocate 'deleted' data, confirm a deletion actually removes every version and replicated copy."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">Your list probe returns a bucket full of <code>.sql</code> dumps and a <code>.env</code>. What do you do?</p>
+  <p class="ivsay">"That's a critical data-exposure finding — publicly listable backups and a credentials file. I'd confirm it minimally: capture the listing and prove read access on one or two objects enough to establish they're genuinely sensitive, without downloading the entire dataset or using any credentials I find unless that's explicitly in scope. I would not run the write probe to completion against a live client bucket. I report it as unauthenticated disclosure of database backups and secrets, spell out the breach impact, and recommend enabling Block Public Access, moving the data behind scoped IAM, rotating any exposed credentials, and auditing access logs for prior unauthorised reads."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#misconfig">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–3 against flaws.cloud and step 4 against your Juice Shop container, and paste the bucket listing and the <code>Config.User</code> value — we'll write the public-bucket result up as a finding, talk through how to prove it safely without hoarding the data, and how you'd phrase the container-root observation.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/07-File_Permissions/">WSTG 6.7 — File Permissions</a> and <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/09-Cloud_Storage/">6.9 — Cloud Storage</a>. ~14 minutes. In 6.9, the per-provider list/get/write tables and the signed-URL section are the parts you'll reach for on every cloud-touching engagement.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/theleakybucket">The Leaky Bucket</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Hands-on S3 bucket enumeration and the list/get/write probes against a misconfigured bucket. (No PortSwigger Academy lab maps to cloud-object permissions; flaws.cloud in the hands-on is the free self-serve alternative.) TryHackMe rooms marked Free / Premium.</p>
+</div>
+
+<div class="next">
+  <a href="0005-security-headers.html">← 2.5 · Security headers: HSTS, CSP &amp; friends</a>
+  <a href="0007-subdomain-takeover.html">Next: 2.7 · Subdomain takeover →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

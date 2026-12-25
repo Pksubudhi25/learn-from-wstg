@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11.5 · WSTG-CLNT-08/13 · Clickjacking &amp; reverse tabnabbing</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 11 · Client-side</a>
+  <span>›</span><span>Lesson 11.5</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 11 · Client-side · Lesson 11.5 · WSTG-CLNT-08 + 13</p>
+<h1>Clickjacking &amp; reverse tabnabbing</h1>
+<p class="subtitle">Tricking the victim's click, and hijacking the tab they left behind.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> prove a page can be framed and clicks hijacked, read the headers that stop it, and spot a <code>target="_blank"</code> that leaks the opener</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/15-Client-side/08-Clickjacking/">WSTG 15.8</a> + <a href="https://wstg.owasp.org/latest/15-Client-side/13-Reverse_Tabnabbing/">15.13</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> "missing <code>X-Frame-Options</code> / <code>frame-ancestors</code>" is on almost every report, but a scanner flags the header, not the impact. Framing a sensitive action and recording a working click hijack with Burp Clickbandit is what makes it a real finding instead of a header nag — and <a href="https://wstg.owasp.org/latest/15-Client-side/08-Clickjacking/">clickjacking can bypass anti-CSRF protections because the action originates from the authentic target page</a>.
+  <strong>Interviews:</strong> "How do you test for clickjacking, and why don't modern frame-busting scripts save you?" plus the <code>rel="noopener"</code> question are common client-side checks.
+  <strong>OSCP / engagements:</strong> reverse tabnabbing and clickjacking are quick, demonstrable UI-redressing findings that round out a web report.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (6.5 &amp; 11.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>A CSRF token stops a forged request from another site. Why doesn't it stop clickjacking, where the victim clicks a real button on the real page inside a frame?</li>
+    <li>In 11.4 you met the CSP. Which CSP directive controls who may <em>frame</em> a page, and which older header does the same job?</li>
+    <li>What does the browser's <code>window.opener</code> reference point to, and why is handing it to another site risky?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Because the click lands on the genuine page with its genuine token — the action originates from the authentic target, so the token is present and valid. 2. CSP <code>frame-ancestors</code> (modern), or the older <code>X-Frame-Options</code> header (<code>DENY</code>/<code>SAMEORIGIN</code>). 3. It points to the window that opened the current one; a page you link to with <code>target="_blank"</code> can use it to navigate your original tab to a phishing page.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the UI lies about what a click does</h2>
+<p>Both bugs are <strong>UI redressing</strong> — the victim thinks they're interacting with one thing while really acting on another. <strong>Clickjacking (15.8)</strong> loads the target app in a hidden or disguised <code>iframe</code> and tricks the victim into clicking a control they can't see; <a href="https://wstg.owasp.org/latest/15-Client-side/08-Clickjacking/">because the action is performed on the authentic target page, some anti-CSRF protections can be bypassed</a>. The core test is brutally simple: <a href="https://wstg.owasp.org/latest/15-Client-side/08-Clickjacking/">if the page loads into a frame, it's vulnerable</a> — so you check the framing headers and try to frame it. <strong>Reverse tabnabbing (15.13)</strong> is the mirror image: a link with <a href="https://wstg.owasp.org/latest/15-Client-side/13-Reverse_Tabnabbing/"><code>target="_blank"</code> but no <code>rel="noopener noreferrer"</code> lets the newly opened page use <code>window.opener</code> to redirect the original tab to an attacker domain</a> — and the victim, still trusting the tab they came from, re-enters credentials on a phishing clone. The recurring question: <em>can I make the victim's click, or the victim's other tab, do something they didn't choose?</em></p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test for clickjacking &amp; reverse tabnabbing — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether the application (especially pages with sensitive one-click actions) can be framed and its clicks hijacked, and whether any link or <code>window.open</code> lets an opened page control the original tab.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Clickjacking: the framing headers <code>Content-Security-Policy: frame-ancestors</code> and the legacy <code>X-Frame-Options</code> (<code>DENY</code>/<code>SAMEORIGIN</code>), and any page with a sensitive single-click control — "delete account", "confirm payment", an OAuth consent. Reverse tabnabbing: <code>&lt;a target="_blank"&gt;</code> tags and <code>window.open()</code> calls, especially where the <code>href</code>/URL is user-controlled (profile links, comments).</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Clickjacking: put the target in a plain <code>&lt;iframe src="https://target"&gt;</code> on a page of your own and load it — if it renders, framing isn't blocked. Reverse tabnabbing: grep the HTML for <code>target="_blank"</code> links and check whether each carries <code>rel="noopener noreferrer"</code>.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Clickjacking: if JavaScript frame-busting is present, neutralise it with the <code>sandbox</code> attribute (which disables the frame's JS by default, adding <code>allow-forms allow-same-origin</code> as needed); overlay a decoy UI so the invisible real button sits under a visible lure; record a working PoC with Burp Clickbandit. Try the mobile and accessibility variants, which are often less protected, and consider <em>DoubleClickjacking</em> / clickjacking-without-frames, where a top-level navigation between two clicks defeats framing headers entirely. Reverse tabnabbing: plant a link to a page that runs <code>window.opener.location = "https://attacker"</code> and watch the original tab move (note modern browsers need <code>rel="opener"</code> or a <code>window.open()</code> without <code>noopener</code>).</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Clickjacking: a working PoC where a click on your decoy lands on a real, sensitive control of the framed app — not merely that the home page frames. Reverse tabnabbing: the original tab actually navigates to your page. Capture the PoC HTML and a recording/screenshot of the hijacked action.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A page that frames but has no state-changing single-click action (low impact); a JS frame-buster that <em>looks</em> like protection but is bypassed by <code>sandbox</code> (so it's not real protection); a header stripped by a proxy only in your test path; and — for tabnabbing — a plain <code>target="_blank"</code> link in a current browser, which is treated as <code>noopener</code> automatically, so it's exploitable only via <code>rel="opener"</code>/<code>window.open</code> or older browsers.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Clickjacking: every sensitive page refuses framing via <code>frame-ancestors 'none'</code>/<code>'self'</code> (or <code>X-Frame-Options</code>), and sensitive one-click actions have a confirmation step that also resists DoubleClickjacking. Reverse tabnabbing: all <code>target="_blank"</code> links and <code>window.open</code> calls set <code>noopener</code>. Then record it as protected and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Clickjacking makes a victim unknowingly perform a privileged, authenticated action — a transfer, a permission grant, an account change — while bypassing CSRF defences, because the click hits the real page. Reverse tabnabbing silently swaps the victim's trusted tab for a credential-phishing clone. Both turn a user's ordinary browsing into an attacker-chosen action.</div></div>
+</div>
+
+<h2><span class="num">03</span>Framing defences, and the frame-free twist</h2>
+<table>
+  <thead><tr><th>Control</th><th>What it does</th><th>Tester's note</th></tr></thead>
+  <tbody>
+    <tr><td><code>CSP: frame-ancestors 'none'</code></td><td>no site may frame this page</td><td>the modern, preferred defence; <code>'self'</code> allows same-origin only</td></tr>
+    <tr><td><code>X-Frame-Options: DENY / SAMEORIGIN</code></td><td>legacy framing control</td><td>can be stripped by a proxy; not applied to every page on mobile variants</td></tr>
+    <tr><td>JS frame-busting (<code>if(top!=self)…</code>)</td><td>script breaks out of a frame</td><td><em>not</em> real protection — the <code>sandbox</code> attribute disables it</td></tr>
+    <tr><td><code>rel="noopener noreferrer"</code></td><td>severs <code>window.opener</code> on a new-tab link</td><td>fixes reverse tabnabbing; modern browsers imply <code>noopener</code> for plain <code>target="_blank"</code></td></tr>
+  </tbody>
+</table>
+<p class="muted">The frame-free twist WSTG now documents is <strong>DoubleClickjacking</strong> (Paulos Yibelo, 2024): the attacker page asks for a double-click and, between the two clicks, navigates another of the victim's windows to the target; the target loads as a <em>top-level</em> page, so <code>X-Frame-Options</code> and <code>frame-ancestors</code> don't apply and <code>SameSite=Lax</code> cookies are sent. The lesson: framing headers protect framing — they don't protect a sensitive one-click action from being reached by a top-level navigation.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Clickjacking overlays a decoy over an invisible framed target; reverse tabnabbing uses window.opener to redirect the original tab">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Two UI-redressing tricks</text>
+
+  <text x="150" y="44" text-anchor="middle" font-weight="700" fill="var(--muted)" font-size="11">CLICKJACKING</text>
+  <g>
+    <rect x="40" y="56" width="220" height="110" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="150" y="74" text-anchor="middle" font-size="10.5" fill="var(--muted)">attacker page (visible decoy)</text>
+    <rect x="70" y="86" width="160" height="30" rx="4" fill="var(--accent)" opacity="0.12" stroke="var(--accent)" opacity="0.6"/>
+    <text x="150" y="105" text-anchor="middle" font-size="10.5">"Win a prize — click!"</text>
+    <rect x="70" y="86" width="160" height="30" rx="4" fill="none" stroke="var(--bad)" stroke-dasharray="4 3"/>
+    <text x="150" y="135" text-anchor="middle" font-size="9.5" fill="var(--bad)">hidden iframe: real "Delete account"</text>
+    <text x="150" y="150" text-anchor="middle" font-size="9.5" fill="var(--muted)">opacity 0, positioned under the lure</text>
+  </g>
+  <text x="150" y="184" text-anchor="middle" font-size="10" fill="var(--muted)">click lands on the authentic page →</text>
+  <text x="150" y="198" text-anchor="middle" font-size="10" fill="var(--muted)">CSRF token is present, so it's bypassed</text>
+
+  <text x="470" y="44" text-anchor="middle" font-weight="700" fill="var(--muted)" font-size="11">REVERSE TABNABBING</text>
+  <g>
+    <rect x="360" y="56" width="100" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="410" y="80" text-anchor="middle" font-size="10">original tab</text>
+    <text x="410" y="95" text-anchor="middle" font-size="9.5" fill="var(--muted)">the real app</text>
+    <text x="468" y="88" text-anchor="middle" fill="var(--muted)">→</text>
+    <rect x="480" y="56" width="120" height="56" rx="6" fill="var(--accent)" opacity="0.10" stroke="var(--accent)" opacity="0.6"/>
+    <text x="540" y="76" text-anchor="middle" font-size="10">new tab (target=_blank)</text>
+    <text x="540" y="92" text-anchor="middle" font-size="9" fill="var(--muted)">window.opener.location=</text>
+    <text x="540" y="104" text-anchor="middle" font-size="9" fill="var(--muted)">"https://attacker"</text>
+  </g>
+  <path d="M520 118 C 480 150, 440 150, 410 120" fill="none" stroke="var(--bad)" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="465" y="162" text-anchor="middle" font-size="9.5" fill="var(--bad)">opener redirects the original tab</text>
+  <g>
+    <rect x="360" y="176" width="100" height="40" rx="6" fill="none" stroke="var(--bad)" opacity="0.7"/>
+    <text x="410" y="194" text-anchor="middle" font-size="10" fill="var(--bad)">phishing clone</text>
+    <text x="410" y="208" text-anchor="middle" font-size="9" fill="var(--muted)">victim re-enters creds</text>
+  </g>
+
+  <rect x="40" y="236" width="560" height="44" rx="6" fill="var(--rule)" opacity="0.16" stroke="var(--rule)"/>
+  <text x="320" y="256" text-anchor="middle" fill="var(--muted)" font-size="11">Fixes: frame-ancestors / X-Frame-Options stop framing · rel="noopener noreferrer" severs window.opener.</text>
+  <text x="320" y="272" text-anchor="middle" fill="var(--muted)" font-size="11">But DoubleClickjacking reaches a one-click action top-level, where framing headers don't apply.</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — frame Juice Shop and hijack the opener</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Run Juice Shop in WSL (as in 11.1) so <code>http://localhost:3000</code> is live, then build the PoC pages as local files and open them in your browser. Use <code>curl.exe</code> from Windows to read the framing headers. Burp Clickbandit (in Burp's browser) records a real clickjacking PoC if you want a polished artifact.</p></div>
+
+<ol class="steps">
+  <li><b>Read the framing headers</b>
+<pre><code><span class="c"># look for the two headers that stop framing</span>
+curl.exe -I http://localhost:3000 | Select-String "X-Frame-Options","Content-Security-Policy"</code></pre>
+<p class="explain">If neither <code>X-Frame-Options</code> nor a CSP <code>frame-ancestors</code> directive is present, the page can be framed — the first and strongest signal. Check a <em>sensitive</em> page's headers too, not just the home page; protection is often applied unevenly.</p></li>
+
+  <li><b>Try to frame the target</b>
+<pre><code><span class="c"># a minimal framing test page (served from WSL or opened as a local file)</span>
+printf '%s' '&lt;h1&gt;totally safe page&lt;/h1&gt;&lt;iframe src="http://localhost:3000" width="800" height="600"&gt;&lt;/iframe&gt;' &gt; ~/clnt/cj.html</code></pre>
+<p class="explain">Open <code>cj.html</code>. If Juice Shop renders inside the frame, it's frameable — WSTG's core test: "if the page loads into a frame, it's vulnerable." A page that refuses to load (blank frame + a console framing error) is protected.</p></li>
+
+  <li><b>Overlay a decoy and neutralise frame-busting</b>
+<pre><code><span class="c"># iframe made invisible and sandboxed; a visible lure sits on top</span>
+&lt;style&gt;iframe{opacity:0.0001;position:absolute;top:0;left:0;width:800px;height:600px;z-index:2}
+button{position:absolute;top:120px;left:60px;z-index:1}&lt;/style&gt;
+&lt;button&gt;Claim your reward&lt;/button&gt;
+&lt;iframe src="http://localhost:3000/#/..." sandbox="allow-forms allow-same-origin"&gt;&lt;/iframe&gt;</code></pre>
+<p class="explain">The <code>sandbox</code> attribute disables the frame's JavaScript by default, killing any frame-busting script, while <code>allow-forms allow-same-origin</code> keeps the real action working. Position the invisible iframe so the real sensitive button sits exactly under your lure — a click on "Claim" lands on the authentic control.</p></li>
+
+  <li><b>Record a polished PoC (optional)</b>
+<pre><code><span class="c"># in Burp's browser: Burp → Clickbandit → paste the target URL → click through</span>
+Burp Suite → Tools → Clickbandit</code></pre>
+<p class="explain">Clickbandit records your clicks on the live target and generates a ready-made clickjacking PoC HTML — a clean artifact to attach to the finding instead of hand-aligning overlays.</p></li>
+
+  <li><b>Prove reverse tabnabbing</b>
+<pre><code><span class="c"># the page an attacker-controlled link points to</span>
+printf '%s' '&lt;script&gt;if(window.opener)window.opener.location="http://localhost:9001/phish"&lt;/script&gt;You win!' &gt; ~/clnt/tab.html
+<span class="c"># the vulnerable link (needs rel="opener" or window.open in a modern browser)</span>
+&lt;a href="http://localhost:8080/tab.html" target="_blank" rel="opener"&gt;Open offer&lt;/a&gt;</code></pre>
+<p class="explain">Clicking the link opens <code>tab.html</code> in a new tab; its script uses <code>window.opener</code> to navigate your <em>original</em> tab to the phishing URL. Modern browsers imply <code>noopener</code> for a plain <code>target="_blank"</code>, so you test with <code>rel="opener"</code> or a <code>window.open()</code> call — the presence of either without <code>noopener</code> is the bug.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You confirmed framing (headers missing, target renders in your frame), neutralised any frame-buster, lined up a real action under a decoy, and showed the opener redirecting the original tab. Write each up with the PoC HTML and a screenshot/recording. If every sensitive page had set <code>frame-ancestors 'none'</code> and every new-tab link carried <code>noopener</code> — and one-click actions had a confirmation step — you'd record "framing and opener controls present — not vulnerable."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the PoC / command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='&lt;iframe src="http://localhost:3000" width="800" height="600"&gt;&lt;/iframe&gt;'>
+    <p class="task-text"><b>1.</b> Write the minimal HTML that tests whether the target can be framed.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"<iframe|iframe", "ok":"Uses an iframe", "miss":"Frame the page with an <iframe>"},
+        {"re":"src=", "ok":"Points the frame at the target", "miss":"Set the iframe src to the target URL"},
+        {"re":"localhost:3000|https?://", "ok":"Targets the app", "miss":"Point src at the target application"} ]
+    </script>
+    <p class="model-note">If it renders, there's no <code>frame-ancestors</code>/<code>X-Frame-Options</code>; a <code>sandbox</code> attribute then disables any frame-busting JS.</p>
+  </div>
+  <div class="task" data-model='curl.exe -I http://localhost:3000 | Select-String "X-Frame-Options","Content-Security-Policy"'>
+    <p class="task-text"><b>2.</b> Write a command that reads the response headers and shows the framing-protection headers.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-I|--head|-D", "ok":"Shows headers", "miss":"Use -I to show response headers"},
+        {"re":"X-Frame-Options|Content-Security-Policy|frame-ancestors", "ok":"Looks for framing headers", "miss":"Search for X-Frame-Options / frame-ancestors"} ]
+    </script>
+    <p class="model-note">Check a sensitive page's headers too — protection is often applied only to some routes.</p>
+  </div>
+  <div class="task" data-model='&lt;script&gt;window.opener.location="https://attacker.example/phish"&lt;/script&gt;'>
+    <p class="task-text"><b>3.</b> Write the payload a reverse-tabnabbing link's target page runs to redirect the original tab.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"window\\.opener", "ok":"Uses the opener reference", "miss":"Reach the original tab via window.opener"},
+        {"re":"location", "ok":"Navigates the original tab", "miss":"Set window.opener.location"},
+        {"re":"attacker|evil|phish|https?://", "ok":"Redirects to a phishing page", "miss":"Point it at an attacker-controlled page"} ]
+    </script>
+    <p class="model-note">Only works if the opening link used <code>rel="opener"</code>/<code>window.open</code> (or an old browser) — missing <code>noopener</code> is the flaw.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is the single clearest test that a page is vulnerable to clickjacking?</p>
+    <ol class="q-options">
+      <li>The page uses HTTP instead of HTTPS</li>
+      <li>The page successfully loads inside an <code>&lt;iframe&gt;</code> on a site you control</li>
+      <li>The page sets a session cookie without <code>Secure</code></li>
+      <li>The page has more than one submit button</li>
+    </ol>
+    <div class="q-explain">WSTG's core test: if the target loads into a frame, it's frameable — the precondition for overlaying a decoy and hijacking clicks.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Why can clickjacking bypass a CSRF token?</p>
+    <ol class="q-options">
+      <li>Because the iframe strips the token from the request</li>
+      <li>Because tokens are only checked on GET requests</li>
+      <li>Because the browser regenerates the token for framed pages</li>
+      <li>Because the click lands on the authentic page, which already has its own valid token</li>
+    </ol>
+    <div class="q-explain">The action originates from the real target page inside the frame, so its genuine CSRF token is present — the defence the token provides against cross-site forgery doesn't apply.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. A page uses a JavaScript frame-buster (<code>if(top!=self)…</code>). Does that protect it?</p>
+    <ol class="q-options">
+      <li>No — the <code>sandbox</code> attribute disables the frame's JavaScript, killing the buster</li>
+      <li>Yes — frame-busting is the strongest clickjacking defence available</li>
+      <li>Yes — but only against reverse tabnabbing</li>
+      <li>No — because frame-busting also disables the CSP</li>
+    </ol>
+    <div class="q-explain">A sandboxed iframe disables JavaScript by default, so the frame-buster never runs; the real defences are <code>frame-ancestors</code>/<code>X-Frame-Options</code>.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. What makes a <code>target="_blank"</code> link a reverse-tabnabbing risk?</p>
+    <ol class="q-options">
+      <li>It opens the link in the same tab, confusing the user</li>
+      <li>It sends the referrer header to the new page</li>
+      <li>Without <code>rel="noopener"</code>, the opened page can use <code>window.opener</code> to redirect the original tab</li>
+      <li>It always downloads a file instead of navigating</li>
+    </ol>
+    <div class="q-explain">Missing <code>noopener</code> leaves <code>window.opener</code> live, so the new page can navigate the original tab to a phishing clone the user still trusts.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Why doesn't DoubleClickjacking care about <code>X-Frame-Options</code> or <code>frame-ancestors</code>?</p>
+    <ol class="q-options">
+      <li>Because those headers only apply to HTTPS pages</li>
+      <li>Because the target is loaded as a top-level page, not in a frame, so framing headers don't apply</li>
+      <li>Because it only works against mobile browsers</li>
+      <li>Because it disables the headers with JavaScript first</li>
+    </ol>
+    <div class="q-explain">The attack navigates another window to the target top-level between two clicks; framing protections guard framing, not a top-level one-click action.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 6.5)</span> A report lists "missing X-Frame-Options" with no PoC. How do you raise it from a header nag to a real finding?</p>
+    <ol class="q-options">
+      <li>Add the server's version number to the title</li>
+      <li>Re-scan with a second automated tool and average the scores</li>
+      <li>Frame a sensitive one-click action and record a working click hijack (e.g. with Clickbandit)</li>
+      <li>Note that the TLS certificate is also expiring soon</li>
+    </ol>
+    <div class="q-explain">Impact comes from hijacking a real, sensitive action — a recorded PoC against a state-changing control, not merely the absent header.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 11.4)</span> Which header is the modern, preferred way to stop framing, replacing the older one?</p>
+    <ol class="q-options">
+      <li><code>Content-Security-Policy: frame-ancestors</code></li>
+      <li><code>Access-Control-Allow-Origin</code></li>
+      <li><code>Strict-Transport-Security</code></li>
+      <li><code>X-Content-Type-Options</code></li>
+    </ol>
+    <div class="q-explain"><code>frame-ancestors</code> in the CSP is the modern framing control; <code>X-Frame-Options</code> is the legacy header it supersedes. ACAO is CORS, unrelated to framing.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is clickjacking, and why is a CSRF token no defence against it?</p>
+  <p class="ivsay">"Clickjacking is UI redressing: the attacker frames the real application invisibly and overlays a decoy, so the victim's click lands on a genuine, sensitive control they can't see. A CSRF token doesn't help because the action happens on the authentic page inside the frame — the token is present and valid, so the request isn't forged in the sense CSRF defends against. That's why the fix is framing control — <code>frame-ancestors</code> or <code>X-Frame-Options</code> — not tokens."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an application for clickjacking?</p>
+  <p class="ivsay">"I check the framing headers on sensitive pages — <code>frame-ancestors</code> and the legacy <code>X-Frame-Options</code> — then try to frame the page in a plain iframe. If it renders, I build a PoC: overlay a decoy over the invisible frame, and if there's a JavaScript frame-buster I neutralise it with the <code>sandbox</code> attribute, keeping <code>allow-forms allow-same-origin</code> so the action still fires. I line a real sensitive control under the lure and record a working click hijack with Clickbandit. I also consider DoubleClickjacking for one-click actions, since framing headers don't cover a top-level navigation."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The home page frames cleanly. Is that a high-severity clickjacking finding?</p>
+  <p class="ivsay">"Not on its own. Framing is the precondition, but impact needs a sensitive action I can trick the victim into — a state change, a payment, a permission grant — reachable in one click on a framed page. If the only framable pages are read-only, it's low. I also watch for false protection: a JS frame-buster that <code>sandbox</code> defeats isn't real protection, so I don't accept it. I rate the finding on the worst action I can actually hijack, and I note whether a confirmation step would still block a DoubleClickjacking variant."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are clickjacking and reverse tabnabbing fixed?</p>
+  <p class="ivsay">"Clickjacking: set <code>Content-Security-Policy: frame-ancestors 'none'</code> (or <code>'self'</code>) on every page, keep <code>X-Frame-Options</code> for older clients, and don't rely on JavaScript frame-busting because <code>sandbox</code> defeats it. For one-click sensitive actions, add a confirmation step so a DoubleClickjacking top-level navigation can't complete them. Reverse tabnabbing: put <code>rel=\"noopener noreferrer\"</code> on every <code>target=\"_blank\"</code> link and pass <code>noopener</code> to <code>window.open</code>, which severs <code>window.opener</code> so the opened page can't touch the original tab."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A social app lets users add a profile link that opens in a new tab. What do you test?</p>
+  <p class="ivsay">"Reverse tabnabbing, because the <code>href</code> is user-controlled. I check whether the generated link carries <code>rel=\"noopener noreferrer\"</code>; if it's missing — or if it uses <code>rel=\"opener\"</code> or a <code>window.open</code> — I set my profile link to a page that runs <code>window.opener.location = 'https://attacker/phish'</code> and confirm a visitor's original tab navigates to my clone. In a modern browser a plain <code>target=\"_blank\"</code> is implicitly <code>noopener</code>, so I note which pattern the app uses. Then I rate it as a phishing primitive and recommend <code>noopener</code> on all user-controlled new-tab links."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#clientside">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Frame a sensitive Juice Shop action, build the decoy overlay (or record one with Clickbandit), and paste the PoC HTML. We'll decide whether the action is sensitive enough to rate it High, and talk through where DoubleClickjacking would still bite even with the headers set.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/15-Client-side/08-Clickjacking/">WSTG 15.8 — Clickjacking</a> and <a href="https://wstg.owasp.org/latest/15-Client-side/13-Reverse_Tabnabbing/">15.13 — Reverse Tabnabbing</a>. ~12 minutes. The 15.8 "Sandbox Attribute" and "Clickjacking Without Frames" sections are the parts that separate a header check from a real exploit.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/clickjacking/lab-basic-csrf-protected">Basic clickjacking with CSRF token protection</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/clickjacking/lab-prefilled-form-input">Clickjacking with form input data prefilled from a URL parameter</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">No dedicated TryHackMe room maps cleanly here; practise the overlay technique on the PortSwigger labs (free Academy account) and against your local Juice Shop.</p>
+</div>
+
+<div class="next">
+  <a href="0004-cross-origin-resource-sharing.html">← 11.4 · Cross-origin resource sharing (CORS)</a>
+  <a href="0006-websockets-web-messaging-server-sent-events.html">Next: 11.6 · WebSockets, web messaging &amp; server-sent events →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 5 · Authorization — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/05-authorization/index.html">Ch 5 · Authorization</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 5 · Authorization · WSTG-ATHZ-01 → 05</p>
+<h1>Authorization — cheat sheet</h1>
+<p class="subtitle">All four lessons on one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The authorization-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>can I reach a file, record, function or account the app never authorised me to touch?</b></p>
+<pre><code><span class="c"># 1. Traversal / file include: enumerate file params, then climb the encoding ladder</span>
+curl.exe -s "http://localhost:3000/ftp/package.json.bak%2500.md"      <span class="c"># poison null byte beats the .md whitelist</span>
+curl.exe -s "http://host/page?file=%2e%2e%2f%2e%2e%2fetc%2fpasswd"    <span class="c"># ../ blocked? URL-encode; then %25.. double-encode; then ....//</span>
+
+<span class="c"># 2. Bypass authz: two sessions, replay one as the other (horizontal / vertical)</span>
+curl.exe -s http://localhost:3000/api/Users -H "Authorization: Bearer CUSTOMER"   <span class="c"># admin-only list as a plain user?</span>
+curl.exe -s http://localhost:3000/admin -H "X-Forwarded-For: 127.0.0.1"           <span class="c"># "localhost only" admin bypass</span>
+
+<span class="c"># 3. IDOR: change the id to one you KNOW is another user's, then show scale</span>
+curl.exe -s http://localhost:3000/rest/basket/1 -H "Authorization: Bearer YOU"    <span class="c"># not your basket</span>
+ffuf -w ids.txt -u "http://localhost:3000/rest/track-order/FUZZ" -H "Authorization: Bearer YOU" -mc 200 -ac
+
+<span class="c"># 4. OAuth: identify the grant, then tamper redirect_uri / drop state / downgrade PKCE</span>
+<span class="c"># /authorize?response_type=code&redirect_uri=https://attacker.test/cb&state=...  -> does the code reach you?</span>
+curl.exe -s -X POST https://as/oauth/token --data "{grant_type:authorization_code,code:STOLEN,redirect_uri:https://attacker.test/cb}"</code></pre>
+<p class="muted"><b>Golden discipline:</b> a file that returns <code>200</code>, an id that comes back, an admin page that renders, or a <code>redirect_uri</code> the server accepts is <em>nothing</em> until you confirm it — out-of-root file contents, another user's real data, a privileged action that runs, a stolen code exchanged for the victim's token.</p>
+
+<h2><span class="num">02</span>The four lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/05-authorization/0001-directory-traversal-file-include.html">5.1</a><br><span class="muted" style="font-weight:400;">ATHZ-01</span></td>
+      <td>Directory traversal &amp; file include</td>
+      <td>Find file params (<code>?file=</code>, <code>?page=</code>, <code>?template=</code>, cookies, upload names). OS-correct canary: <code>/etc/passwd</code> vs <code>win.ini</code>. Encoding ladder: <code>%2e%2e%2f</code> → double <code>%252e</code> → <code>....//</code> → absolute path → null byte <code>%00</code> (kills appended ext). LFI/RFI = read becomes execute. <b>A <code>200</code> isn't the finding — out-of-root contents are.</b></td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/05-authorization/0002-bypassing-authz-privilege-escalation.html">5.2</a><br><span class="muted" style="font-weight:400;">ATHZ-02/03</span></td>
+      <td>Bypassing authz &amp; privilege escalation</td>
+      <td>Three crossings: unauthenticated (forced browse), horizontal (peer's data), vertical (higher role's function). Two sessions, replay one as the other — Burp <b>Autorize</b>/<b>AuthMatrix</b>. Tamper privilege data: <code>groupID</code>, hidden <code>profile=SysGuest→SysAdmin</code>, <code>role</code>/<code>isAdmin</code>. Header bypass: <code>X-Original-URL: /admin</code>, <code>X-Forwarded-For: 127.0.0.1</code>. <b>GUI hiding ≠ enforcement.</b></td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/05-authorization/0003-insecure-direct-object-references.html">5.3</a><br><span class="muted" style="font-weight:400;">ATHZ-04</span></td>
+      <td>Insecure direct object references</td>
+      <td>Four shapes: record (<code>?invoice=12345</code>), operation (<code>changepassword?user=</code>), file (pairs w/ 5.1), functionality (<code>menuitem=</code>), + AI tool-call. <b>Two users</b> → use an id you KNOW is the other's. Enumerate the range (<code>ffuf -ac</code>) for scale. GUIDs still vuln if they leak. <b>Confirm the data is really the victim's, from their side.</b></td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/05-authorization/0004-oauth-weaknesses.html">5.4</a><br><span class="muted" style="font-weight:400;">ATHZ-05 / 05.1 / 05.2</span></td>
+      <td>OAuth weaknesses</td>
+      <td>4 roles: owner · client (public/confidential) · AS · resource server. Grant from <code>response_type</code>/<code>grant_type</code>: <code>code</code>+PKCE good; <code>token</code>=Implicit, <code>password</code>=ROPC = deprecated. AS attacks: loose <code>redirect_uri</code>, missing <code>state</code> (login CSRF), PKCE downgrade, token in URL/Referer. Client: exposed secret, token storage. <b><code>code_verifier</code> never in a URL; <code>code_challenge</code> is fine.</b></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every vuln</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every test, in every chapter</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>What resource/action are you trying to reach that shouldn't be yours?</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>File params &amp; upload names; protected routes &amp; admin panels; any id/username/key; the <code>/authorize</code> &amp; <code>/token</code> endpoints and social-login buttons.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>OS-correct traversal canary · forced-browse logged out · grab a baseline object id · identify the OAuth grant. Register a <em>second</em> user.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Climb the encoding ladder; replay across identities &amp; tamper role/group/profile/headers; substitute a known-other id across all four shapes; tamper <code>redirect_uri</code>/<code>state</code>/PKCE.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Out-of-root file contents · privileged action runs / victim's data returns · stolen code exchanged for the victim's token. Capture both requests &amp; responses.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Soft-404/WAF reflection; wrong-OS path; GUI-only hiding; opaque server-mapped key; <code>200</code> wrapping "denied"; legit OIDC <code>id_token</code>; <code>code_challenge</code> in URL (expected); prompt-level AI refusal ≠ server enforcement.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>Full ladder fails on every file vector; every crossing refused server-side; every id returns your own data or <code>403</code>; OAuth = Code+PKCE, exact <code>redirect_uri</code>, verified <code>state</code>, no downgrade, no URL leak.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Arbitrary file read → creds/source → RCE; broken access control → mass data exposure &amp; low-user-to-admin; IDOR → every user's records at scale; OAuth → password-less account takeover.</div></div>
+</div>
+
+<h2><span class="num">04</span>The bypass ladders <span class="muted" style="font-weight:400;font-size:.8em;">— when the obvious payload is blocked</span></h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>Traversal</b></td><td><code>%2e%2e%2f</code> · <code>%252e%252e%252f</code> · <code>....//</code> · absolute <code>/etc/passwd</code> · <code>%00</code></td></tr>
+    <tr><td><b>Path at edge</b></td><td><code>X-Original-URL: /admin</code> · <code>X-Rewrite-URL: /admin</code></td></tr>
+    <tr><td><b>IP-gated admin</b></td><td><code>X-Forwarded-For: 127.0.0.1</code> · <code>X-Custom-IP-Authorization: 127.0.0.1</code> · <code>127.0.0.4:80</code></td></tr>
+    <tr><td><b>Privilege data</b></td><td><code>role=admin</code> · <code>isAdmin=true</code> · <code>profile=SysAdmin</code> · swap <code>groupID</code>/<code>orderID</code></td></tr>
+    <tr><td><b>redirect_uri</b></td><td>host swap · append path · <code>cb.attacker.test</code> · <code>@</code>/<code>#</code>/<code>?</code> tricks · open redirect on allowed host</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical command</th></tr></thead>
+  <tbody>
+    <tr><td>curl.exe</td><td>raw read / replay / tamper headers</td><td><code>curl.exe -s URL -H "Authorization: Bearer …"</code></td></tr>
+    <tr><td>ffuf</td><td>fuzz traversal payloads / enumerate id range</td><td><code>ffuf -w ids.txt -u "…/FUZZ" -mc 200 -ac</code></td></tr>
+    <tr><td>Burp Repeater</td><td>flick an id / tamper <code>redirect_uri</code>, <code>state</code></td><td>send request, edit one value, resend</td></tr>
+    <tr><td>Burp Autorize</td><td>replay every request across identities</td><td>extension — set low-priv token, compare to baseline</td></tr>
+    <tr><td>Burp AuthMatrix</td><td>role × endpoint access-control matrix</td><td>extension — define roles, run the grid</td></tr>
+    <tr><td>arjun</td><td>discover hidden params (role/group keys)</td><td><code>arjun -u URL -m JSON</code></td></tr>
+    <tr><td>ZAP</td><td>forced browse + access-control add-on</td><td>Forced Browse + Access Control Testing add-on</td></tr>
+    <tr><td>PayloadsAllTheThings</td><td>ready traversal / LFI encodings</td><td>Directory Traversal &amp; File Inclusion lists</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>Authentication ≠ authorization</b> — knowing who you are is not a check that the resource is yours; that check must run server-side on every request (5.2).</li>
+  <li><b>If the first payload fails, change the encoding</b> — one filter pass rarely catches URL-, double-encoding, <code>....//</code>, absolute paths or a null byte (5.1).</li>
+  <li><b>Match the OS before the payload</b> — <code>/etc/passwd</code> on Linux, <code>win.ini</code> on Windows; there's no point asking IIS for a UNIX path (5.1).</li>
+  <li><b>Two accounts, always</b> — a known second-user id turns IDOR guessing into clean proof that the object isn't yours (5.3).</li>
+  <li><b>A <code>200</code> proves nothing</b> — confirm out-of-root contents, the victim's real data, the action running, or the stolen code exchanged (5.1–5.4).</li>
+  <li><b>GUI hiding isn't enforcement</b> — if the endpoint serves the data when the button is gone, the control is broken (5.2).</li>
+  <li><b>Show the scale</b> — one IDOR is a bug; an enumerated id range exposing every record is the impact line the report needs (5.3).</li>
+  <li><b>OAuth: exact <code>redirect_uri</code> + verified <code>state</code> + PKCE</b> — a loose redirect steals the code, a missing state grafts a login, and the <code>code_verifier</code> must never ride in a URL (5.4).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/05-authorization/0004-oauth-weaknesses.html">← 5.4 · OAuth weaknesses</a>
+  <span class="muted">Chapter 5 complete · Next: Chapter 6 · Session Management</span>
+</div>
+
+</main>
+</body>
+</html>

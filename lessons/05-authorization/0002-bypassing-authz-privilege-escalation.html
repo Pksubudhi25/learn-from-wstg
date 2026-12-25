@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.2 · WSTG-ATHZ-02/03 · Bypassing authorization &amp; privilege escalation</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 5 · Authorization</a>
+  <span>›</span><span>Lesson 5.2</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 5 · Authorization · Lesson 5.2 · WSTG-ATHZ-02 + 03</p>
+<h1>Bypassing authorization &amp; privilege escalation</h1>
+<p class="subtitle">Two users, two tabs, one question: can the weaker session do what only the stronger one should?</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> test for unauthenticated, horizontal and vertical access, and escalate privilege by tampering roles, groups and trusted headers</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/09-Authorization/02-Bypassing_Authorization_Schema/">WSTG 9.2</a> + <a href="https://wstg.owasp.org/latest/09-Authorization/03-Privilege_Escalation/">9.3</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> broken access control is the number-one web risk and a scanner barely touches it — it takes a human with two accounts and a proxy. A low-privilege user reaching an admin function, or one customer reading another's data, is a high-severity finding that lands in almost every engagement.
+  <strong>Interviews:</strong> "what's the difference between horizontal and vertical escalation, and how do you test each?" is a near-certain question. The two-session replay method is the answer they want to hear.
+  <strong>OSCP / engagements:</strong> forced-browsing a hidden admin panel, or flipping a <code>role</code> the server trusts, is often the whole box — access control is where the quiet wins live.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (5.1 &amp; Chapter 3)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 5.1 you reached a file you weren't authorised to read. Here the "object" is a <em>function or record</em> instead of a file — what's the shared root cause?</li>
+    <li>In 3.1 you saw an app trust a <code>role</code> field in a signup request. What tells you a role/privilege is carried as <em>tamperable data</em> rather than enforced server-side?</li>
+    <li>Why do you need <em>two</em> accounts (and sometimes two roles) to test access control properly?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The app checks who you are but not whether you're allowed the specific resource/action — a missing authorization check. 2. A cookie or field like <code>role=admin</code>, <code>isAdmin=true</code>, a hidden <code>profile=SysGuest</code>, or a <code>groupID</code> in the request — anything client-visible is a prompt to change it. 3. To prove a <em>crossing</em>: user A reaching user B's data (horizontal), or a low role reaching a high one's functions (vertical). One account can only guess object names; two let you confirm the boundary is broken.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: authentication is not authorization</h2>
+<p>Logging in proves <em>who</em> you are. Authorization decides <em>what</em> you may do — and that check has to happen on the server, on every request, for every resource. This lesson tests where it doesn't. Three crossings matter. <strong>Unauthenticated access</strong>: a protected page or API that answers an anonymous request (forced browsing). <strong>Horizontal</strong>: a user reaching another user's data or functions <em>at the same privilege level</em> — you to another customer's order. <strong>Vertical</strong>: a lower role reaching a higher role's functions — a customer calling <code>deleteEvent</code> that only an administrator should. <span class="muted">Privilege escalation (9.3) is the act of making one of those crossings stick: tampering a role, a group ID, a hidden profile field, or a trusted header until the app grants power it shouldn't.</span> The method is almost always the same — hold two sessions, replay one's request as the other, and see if the response betrays the boundary.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom for every protected function.</p>
+<div class="method">
+  <div class="mhead">Bypass authorization &amp; escalate privilege — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Assess whether unauthenticated, horizontal or vertical access is possible: can a user reach resources or perform actions beyond their assigned permissions, by request alone or by manipulating a role, group, profile value or trusted header.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Every protected URL, API route and privileged function — admin panels (<code>/admin</code>, <code>/#/administration</code>), user-management, anything that creates, reads or deletes records. Watch for privilege carried as data: a <code>groupID</code> / <code>orderID</code> in the body, a hidden <code>profile=SysGuest</code> field, a <code>role</code> cookie, or an admin page gated only in the UI. Also non-standard headers the back end may trust: <code>X-Original-URL</code>, <code>X-Rewrite-URL</code>, and client-IP headers like <code>X-Forwarded-For</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Forced browsing: request a known protected resource with <em>no</em> session, straight from the address bar or <code>curl</code>. If it answers, the control is missing outright. In parallel, register two same-role users and keep both sessions live in your proxy — that's the rig for every horizontal and vertical test that follows.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Replay user A's request under user B's session (horizontal), and a low role's session against a high-role function (vertical) — Burp <em>Autorize</em> or <em>AuthMatrix</em> automates the swap. Tamper privilege data: change <code>groupID</code>/<code>orderID</code>, flip a hidden <code>profile</code> to <code>SysAdmin</code>, add a <code>role</code> field, edit a condition value. Try header bypasses for admin gated by path or source IP: <code>X-Original-URL: /admin</code>, <code>X-Forwarded-For: 127.0.0.1</code>, <code>X-Custom-IP-Authorization: 127.0.0.1</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The weaker session must actually <em>perform the privileged action</em> or <em>read the other user's data</em> end-to-end — the admin function runs, the record returns the victim's fields, the deleted event comes back <code>deleted</code>. A page that merely renders without its data, or a <code>role</code> the server ignores, is not a finding. Capture both requests and both responses.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>GUI-only hiding where the API still enforces the check (the button is gone but the endpoint says <code>403</code>); a <code>role</code> or <code>profile</code> field the back end discards; an anonymous <code>200</code> that returns an empty shell, not real data; and throttling or a WAF turning later replays into challenges — re-probe a known-good request mid-run.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>You tested forced browsing, horizontal and vertical replays for every role and function, tampered each piece of client-visible privilege data, and tried the path/IP header bypasses — and every crossing was refused server-side (<code>401</code>/<code>403</code>, no victim data, no elevated action). Then authorization is enforced; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Broken access control means any user can read or change data and run functions that aren't theirs — mass data exposure, fraud, or a low-privilege account seizing admin. It's the OWASP Top 10's number-one risk precisely because the impact is direct and the flaw is everywhere automated tools miss it.</div></div>
+</div>
+
+<h2><span class="num">03</span>Horizontal vs vertical, and the bypass tricks</h2>
+<table>
+  <thead><tr><th>Crossing</th><th>The question</th><th>How you test it</th></tr></thead>
+  <tbody>
+    <tr><td><b>Unauthenticated</b></td><td>Does a protected resource answer with no session?</td><td>Forced browsing — request <code>/admin</code>, an API route, or a deep page logged out.</td></tr>
+    <tr><td><b>Horizontal</b></td><td>Can A reach B's data at the same role?</td><td>Two same-role users; replay A's request under B's session / swap the identity parameter.</td></tr>
+    <tr><td><b>Vertical</b></td><td>Can a low role run a high role's function?</td><td>Two roles; replay a customer session against an admin function (<code>deleteEvent</code>, <code>addUser</code>).</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead><tr><th>Privilege carried as…</th><th>Tamper it</th></tr></thead>
+  <tbody>
+    <tr><td>Group / object in the body</td><td><code>groupID=grp001&amp;orderID=0001</code> → someone else's</td></tr>
+    <tr><td>Hidden profile field</td><td><code>profile=SysGuest</code> → <code>profile=SysAdmin</code></td></tr>
+    <tr><td>Role cookie / JSON key</td><td><code>role=customer</code> → <code>role=admin</code>, <code>isAdmin=true</code></td></tr>
+    <tr><td>Path blocked at the edge</td><td><code>X-Original-URL: /admin</code>, <code>X-Rewrite-URL: /admin</code></td></tr>
+    <tr><td>Admin gated by source IP</td><td><code>X-Forwarded-For: 127.0.0.1</code>, <code>X-Custom-IP-Authorization: 127.0.0.1</code></td></tr>
+  </tbody>
+</table>
+<p class="muted">The local-IP header trick is the classic "admin only from localhost" bypass: the app reads a client-supplied header as the source IP, so you simply assert <code>127.0.0.1</code> and walk in. Add a port (<code>127.0.0.4:80</code>) to dodge some edge filters.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Horizontal escalation moves sideways to a peer's data; vertical escalation moves up to a higher role's functions">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Two axes of broken access control</text>
+
+  <!-- vertical axis -->
+  <g>
+    <rect x="250" y="40" width="150" height="34" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="325" y="62" text-anchor="middle" font-weight="700">Administrator</text>
+  </g>
+  <g>
+    <rect x="250" y="108" width="150" height="34" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="325" y="130" text-anchor="middle" font-weight="700">Manager</text>
+  </g>
+  <g>
+    <rect x="250" y="176" width="150" height="34" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="325" y="198" text-anchor="middle" font-weight="700">Customer A &nbsp;(you)</text>
+  </g>
+
+  <!-- vertical arrow -->
+  <path d="M325 176 L325 78" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#ar)"/>
+  <defs><marker id="ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6 z" fill="var(--accent)"/></marker></defs>
+  <text x="345" y="150" fill="var(--accent)" font-size="11">vertical:</text>
+  <text x="345" y="164" fill="var(--muted)" font-size="11">reach a higher role</text>
+
+  <!-- horizontal peer -->
+  <g>
+    <rect x="455" y="176" width="150" height="34" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="530" y="198" text-anchor="middle" font-weight="700">Customer B</text>
+  </g>
+  <path d="M402 193 L453 193" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#ar)"/>
+  <text x="408" y="233" fill="var(--accent)" font-size="11">horizontal: reach a peer's data</text>
+
+  <!-- unauth -->
+  <g>
+    <rect x="40" y="176" width="150" height="34" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+    <text x="115" y="198" text-anchor="middle" font-weight="700">Anonymous</text>
+  </g>
+  <path d="M192 193 L248 193" fill="none" stroke="var(--rule)" stroke-width="1.5" marker-end="url(#ar)"/>
+  <text x="40" y="233" fill="var(--muted)" font-size="11">forced browsing: no session at all</text>
+
+  <rect x="40" y="258" width="565" height="30" rx="6" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="322" y="277" text-anchor="middle" fill="var(--muted)" font-size="11">Every crossing is proven the same way: replay one session's request as another, and read the response.</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — climb out of a customer account on Juice Shop</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Open <code>wsl</code>, start Juice Shop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>). Register one ordinary user and log in to grab a bearer token. <code>curl.exe</code> runs the raw requests; <strong>Burp</strong> (with the <em>Autorize</em> extension) replays them under different identities automatically; <strong>ffuf</strong> brute-forces hidden routes; <strong>arjun</strong> discovers hidden parameters a response might trust. This covers Juice Shop's <em>Admin Section</em> and <em>View Basket</em> access-control challenges.</p></div>
+
+<ol class="steps">
+  <li><b>Forced browsing — knock on the admin door logged out</b>
+<pre><code>curl.exe -s -o NUL -w "%{http_code}\n" http://localhost:3000/rest/admin/application-configuration</code></pre>
+<p class="explain">Beat 3: ask for an admin-flavoured API with no token and read only the status code. If a protected route answers <code>200</code> to an anonymous client, access control is missing outright — the first and cheapest crossing to test.</p></li>
+
+  <li><b>Vertical — hit an admin-only function as a plain user</b>
+<pre><code>curl.exe -s http://localhost:3000/api/Users -H "Authorization: Bearer &lt;customer-token&gt;"</code></pre>
+<p class="explain">The user-management list should be administrator-only. As an ordinary customer, if the full user table comes back, a low role is reaching a high role's data — vertical broken access control. The Angular UI hides the admin page, but the <em>API</em> is the real boundary (beat 6: GUI-only hiding is the red herring).</p></li>
+
+  <li><b>Horizontal — read another customer's basket</b>
+<pre><code>curl.exe -s http://localhost:3000/rest/basket/2 -H "Authorization: Bearer &lt;your-token&gt;"</code></pre>
+<p class="explain">Your own basket might be <code>/rest/basket/6</code>; change the id to another user's (<code>2</code>). If it returns their items, the endpoint never checks the basket belongs to you — a peer-level crossing. Replay this in Burp <em>Autorize</em> to compare your session against a victim's automatically and flag the mismatch.</p></li>
+
+  <li><b>Tamper the privilege — discover and flip a trusted field</b>
+<pre><code>arjun -u http://localhost:3000/api/Users -m JSON</code></pre>
+<p class="explain">Before you can flip a privilege field you have to find it. <code>arjun</code> fuzzes the endpoint for hidden parameters it silently accepts — a <code>role</code>, <code>isAdmin</code> or <code>deluxeToken</code> the UI never sends. Any it uncovers is a candidate to set to <code>admin</code>/<code>true</code> (the mass-assignment pattern from 3.1), then re-login and confirm you actually hold the power.</p></li>
+
+  <li><b>Header bypass — the "localhost only" admin</b>
+<pre><code>curl.exe -s http://localhost:3000/admin -H "X-Forwarded-For: 127.0.0.1" -H "X-Custom-IP-Authorization: 127.0.0.1"</code></pre>
+<p class="explain">When an admin area is gated on "requests from a local IP", the app trusts a client-supplied header for the source address. Asserting <code>127.0.0.1</code> walks straight in — the exact PortSwigger auth-bypass pattern. Also try <code>X-Original-URL: /admin</code> against a path blocked only at the edge. Add a port (<code>127.0.0.4:80</code>) if a WAF filters the bare loopback.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You tested forced browsing, a vertical API call, a horizontal basket swap, hidden-parameter tampering, and header bypasses. Each crossing that returned real data or ran a privileged action is a finding — write it up with both requests and both responses. Had every attempt been refused server-side with no victim data, you'd record "authorization enforced." Coverage across the crossings is what earns that line.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the request</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/api/Users -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>1.</b> As a logged-in <em>customer</em>, request the admin-only user list to test for a vertical bypass.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/api/Users", "ok":"Targets the user-management API", "miss":"Target /api/Users"},
+        {"re":"Authorization|Bearer", "ok":"Sends the customer token", "miss":"Add the Authorization: Bearer header"} ]
+    </script>
+    <p class="model-note">If the full table returns to a non-admin, that's the finding — confirm the account really isn't privileged.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/rest/basket/2 -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>2.</b> Attempt a horizontal crossing: read a <em>different</em> user's basket by changing the basket id.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"basket/\\d", "ok":"Targets a specific basket id", "miss":"Request /rest/basket/<id>"},
+        {"re":"Authorization|Bearer", "ok":"Sends your token", "miss":"Add the Authorization: Bearer header"} ]
+    </script>
+    <p class="model-note">Use an id that isn't yours. Burp Autorize replays this across identities for you.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/admin -H "X-Forwarded-For: 127.0.0.1"'>
+    <p class="task-text"><b>3.</b> Bypass an "admin only from localhost" gate by spoofing the source IP in a trusted header.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"X-Forwarded-For|X-Custom-IP-Authorization|X-Original-URL|X-Real-IP", "ok":"Uses a trusted bypass header", "miss":"Add a header like X-Forwarded-For"},
+        {"re":"127\\.0\\.0\\.1|localhost|::1", "ok":"Asserts a local address", "miss":"Set the value to 127.0.0.1"} ]
+    </script>
+    <p class="model-note">Also try <code>X-Original-URL: /admin</code> for a path blocked only at the edge.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is the difference between horizontal and vertical escalation?</p>
+    <ol class="q-options">
+      <li>Horizontal needs a password; vertical needs a valid session cookie</li>
+      <li>Horizontal reaches a peer's data; vertical reaches a higher role's functions</li>
+      <li>Horizontal only works over HTTP; vertical requires HTTPS</li>
+      <li>Horizontal is a client bug; vertical is always a server bug</li>
+    </ol>
+    <div class="q-explain">Horizontal is same-level — one customer reaching another's order. Vertical is upward — a customer running an administrator function. Both are the same missing-check flaw, in different directions.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Why hold <em>two</em> live sessions when testing access control?</p>
+    <ol class="q-options">
+      <li>To double the request rate and finish the test faster</li>
+      <li>Because one session always expires halfway through a scan</li>
+      <li>So the proxy can load-balance traffic between them</li>
+      <li>To replay one user's request as the other and prove a crossing</li>
+    </ol>
+    <div class="q-explain">The method is replay: swap A's request onto B's session (or a low role onto a high-role function) and see if the boundary holds. Two sessions are the rig that turns a guess into proof.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. The admin button is hidden for your low-privilege user, but the admin <em>API</em> answers your request. Vulnerable?</p>
+    <ol class="q-options">
+      <li>Yes — the real control is the endpoint, and it failed</li>
+      <li>No — hiding the button is a complete access-control measure</li>
+      <li>No — APIs are exempt from authorization requirements</li>
+      <li>Yes, but only if the button reappears after a refresh</li>
+    </ol>
+    <div class="q-explain">GUI-only hiding is a classic red herring the wrong way round: the finding is that authorization is enforced only in the UI. If the endpoint serves the data, the control is broken.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. An admin panel is "only reachable from a local IP." How do you test the gate?</p>
+    <ol class="q-options">
+      <li>Connect physically to the data-centre network</li>
+      <li>Wait for an admin to log in and reuse their cookie</li>
+      <li>Spoof a client-IP header such as <code>X-Forwarded-For: 127.0.0.1</code></li>
+      <li>Change your own machine's IP address to 127.0.0.1</li>
+    </ol>
+    <div class="q-explain">If the app derives "source IP" from a client-supplied header, you simply assert a loopback or RFC1918 address. The same idea covers <code>X-Custom-IP-Authorization</code> and <code>X-Real-IP</code>.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. You replayed a low-role request against an admin function and got <code>200</code>. What confirms the finding?</p>
+    <ol class="q-options">
+      <li>The status code alone — <code>200</code> always means success</li>
+      <li>The privileged action actually ran, or the victim's data came back</li>
+      <li>The response was larger than the login page</li>
+      <li>The server set a new session cookie in the reply</li>
+    </ol>
+    <div class="q-explain">A <code>200</code> can be an empty shell or a soft error. The proof is the effect: the event is deleted, the user is created, the other account's fields are returned — captured end-to-end.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 5.1)</span> How is reading <code>/etc/passwd</code> via <code>../</code> the same kind of flaw as reading another user's order by id?</p>
+    <ol class="q-options">
+      <li>Both require a valid administrator session to work</li>
+      <li>Both only affect applications written in PHP</li>
+      <li>Both are fixed by enabling HTTPS on the endpoint</li>
+      <li>Both reach a resource the app never authorised for you</li>
+    </ol>
+    <div class="q-explain">Traversal and IDOR are two faces of broken access control — the object is a file in one case and a record in the other, but the missing check is identical: no verification that the requested resource is yours to see.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 3.1)</span> You find a hidden <code>profile=SysGuest</code> field in a response. What's the escalation move?</p>
+    <ol class="q-options">
+      <li>Resend the request with <code>profile=SysAdmin</code> and check for admin power</li>
+      <li>Report the hidden field itself as a critical vulnerability</li>
+      <li>Delete the field so the server assigns a default role</li>
+      <li>Encode the field in base64 to hide it from the WAF</li>
+    </ol>
+    <div class="q-explain">A client-visible privilege value is an invitation to tamper — WSTG's own example flips <code>SysGuest</code> to <code>SysAdmin</code>. The finding is only real if the server honours it and you gain the privilege.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is broken access control, and why is it the top web risk?</p>
+  <p class="ivsay">"It's when an app fails to enforce what an authenticated user is allowed to do — it checks who you are but not whether you may reach a specific resource or action. It tops the Top 10 because it's everywhere and the impact is direct: horizontal crossings expose other users' data, vertical crossings hand a low-privilege account admin power. And automated scanners barely find it, because it takes understanding the app's roles and objects — a human with two accounts, not a signature match."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an application's authorization?</p>
+  <p class="ivsay">"I map every protected function and the role model, then register two users — same role, and different roles. First I forced-browse protected routes logged out. Then I replay user A's requests under user B's session for horizontal, and a low role against high-role functions for vertical, using Burp Autorize to automate the swap. I tamper anything carrying privilege — group and object IDs, hidden profile fields, role cookies — and try header bypasses for path- or IP-gated admin. Every candidate I confirm by making the action actually run before I report it."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">How do you know access control is <em>not</em> broken — when do you stop?</p>
+  <p class="ivsay">"When I've covered the crossings and every one is refused on the server. I stop only after forced browsing, horizontal and vertical replays across each role, tampering of all client-visible privilege data, and the path/IP header bypasses — all returning <code>401</code>/<code>403</code> with no victim data and no elevated action. I'm careful about false negatives too: a hidden UI button isn't enforcement, and throttling can turn later replays into challenges, so I re-probe a known-good request mid-run before I conclude."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should authorization be built so these crossings fail?</p>
+  <p class="ivsay">"Enforce every check server-side on each request, deny by default, and derive identity and role from trusted session state — never from client input, a hidden field or a header. Check ownership of the specific object, not just that the user is logged in: 'does this basket belong to this user?' on every access. Apply least privilege so no role can act above itself, and don't rely on the UI hiding a control. The reason it works is that the decision moves to data the attacker can't forge — the server's own session, not the request."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A low-privilege user can call an admin "delete user" endpoint. What do you do?</p>
+  <p class="ivsay">"I confirm it end-to-end on a throwaway account — call the endpoint as the low user and verify the target is actually deleted, not just a <code>200</code>. Then I check the blast radius: can I delete any user by id (so, anyone), and are other admin functions equally exposed (add user, change role)? That tells me whether it's one broken route or a systemic missing-authorization layer. I capture both requests and responses, rate it high or critical on real impact, and recommend a server-side authorization check on every admin route, not a patch on one."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#idor">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–3 against your Juice Shop and paste the response where you read another user's basket or the full user list — we'll decide horizontal vs vertical, set the severity, and talk through how one broken endpoint usually points to a missing authorization layer across the whole app.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/09-Authorization/02-Bypassing_Authorization_Schema/">WSTG 9.2 — Bypassing Authorization Schema</a> and <a href="https://wstg.owasp.org/latest/09-Authorization/03-Privilege_Escalation/">9.3 — Privilege Escalation</a>. ~12 minutes. The 9.2 "Special Request Header Handling" section (<code>X-Original-URL</code>, the full list of client-IP headers and loopback forms) and 9.3's banking-role table are the parts worth memorising — they're the exact bypasses interviewers probe.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/access-control/lab-user-role-controlled-by-request-parameter">User role controlled by request parameter</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/owaspbrokenaccesscontrol">Broken Access Control</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The PortSwigger lab is the cleanest vertical-escalation-via-parameter case; its "access control" category has a whole ladder (role in profile, admin-functionality, URL-based) worth clearing. The free THM room walks horizontal and vertical crossings hands-on.</p>
+</div>
+
+<div class="next">
+  <a href="0001-directory-traversal-file-include.html">← 5.1 · Directory traversal &amp; file include</a>
+  <a href="0003-insecure-direct-object-references.html">Next: 5.3 · Insecure direct object references →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

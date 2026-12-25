@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.1 · WSTG-CONF-01/02 · Network &amp; platform configuration</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Lesson 2.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · Lesson 2.1 · WSTG-CONF-01 + WSTG-CONF-02</p>
+<h1>Network &amp; platform configuration</h1>
+<p class="subtitle">The code can be flawless and the app still falls — because something it runs on was left at an insecure default.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> review the infrastructure and platform an app runs on for known-vulnerable components, default/sample files, and debug modes left enabled in production</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/01-Network_Infrastructure_Configuration/">WSTG 6.1</a> + <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/02-Application_Platform_Configuration/">6.2</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> misconfiguration is the single most common category in real reports — and it needs no exploit chain. A leftover <code>phpinfo.php</code>, a Werkzeug debug console, a <code>/actuator/env</code> leaking secrets, or a MySQL port open to <code>0.0.0.0/0</code> is a finding you can write up in minutes. This whole chapter is quick, high-value wins.
+  <strong>Interviews:</strong> "The code's been pen-tested and it's clean — what else would you look at?" The answer is this lesson: the platform. Being able to say <em>why a sound app still fails on a bad config</em> marks you as someone who thinks about the whole stack.
+  <strong>OSCP:</strong> default credentials, an exposed admin tool, a debug mode that gives you RCE — configuration review is often the fastest path from "web port open" to "shell".</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (Chapter 1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.7 you profiled the stack — Angular, Node/Express, SQLite. Why was pinning the <em>version</em> of each component the point, not just the name?</li>
+    <li>In 1.2 you fingerprinted <code>nginx/1.24.0</code> from a banner. What was the very next move with that string?</li>
+    <li>Recon told you there's no CDN/WAF/proxy in front of Juice Shop. Why does "what's in front of the app" matter before you start testing config?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. A precise version maps straight to public CVEs — the fastest high-severity win. 2. Search public exploits/CVEs for that exact build (<code>searchsploit</code>). 3. The edge (CDN/WAF/proxy) can mask or transform what the origin does — methods, headers and errors behave differently there, so you compare edge vs origin. Chapter 1 built the map; Chapter 2 starts shooting at it, beginning with the platform everything runs on.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the app is only as secure as the box it runs on</h2>
+<p>Chapter 1 told you <em>what</em> the target is built on. Chapter 2 asks whether every piece of it was <em>deployed</em> safely. This first lesson pairs the two WSTG tests that frame the whole chapter. <strong>Network infrastructure configuration</strong> (6.1) looks outward at the infrastructure — web/app servers, databases, load balancers, and, in modern deployments, cloud network controls and container/orchestration layers. WSTG's framing is blunt: <em>a web application's infrastructure is only as secure as its weakest, most poorly configured element</em> — a single flawed component can compromise the app even when the app's own code is sound. <strong>Application platform configuration</strong> (6.2) looks inward at the platform the app sits on: default and sample files that should have been removed, debug modes and endpoints left enabled, verbose errors, risky logging, and framework/container/serverless settings left at insecure defaults. Both tests share one discipline that runs through this entire chapter: <em>a scanner flag or a permissive-looking setting is a candidate, not a finding — you confirm it with black-box evidence before you report it.</em></p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Review network &amp; platform configuration — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Review every element's configuration across the network and the application platform, and validate that none is vulnerable: no known-vulnerable or default-credentialed components, no sample/default files or debug modes left in production, logging that doesn't itself leak secrets, and cloud/container network isolation that isn't overly permissive.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Infrastructure: open ports and service banners (<code>nmap</code>), security-group / NSG / firewall rules, VPC/subnet layout, the load balancer or CDN vs the origin, Kubernetes <code>NetworkPolicy</code>. Platform: sample paths (<code>/phpinfo.php</code>, <code>/swagger-ui</code>, <code>install.php</code>), debug surfaces (a Django debug page, a Werkzeug console, <code>/actuator/env</code>, <code>.map</code> source maps, GraphQL introspection), HTML comments, and the stack trace on a forced error.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Port-scan the host, then <em>deliberately trigger an error</em> on each component (malformed input, a missing parameter) and request one or two known sample/debug paths. The single fastest tell: does a framework debug page or a leftover sample file come back instead of a generic error or a <code>404</code>?</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Version-scan each exposed component and look up CVEs for that exact build; fuzz a sample/debug wordlist (<code>/swagger.json</code>, <code>/v3/api-docs</code>, <code>/actuator/*</code>, <code>phpinfo.php</code>); try to reach the origin directly, bypassing the CDN. Gray-box: read security-group rules, inspect the image with <code>docker history</code>, read the function's IAM role, and check logs for captured secrets.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Black-box evidence is what carries the finding: the port actually <em>answers</em> (not just <code>filtered</code>), the sample file <em>returns its content</em>, the debug page <em>renders</em>, the secret is <em>visible</em> in a retained image layer. For a cloud/network rule, the exposure has to reproduce — a permissive-looking rule with the port blocked by another control is not a finding yet.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Version banners that look vulnerable but were <em>back-ported</em> patched by the OS vendor (scanner false-positive); a removed/obscured banner that hides a vulnerable build (false-negative); a <code>REST</code>ful <code>PUT</code>/<code>DELETE</code> that a scanner flags but is normal API behaviour; and a permissive rule whose port is actually blocked elsewhere.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "hardened"</b>Every exposed component is patched or patch-tracked, sample and debug content is gone, errors are generic, logging is scoped and secret-free, and a black-box check confirms no unintended network exposure of back-end tiers or admin ports. Then the platform is hardened; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>One misconfigured element compromises the whole application regardless of code quality — a debug console is remote code execution, a leaked secret is a data breach, an open database port is direct data access. These are findings a client can fix cheaply and a scanner alone will half-miss, which is exactly why a human review earns its fee here.</div></div>
+</div>
+
+<h2><span class="num">03</span>Two tests, one stack</h2>
+<table>
+  <thead><tr><th>Test</th><th>Looks at</th><th>Signature findings</th></tr></thead>
+  <tbody>
+    <tr><td><b>6.1 Network infra</b></td><td>Everything around the app: servers, DB, LB/CDN, cloud network, containers</td><td>Known-vulnerable component version; database/admin port open to the internet; origin reachable directly past the CDN; over-permissive security group (<code>0.0.0.0/0</code>); unauthenticated admin tool.</td></tr>
+    <tr><td><b>6.2 App platform</b></td><td>The platform the app sits on, and how it was deployed</td><td>Sample/default files (<code>phpinfo.php</code>, <code>install.php</code>, Swagger left public); debug mode on (Django/Werkzeug/Actuator); verbose stack traces; secrets in logs or image layers; framework left at dev defaults (<code>NODE_ENV=development</code>).</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's recurring warning for 6.2: a framework's <em>debug mode</em> is designed to give a developer maximum visibility — full stack traces, environment dumps, even an in-browser code console. Left on in production it gives an attacker exactly the same thing. The Werkzeug debugger is the sharp example: WSTG says treat any reachable one as a <em>critical</em> finding — remote code execution, not a mere information leak.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 310" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The deployment stack with the configuration check that applies at each layer, and the rule that black-box evidence confirms a finding">
+  <text x="320" y="18" text-anchor="middle" font-weight="700" fill="var(--accent)">Every layer has a config to review — and a black-box tell</text>
+  <g>
+    <rect x="150" y="34" width="250" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="275" y="53" text-anchor="middle" font-weight="700">CDN / WAF / Load balancer</text>
+    <text x="415" y="53" fill="var(--muted)" font-size="11">origin reachable directly?</text>
+  </g>
+  <text x="275" y="76" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="82" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="275" y="101" text-anchor="middle" font-weight="700">Cloud network — SG / NSG / subnet</text>
+    <text x="415" y="101" fill="var(--muted)" font-size="11">port open to 0.0.0.0/0?</text>
+  </g>
+  <text x="275" y="124" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="130" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="275" y="149" text-anchor="middle" font-weight="700">Web / app server</text>
+    <text x="415" y="149" fill="var(--muted)" font-size="11">known-CVE version? sample files?</text>
+  </g>
+  <text x="275" y="172" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="178" width="250" height="30" rx="5" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="275" y="197" text-anchor="middle" font-weight="700">App framework / container</text>
+    <text x="415" y="197" fill="var(--muted)" font-size="11">DEBUG on? secrets in layer?</text>
+  </g>
+  <text x="275" y="220" text-anchor="middle" fill="var(--muted)">↓</text>
+  <g>
+    <rect x="150" y="226" width="250" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="275" y="245" text-anchor="middle" font-weight="700">Database</text>
+    <text x="415" y="245" fill="var(--muted)" font-size="11">default creds? port exposed?</text>
+  </g>
+  <rect x="30" y="274" width="580" height="28" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="292" text-anchor="middle" font-weight="700">Confirm with black-box evidence — a setting that looks bad but the port is blocked is not a finding</text>
+  <text x="70" y="150" text-anchor="middle" font-weight="700" fill="var(--accent)" transform="rotate(-90 70 150)">review every layer</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — review Juice Shop's platform</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Open <code>wsl</code> and start Juice Shop in Docker (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>). <code>nmap</code> runs inside WSL (or from your <code>D:\Cybersecurity tools</code> toolkit); <code>curl.exe</code> needs nothing. Cloud/container network checks (security groups, <code>docker history</code>, IAM roles) need a real cloud/image target, so this hands-on focuses on the app-platform side (6.2) that Juice Shop can actually show — ports, debug errors, and a leftover metrics endpoint.</p></div>
+
+<ol class="steps">
+  <li><b>Enumerate the exposed service and its version</b>
+<pre><code>nmap -sV -p 3000 localhost</code></pre>
+<p class="explain"><code>-sV</code> probes the service to name the software and version behind the port — the 6.1 "known server vulnerabilities" step. You'll see the Node app server; in a real engagement you'd take that exact version to a CVE search, exactly as you did with <code>nginx/1.24.0</code> in lesson 1.2. The version string is the lead; a matching CVE is the finding.</p></li>
+
+  <li><b>List the methods the platform admits</b>
+<pre><code>curl.exe -i -X OPTIONS http://localhost:3000</code></pre>
+<p class="explain"><code>-X OPTIONS</code> asks the server which verbs it supports; read the <code>Allow</code> header and any <code>Access-Control-*</code> headers. It's a one-request snapshot of how permissively the platform is configured — and a lead-in to lesson 2.4, where HTTP methods get a test of their own.</p></li>
+
+  <li><b>Force an error and read what leaks</b>
+<pre><code>curl.exe -i http://localhost:3000/rest/products/search?q[]=test</code></pre>
+<p class="explain">6.2's general test: deliberately send malformed input and see what comes back. A hardened platform returns a generic error; Juice Shop (by design, as a teaching app) leaks a verbose stack trace that names the ORM, the SQL and internal paths. In a client app, a stack trace like this <em>is</em> the finding — "debug/verbose errors enabled in production."</p></li>
+
+  <li><b>Probe for a leftover operational endpoint</b>
+<pre><code>curl.exe -i http://localhost:3000/metrics</code></pre>
+<p class="explain">Juice Shop exposes a Prometheus <code>/metrics</code> endpoint — a real example of an operational/debug surface reachable without auth, the kind of thing 6.2 flags alongside <code>/actuator/*</code> and <code>phpinfo.php</code>. Note it returns data (not a <code>404</code>): that <em>return of content</em> is your black-box confirmation, not just the fact that the path exists.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You enumerated the service and version, listed the methods, forced an error to check for verbose output, and probed for a leftover endpoint. On a hardened target all four come back clean — generic errors, no sample/debug surfaces, nothing exposed — and you'd write "platform configuration reviewed, no issues." On Juice Shop they don't, so you have config findings (verbose errors, exposed <code>/metrics</code>) to document with the request and the leaking response as evidence.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="nmap -sV -p- localhost">
+    <p class="task-text"><b>1.</b> Enumerate open ports <em>and</em> identify the service version behind each, against localhost.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"nmap", "ok":"Uses nmap", "miss":"Use nmap"},
+        {"re":"-sV", "ok":"Service/version detection on", "miss":"Add -sV to fingerprint versions"},
+        {"re":"localhost|127\\.0\\.0\\.1", "ok":"Targets the local host", "miss":"Point it at localhost"} ]
+    </script>
+    <p class="model-note"><code>-p-</code> scans all 65535 ports; drop it to <code>-p 3000</code> if you only want the app port. Feed the version to a CVE search.</p>
+  </div>
+  <div class="task" data-model="curl.exe -i -X OPTIONS http://localhost:3000">
+    <p class="task-text"><b>2.</b> Ask the platform which HTTP methods it supports, and read the response headers.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-X\\s*OPTIONS|OPTIONS", "ok":"Uses the OPTIONS method", "miss":"Send an OPTIONS request"},
+        {"re":"localhost:3000", "ok":"Targets Juice Shop", "miss":"Point it at http://localhost:3000"} ]
+    </script>
+    <p class="model-note"><code>-i</code> includes the response headers so you can read the <code>Allow</code> line.</p>
+  </div>
+  <div class="task" data-model="curl.exe -i http://localhost:3000/metrics">
+    <p class="task-text"><b>3.</b> Probe for a leftover operational/debug endpoint and include headers so you can see whether it returns content or a 404.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/metrics|/actuator|phpinfo", "ok":"Targets an operational/debug path", "miss":"Request a path like /metrics"},
+        {"re":"localhost:3000", "ok":"Targets Juice Shop", "miss":"Point it at http://localhost:3000"} ]
+    </script>
+    <p class="model-note">Returning content (not a 404) is the confirmation — a path that exists but returns nothing isn't a finding.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Why can an application with flawless code still be fully compromised through configuration?</p>
+    <ol class="q-options">
+      <li>Clean code always slows the server down enough to crash it</li>
+      <li>Configuration review is only ever about the TLS cipher list</li>
+      <li>The app is only as secure as the weakest element it runs on</li>
+      <li>Well-written code automatically hardens the web server too</li>
+    </ol>
+    <div class="q-explain">WSTG states it directly: the infrastructure is only as secure as its weakest, most poorly configured element — a single flawed component (web server, DB, network rule) can compromise the app even if the app code is sound.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. You find a reachable Flask/Werkzeug debugger in production. How should you rate it?</p>
+    <ol class="q-options">
+      <li>Low — a debugger only ever prints harmless timing data</li>
+      <li>Critical — the in-browser console is effectively remote code execution</li>
+      <li>Informational — debuggers are expected on every deployment</li>
+      <li>Not reportable — debug tools are out of scope by default</li>
+    </ol>
+    <div class="q-explain">WSTG says to treat a reachable Werkzeug debugger as a critical finding: its in-browser Python console gives code execution, and the "PIN" is often derivable, so it is RCE, not just an information leak.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. A version scanner flags your target's Apache as vulnerable to an old CVE. Why might that be wrong?</p>
+    <ol class="q-options">
+      <li>Apache has never had a single published CVE in its history</li>
+      <li>Scanners are physically unable to read a Server header at all</li>
+      <li>The CVE only applies if the server answers on port 8080</li>
+      <li>OS vendors back-port fixes without bumping the version banner</li>
+    </ol>
+    <div class="q-explain">Distributions like Debian and Red Hat patch security bugs but keep the old version string, so a banner-based scanner flags a build that's actually fixed — a classic false positive you confirm before reporting.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. What is the single fastest black-box tell that a platform was deployed with debug settings left on?</p>
+    <ol class="q-options">
+      <li>Forcing an error returns a full framework stack trace, not a generic page</li>
+      <li>The site loads its CSS from a content delivery network</li>
+      <li>The home page includes a copyright year in the footer</li>
+      <li>The server responds to a normal GET request with a 200</li>
+    </ol>
+    <div class="q-explain">WSTG's general test is to trigger an error on each component and confirm the response is a generic, non-revealing error. A rendered debug page or stack trace is the tell that dev/debug mode is still enabled.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Why is "the port's rule allows <code>0.0.0.0/0</code>" not yet a reportable finding on its own?</p>
+    <ol class="q-options">
+      <li>Cloud firewalls are never part of a web-application assessment</li>
+      <li>Another control may block the port, so the exposure must reproduce black-box</li>
+      <li>A <code>/0</code> rule is always safe because the subnet is private</li>
+      <li>Security groups can only ever be read by the account owner</li>
+    </ol>
+    <div class="q-explain">WSTG treats the black-box result — the port actually answering — as the evidence; the permissive rule explains the cause. A rule that looks open but is blocked by another control means the finding needs re-scoping.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.7)</span> You profiled the stack in recon. How does that feed this lesson?</p>
+    <ol class="q-options">
+      <li>It lets you skip configuration review entirely</li>
+      <li>It guarantees the app has no known vulnerabilities at all</li>
+      <li>It tells you which components to version-check and which defaults to expect</li>
+      <li>It proves the database can never be reached from outside</li>
+    </ol>
+    <div class="q-explain">Architecture mapping named the framework, server and DB; configuration review then checks each of those exact components for CVEs, default files, and framework-specific debug/hardening settings. Recon is the map, config review walks it.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 1.5)</span> Why do source maps (<code>.map</code> files) shipped to production belong in a platform-config finding?</p>
+    <ol class="q-options">
+      <li>They let an attacker reconstruct original source from minified bundles</li>
+      <li>They double the page's load time on every visit</li>
+      <li>They are required by the HTTP specification for all SPAs</li>
+      <li>They encrypt the JavaScript so it can't be read</li>
+    </ol>
+    <div class="q-explain">Like the <code>main.js</code> secrets you hunted in 1.5, a leftover source map hands an attacker the readable source behind a minified build — WSTG lists shipping <code>.map</code> files as a production-build debug-leftover worth flagging.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is "security misconfiguration," and why is it such a common finding?</p>
+  <p class="ivsay">"It's when a component is deployed insecurely rather than coded insecurely — a default left in place, a debug mode on, a sample file not removed, a network rule too broad. It's common because it spans the whole stack: every server, framework, container and cloud control has its own secure-configuration checklist, and any one of them missed can compromise the app regardless of how good the code is. That's exactly why I review the platform even on an app that's already been code-reviewed."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you review the configuration of an application and its platform?</p>
+  <p class="ivsay">"I start from the recon map — I know the server, framework, DB and what's in front. I port-scan and version-check each exposed component for CVEs, then trigger errors on the app to catch debug pages and verbose stack traces, and probe for sample and operational paths like <code>phpinfo.php</code>, <code>/swagger-ui</code> and <code>/actuator/env</code>. Where I have gray-box access I read the security-group rules, inspect the container image with <code>docker history</code> for baked-in secrets, and check logs aren't capturing credentials. Everything I flag I confirm black-box — the port answers, the file returns content, the debug page renders — before it goes in the report."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">A scanner flags the web server version as vulnerable. How do you decide if it's real?</p>
+  <p class="ivsay">"I don't trust the banner. OS vendors back-port security fixes without changing the version string, so a flagged build is often already patched — a false positive. I confirm by checking whether the specific vulnerability actually reproduces, or by reading the installed package version gray-box rather than the banner. The flip side matters too: a stripped or faked banner can hide a genuinely vulnerable build, so a 'clean' scan isn't proof either. The version string is a lead; a reproduced issue is the finding."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should a team stop misconfiguration findings from recurring?</p>
+  <p class="ivsay">"Harden to a baseline, not to defaults — follow the CIS benchmark or the framework's production checklist, remove sample and debug content before go-live, set <code>DEBUG=False</code> / <code>NODE_ENV=production</code> and custom error pages, and run the app as a non-root, least-privilege identity. Tie the config to the same version control and deploy pipeline as the code so a rollback restores both, scope cloud network rules to only the ports and sources needed, and scan images and infrastructure-as-code in CI so a bad default fails the build rather than reaching production. It's defence by discipline, applied every deploy."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">On a client app you reach <code>/actuator/env</code> and it returns environment variables including a DB password. What now?</p>
+  <p class="ivsay">"That's a critical finding — an unauthenticated Spring Boot Actuator endpoint exposing secrets. First I confirm it's genuinely reachable and that the value is a live credential, capturing the request and the leaking response as evidence, without actually using the password to connect unless that's in scope. Then I check what else Actuator exposes — <code>/actuator/heapdump</code> can dump memory with session data, <code>/actuator/loggers</code> can sometimes be reconfigured. I report it with the impact spelled out (credential disclosure leading to database access) and recommend scoping <code>management.endpoints.web.exposure.include</code> down and requiring auth on the management port."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#misconfig">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–4 against your Juice Shop and paste the verbose error from step 3 and the <code>/metrics</code> output from step 4 — we'll decide together which are real config findings, write one up in the TCS template, and talk through how you'd phrase "debug/verbose errors in production" versus "sample endpoint exposed."</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/01-Network_Infrastructure_Configuration/">WSTG 6.1 — Network Infrastructure Configuration</a> and <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/02-Application_Platform_Configuration/">6.2 — Application Platform Configuration</a>. ~15 minutes. In 6.2, the "Debug Endpoints and Debug Modes" and "Container Images" sections are the modern, high-yield parts — read them carefully.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/webserverattacks">Web Server Attacks - I</a> <span class="tier tier-P">Premium</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/webserverattacks2">Web Server Attacks - II</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Both exercise misconfigured/known-vulnerable web servers end to end. (No PortSwigger Academy lab maps to general platform config.) TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-backup-unreferenced-files.html">Next: 2.2 · Old backup &amp; unreferenced files →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

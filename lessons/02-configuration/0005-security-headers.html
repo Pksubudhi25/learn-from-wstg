@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.5 · WSTG-CONF-06/10/12 · Security headers: HSTS, CSP &amp; friends</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Lesson 2.5</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · Lesson 2.5 · WSTG-CONF-06 + 10 + 12</p>
+<h1>Security headers: HSTS, CSP &amp; friends</h1>
+<p class="subtitle">A handful of response headers are the browser-side safety net. Missing or mis-valued, they quietly widen every other bug.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> review HSTS, CSP, and the other browser security headers (plus Subresource Integrity) for presence, correct values, and real enforcement</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/06-HTTP_Strict_Transport_Security/">WSTG 6.6</a> + <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/10-Content_Security_Policy/">6.10</a> + <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/12-Additional_Browser_Security_Controls/">6.12</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> these are the findings that fill the "medium/low" half of almost every report — missing HSTS, a permissive or report-only CSP, no clickjacking protection, unpinned third-party scripts. Individually defence-in-depth; together they decide how far a single XSS or MITM can travel. Clients expect you to get the values right, not just note "header missing."
+  <strong>Interviews:</strong> "Which security headers would you check, and what does each one actually defend against?" is a near-guaranteed question. Knowing <em>why</em> HSTS can't help the very first request, or why a CSP in Report-Only protects nothing, is what separates a checklist-reader from an engineer.
+  <strong>OSCP:</strong> less central here, but a weak CSP is the difference between a reflected input and a working XSS, and clickjacking shows up in web challenges.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (2.1 &amp; 2.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 2.1 you read every response header on a forced error. Why is reading <em>all</em> the headers the natural first move here too?</li>
+    <li>In 2.4 you saw the edge and origin can disagree. Why does that matter for where a security header is actually added?</li>
+    <li>A header is <em>present</em> but its value is empty or misspelled. Is the app protected?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. One <code>curl -I</code> shows the whole security-header posture at once — presence, value and obvious gaps. 2. A header must survive to the edge that terminates TLS for users; added only at an internal origin, it may never reach the browser — so you check at the edge. 3. No — a header with an empty value or a typo'd name is ignored by browsers, so it's effectively absent even though it "appears" in the response.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: three tests, one posture</h2>
+<p>This lesson folds three WSTG tests into one review of the browser-side defences a response carries. <strong>HSTS</strong> (6.6) tells the browser to only ever reach this host over HTTPS, defending against SSL-stripping and downgrade MITM — but only <em>after</em> the browser has seen the header once (Trust On First Use), which is why the first request and the preload list matter. <strong>CSP</strong> (6.10) is an allow-list that restricts where scripts, styles and other resources may load from — defence-in-depth against XSS and clickjacking — where the value is everything: <code>unsafe-inline</code>, wildcards, or a Report-Only policy can make a present header do nothing. <strong>Additional browser controls</strong> (6.12) covers the rest of the OWASP Secure Headers set — <code>X-Frame-Options</code>/<code>frame-ancestors</code> (clickjacking), <code>X-Content-Type-Options</code> (MIME-sniffing), <code>Referrer-Policy</code>, <code>Permissions-Policy</code>, <code>COOP</code>/<code>COEP</code>, <code>Clear-Site-Data</code> — plus Subresource Integrity to pin third-party scripts. The unifying discipline: a header's <em>presence</em> is meaningless; you review its <em>value</em>, whether it's <em>enforced</em>, and whether it survives to the browser.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Review security headers (HSTS · CSP · browser controls · SRI) — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Review the application's browser-security posture — HSTS, CSP, the additional secure headers, and Subresource Integrity — confirming each required control is present, correctly valued, actually enforced (not report-only), consistent across the domain and subdomains, and delivered at the edge that reaches the user.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The HTTPS response headers (<code>Strict-Transport-Security</code>, <code>Content-Security-Policy</code>, <code>X-Frame-Options</code>, <code>X-Content-Type-Options</code>, <code>Referrer-Policy</code>, <code>Permissions-Policy</code>, <code>Cross-Origin-Opener-Policy</code>, <code>Clear-Site-Data</code>); the HTTP→HTTPS redirect; a CSP delivered by <code>&lt;meta http-equiv&gt;</code>; and the <code>integrity</code>/<code>crossorigin</code> attributes on third-party <code>&lt;script&gt;</code> and <code>&lt;link rel="stylesheet"&gt;</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Fetch the HTTPS response headers (<code>curl -I</code> or <code>-D-</code>) and read the whole security-header set in one pass. The fastest tells: a wholesale absence, a CSP delivered only as <code>Content-Security-Policy-Report-Only</code>, or a value that's empty/typo'd.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Evaluate each value against guidance. HSTS: <code>max-age</code> ≥ 1 year, <code>includeSubDomains</code>, <code>preload</code>, and the first-request/redirect gap. CSP: <code>unsafe-inline</code>/<code>unsafe-eval</code>, wildcard sources, missing <code>frame-ancestors</code>/<code>object-src</code>/<code>base-uri</code>, nonce/hash quality, <code>strict-dynamic</code> fallback, Report-Only. Others: <code>frame-ancestors</code> vs <code>X-Frame-Options</code> (clickjacking), <code>nosniff</code>, overpermissive CORS/<code>Referrer-Policy</code>, duplicates/typos/deprecated (<code>HPKP</code>, <code>X-XSS-Protection</code>, <code>ALLOW-FROM</code>). SRI: pin third-party scripts; test hop-by-hop <code>Connection</code>-header stripping of internal headers.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>A missing or weak header only bites when it lands: a clickjacking proof frames the page in an <code>&lt;iframe&gt;</code>; a CSP gap lets an injected script actually execute in the app's origin; an unpinned third-party script could be swapped for attacker code. A CSP "bypass" from a tool is a candidate until you show it runs attacker-controlled JavaScript in context.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A CSP in <code>Report-Only</code> mistaken for enforced (it blocks nothing); a header "present" but empty or misspelled (ineffective, so report it as not-effective, not merely "present"); HSTS "missing" on the plain-HTTP response (by spec it's only honoured over HTTPS); and a tool-flagged CSP bypass that doesn't reach a real injection point.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "sound"</b>Required headers are present with safe values, CSP is enforced and reasonably strict (no <code>unsafe-inline</code>, nonce/hash-based, <code>object-src</code>/<code>base-uri</code>/<code>frame-ancestors</code> set), frame protection is in place, <code>nosniff</code> is set, no deprecated/duplicate/overpermissive headers remain, third-party resources are pinned or justified, and the headers are consistent at the edge. Record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>No frame protection is clickjacking; a weak/absent CSP removes a key XSS mitigation; missing HSTS leaves users open to SSL-stripping MITM on the first or expired-policy request; an unpinned third-party script is a supply-chain foothold (the 2024 <code>polyfill.io</code> incident served malware to 100k+ sites). Each gap is usually defence-in-depth — but each one widens the blast radius of the next bug you find.</div></div>
+</div>
+
+<h2><span class="num">03</span>The headers, and the attack each one blunts</h2>
+<table>
+  <thead><tr><th>Header</th><th>Recommended value</th><th>Blunts</th></tr></thead>
+  <tbody>
+    <tr><td><b>Strict-Transport-Security</b></td><td><code>max-age=63072000; includeSubDomains; preload</code></td><td>SSL stripping / downgrade MITM (after first visit; preload closes the gap).</td></tr>
+    <tr><td><b>Content-Security-Policy</b></td><td><code>script-src 'nonce-…'; object-src 'none'; base-uri 'none'; frame-ancestors …</code></td><td>XSS (defence-in-depth), object injection, base-tag hijack, clickjacking.</td></tr>
+    <tr><td><b>X-Frame-Options</b> / <code>frame-ancestors</code></td><td><code>DENY</code> / <code>frame-ancestors 'none'</code></td><td>Clickjacking (<code>frame-ancestors</code> is the modern successor).</td></tr>
+    <tr><td><b>X-Content-Type-Options</b></td><td><code>nosniff</code></td><td>MIME-sniffing that turns an upload/response into executable content.</td></tr>
+    <tr><td><b>Referrer-Policy</b></td><td><code>strict-origin-when-cross-origin</code> / <code>no-referrer</code></td><td>Leaking URLs (tokens in query strings) via the <code>Referer</code>.</td></tr>
+    <tr><td><b>Permissions-Policy</b></td><td><code>geolocation=(), camera=(), microphone=()</code></td><td>Unwanted access to powerful browser features.</td></tr>
+    <tr><td><b>SRI</b> (<code>integrity</code>+<code>crossorigin</code>)</td><td><code>integrity="sha384-…" crossorigin="anonymous"</code></td><td>A compromised/swapped third-party script running in your origin.</td></tr>
+  </tbody>
+</table>
+<p class="muted">Two traps WSTG stresses: a CSP sent only as <code>Content-Security-Policy-Report-Only</code> <em>enforces nothing</em> — it just logs — and the deprecated headers (<code>X-XSS-Protection</code>, <code>HPKP</code>, <code>X-Frame-Options: ALLOW-FROM</code>) should be <em>removed</em>, not recommended: in some cases they introduce risk rather than reduce it. And a header that's present but empty or misspelled is ignored by the browser, so "present" is never the same as "effective."</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 250" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Each security header blocks a specific attack: HSTS blocks SSL stripping, CSP blocks XSS, frame-ancestors blocks clickjacking, nosniff blocks MIME confusion, and SRI blocks third-party script swaps">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">One header, one attack it blunts</text>
+  <g font-size="11.5">
+    <rect x="30" y="40" width="250" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="45" y="59" font-weight="700">HSTS</text>
+    <text x="270" y="59" text-anchor="end" fill="var(--muted)">→ SSL stripping / downgrade MITM</text>
+    <rect x="30" y="76" width="250" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="45" y="95" font-weight="700">CSP</text>
+    <text x="270" y="95" text-anchor="end" fill="var(--muted)">→ XSS, object/base injection</text>
+    <rect x="30" y="112" width="250" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="45" y="131" font-weight="700">frame-ancestors / XFO</text>
+    <text x="270" y="131" text-anchor="end" fill="var(--muted)">→ clickjacking</text>
+    <rect x="30" y="148" width="250" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="45" y="167" font-weight="700">X-Content-Type-Options</text>
+    <text x="270" y="167" text-anchor="end" fill="var(--muted)">→ MIME-sniff confusion</text>
+    <rect x="30" y="184" width="250" height="30" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="45" y="203" font-weight="700">SRI</text>
+    <text x="270" y="203" text-anchor="end" fill="var(--muted)">→ third-party script swap</text>
+  </g>
+  <rect x="320" y="56" width="290" height="142" rx="6" fill="var(--rule)" opacity="0.15" stroke="var(--rule)"/>
+  <text x="465" y="86" text-anchor="middle" font-weight="700">The two tests that catch most teams</text>
+  <text x="465" y="112" text-anchor="middle" fill="var(--muted)" font-size="11.5">1 · Is the value safe — or just present?</text>
+  <text x="465" y="130" text-anchor="middle" fill="var(--muted)" font-size="11.5">(unsafe-inline, wildcards, empty, typo)</text>
+  <text x="465" y="156" text-anchor="middle" fill="var(--muted)" font-size="11.5">2 · Is CSP enforced — or Report-Only?</text>
+  <text x="465" y="174" text-anchor="middle" fill="var(--muted)" font-size="11.5">Report-Only logs; it blocks nothing.</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — read Juice Shop's header posture</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop up in Docker. <code>curl.exe</code> plus <code>findstr</code> (PowerShell) for filtering; <code>openssl</code> (in WSL or Git for Windows) for the SRI hash. Juice Shop runs over plain HTTP locally, so HSTS can't apply here — that itself is a teaching point about <em>where</em> HSTS is valid. For a real HTTPS target you'd point the same commands at <code>https://&lt;target&gt;</code>.</p></div>
+
+<ol class="steps">
+  <li><b>Dump the whole header set</b>
+<pre><code>curl.exe -i http://localhost:3000</code></pre>
+<p class="explain">One request, the whole posture. Read down the list for <code>Content-Security-Policy</code>, <code>X-Frame-Options</code>, <code>X-Content-Type-Options</code> and the rest. On Juice Shop (a deliberately vulnerable app) most are absent — each absence is a candidate finding, named by the attack it fails to blunt.</p></li>
+
+  <li><b>Isolate the clickjacking-protection headers</b>
+<pre><code>curl.exe -s -D - http://localhost:3000 -o NUL | findstr /I "X-Frame-Options Content-Security-Policy"</code></pre>
+<p class="explain"><code>-D -</code> prints the headers, <code>-o NUL</code> discards the body, <code>findstr /I</code> filters case-insensitively. No <code>X-Frame-Options</code> and no <code>frame-ancestors</code> in CSP means the page can be framed — the exact condition the clickjacking lab below exploits.</p></li>
+
+  <li><b>Note why HSTS can't be assessed here</b>
+<pre><code>curl.exe -s -D - https://localhost:3000 -o NUL | findstr /I "Strict-Transport-Security"</code></pre>
+<p class="explain">Over plain HTTP, HSTS is ignored by spec, so you'd test it on the HTTPS response of a real target. On a live site you'd also check the HTTP→HTTPS redirect returns <code>301</code>/<code>308</code> and the HTTPS side re-asserts the header — the first-request gap HSTS alone can't close without preload.</p></li>
+
+  <li><b>Check a third-party script for Subresource Integrity</b>
+<pre><code>curl.exe -s https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js | openssl dgst -sha384 -binary | openssl base64 -A</code></pre>
+<p class="explain">6.12's SRI check: compute the hash the <code>integrity</code> attribute <em>should</em> carry, then compare it to what the page actually declares. A third-party <code>&lt;script&gt;</code> with no <code>integrity</code> attribute is unpinned — if the CDN is compromised or swapped (as <code>polyfill.io</code> was), the attacker's code runs in the app's origin.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You read the full set, checked frame protection and (on a real target) HSTS, and looked at third-party pinning. Write each gap as its own finding named by impact — "missing clickjacking protection," "no CSP," "third-party script loaded without SRI." If everything were present with safe values and enforced, you'd record "security headers reviewed, posture sound."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="curl.exe -i http://localhost:3000">
+    <p class="task-text"><b>1.</b> Fetch the full response header set in one request so you can read the whole security posture.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-i|-I|-D|--head|--include", "ok":"Shows the headers", "miss":"Include the headers with -i (or -I / -D -)"},
+        {"re":"localhost:3000|https?://", "ok":"Targets the app", "miss":"Give it the target URL"} ]
+    </script>
+    <p class="model-note">On a real target use <code>https://</code> so HSTS and other HTTPS-only headers are actually present.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s -D - http://localhost:3000 -o NUL | findstr /I "X-Frame-Options Content-Security-Policy"'>
+    <p class="task-text"><b>2.</b> Dump the headers and filter for the clickjacking-protection header(s).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Fetches the response", "miss":"Use curl.exe"},
+        {"re":"-D|-I|--head", "ok":"Dumps the headers", "miss":"Dump headers with -D - (or -I)"},
+        {"re":"findstr|grep|Select-String", "ok":"Filters the output", "miss":"Pipe to findstr/grep to filter"},
+        {"re":"frame-options|frame-ancestors|content-security", "ok":"Targets the right header", "miss":"Filter for X-Frame-Options / Content-Security-Policy"} ]
+    </script>
+    <p class="model-note">In Git Bash: <code>curl -s -D - http://localhost:3000 -o /dev/null | grep -i x-frame-options</code>.</p>
+  </div>
+  <div class="task" data-model="curl.exe -s https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js | openssl dgst -sha384 -binary | openssl base64 -A">
+    <p class="task-text"><b>3.</b> Compute the SHA-384 Subresource Integrity hash for a third-party script so you can compare it to the page's <code>integrity</code> attribute.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Fetches the script", "miss":"Fetch the script with curl"},
+        {"re":"openssl\\s+dgst|sha384|sha256|sha512", "ok":"Hashes with a SHA family algorithm", "miss":"Hash it with openssl dgst -sha384"},
+        {"re":"base64", "ok":"Base64-encodes the digest", "miss":"Base64-encode the binary digest for the integrity value"} ]
+    </script>
+    <p class="model-note">Prefix the result with <code>sha384-</code> and compare to the element's <code>integrity</code> value; a mismatch makes the browser block the file.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. A site sends <code>Content-Security-Policy-Report-Only</code> but no enforcing <code>Content-Security-Policy</code>. What protection does it give?</p>
+    <ol class="q-options">
+      <li>Full XSS protection, identical to an enforcing policy</li>
+      <li>It blocks scripts but allows styles from any origin</li>
+      <li>None — Report-Only logs violations but blocks nothing</li>
+      <li>It upgrades every request on the page to HTTPS</li>
+    </ol>
+    <div class="q-explain">WSTG is explicit: if only Report-Only is present, the policy is not enforced. It's a testing/monitoring mode — a site left in it indefinitely gets no real protection.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. Why can HSTS not protect a user's very first visit to a site?</p>
+    <ol class="q-options">
+      <li>The browser only honours the policy after it has seen the header once (TOFU)</li>
+      <li>HSTS only works on weekends when traffic is lower</li>
+      <li>The first request is always sent over HTTPS by default anyway</li>
+      <li>HSTS requires the user to manually enable it in settings</li>
+    </ol>
+    <div class="q-explain">HSTS is Trust On First Use: the browser learns the policy from a prior HTTPS response, so the first visit (or one after the policy expires) can still be stripped — only preloading ships the policy inside the browser and closes that gap.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Which CSP weakness most directly undermines its XSS protection?</p>
+    <ol class="q-options">
+      <li>Setting <code>object-src 'none'</code> to block plugins</li>
+      <li>Using a cryptographically random per-response nonce</li>
+      <li>Declaring a <code>report-to</code> endpoint for violations</li>
+      <li>Allowing <code>unsafe-inline</code> in <code>script-src</code></li>
+    </ol>
+    <div class="q-explain"><code>unsafe-inline</code> permits inline scripts, which significantly weakens XSS protection — a core reason a strict CSP uses nonces or hashes instead. <code>object-src 'none'</code> and a good nonce are the opposite.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. A page has no <code>X-Frame-Options</code> and no <code>frame-ancestors</code> in its CSP. What's the exposure?</p>
+    <ol class="q-options">
+      <li>MIME-sniffing of uploaded files</li>
+      <li>Clickjacking — the page can be framed on an attacker's site</li>
+      <li>SQL injection through the <code>Referer</code> header</li>
+      <li>HSTS downgrade on the second request</li>
+    </ol>
+    <div class="q-explain">Frame protection comes from <code>X-Frame-Options</code> or the modern <code>frame-ancestors</code> CSP directive. With neither, the page can be loaded in an attacker's iframe and overlaid — the clickjacking condition.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">5. Why is a third-party <code>&lt;script&gt;</code> loaded without an <code>integrity</code> attribute a risk?</p>
+    <ol class="q-options">
+      <li>If the CDN is compromised or swapped, its code runs in your origin</li>
+      <li>It always doubles the page's time-to-first-byte</li>
+      <li>The browser refuses to render any page that lacks SRI</li>
+      <li>It forces the site to downgrade to HTTP automatically</li>
+    </ol>
+    <div class="q-explain">A third-party script runs with the page's full privileges. Without SRI pinning its hash, a compromised or sold host (like <code>polyfill.io</code> in 2024) can serve attacker code that executes in the application's origin.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 2.4)</span> Why must you check security headers at the edge, not only at the origin?</p>
+    <ol class="q-options">
+      <li>The origin never sends headers of any kind</li>
+      <li>Edge servers are forbidden from adding headers</li>
+      <li>A header added only at an internal origin may not survive to the browser</li>
+      <li>Headers only work on even-numbered ports</li>
+    </ol>
+    <div class="q-explain">As with methods in 2.4, the edge and origin can differ. WSTG says to confirm the header is added at (or survives to) the TLS-terminating edge that serves users, since one set internally may never reach the browser.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 1.7)</span> You profiled the app as an Angular SPA loading scripts from a CDN. How does that steer this test?</p>
+    <ol class="q-options">
+      <li>SPAs never need any security headers at all</li>
+      <li>It flags third-party CDN scripts to check for SRI pinning and CSP source scope</li>
+      <li>It proves the CSP must be delivered via a <code>&lt;meta&gt;</code> tag</li>
+      <li>It means clickjacking is impossible on single-page apps</li>
+    </ol>
+    <div class="q-explain">Knowing the app pulls scripts from a CDN (from recon) tells you to check each external resource for SRI and to review whether the CSP allowlists a whole CDN host that an attacker could abuse — exactly the third-party risk 6.12 covers.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What are security headers, and why do they matter if the app's logic is sound?</p>
+  <p class="ivsay">"They're response headers that tell the browser how to behave defensively — force HTTPS with HSTS, restrict resource origins with CSP, block framing with <code>frame-ancestors</code>, stop MIME-sniffing with <code>nosniff</code>, pin third-party scripts with SRI. They're mostly defence-in-depth: they don't fix a bug, they limit how far one travels. A missing CSP turns a reflected input into a working XSS; no HSTS leaves a user open to SSL-stripping; no frame protection is clickjacking. So even a logically sound app leans on them to contain the bugs that slip through."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you review an application's security headers?</p>
+  <p class="ivsay">"I fetch the HTTPS response headers with <code>curl -I</code> and read the whole set at once, then evaluate each value, not just presence. HSTS: <code>max-age</code> at least a year, <code>includeSubDomains</code>, and whether the first-request gap is closed by preload. CSP: enforced versus Report-Only, and whether it's actually strict — no <code>unsafe-inline</code>, no broad wildcards, with <code>object-src</code>, <code>base-uri</code> and <code>frame-ancestors</code> set. Then the rest: <code>nosniff</code>, a sane <code>Referrer-Policy</code>, no deprecated or duplicate headers, and SRI on third-party scripts. I confirm the headers survive to the edge and, where it matters, prove impact — frame the page, or show an injected script executes."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">A scanner says "CSP present." How do you know whether it actually protects anything?</p>
+  <p class="ivsay">"Presence tells me almost nothing — I read the policy. First, is it the enforcing <code>Content-Security-Policy</code> header or just <code>Report-Only</code>, which blocks nothing? Then the value: <code>unsafe-inline</code> or <code>unsafe-eval</code> gut the XSS protection, a wildcard or a whole-CDN host widens the trust boundary, a reused or predictable nonce is bypassable, and missing <code>object-src</code>/<code>base-uri</code>/<code>frame-ancestors</code> leave gaps even if script sources are tight. A tool might flag a bypass, but I only report it once I've shown attacker JavaScript actually runs in the app's context — otherwise it's theoretical."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">What header configuration would you recommend to a client?</p>
+  <p class="ivsay">"A strict, enforced CSP built on nonces or hashes with <code>object-src 'none'</code>, <code>base-uri 'none'</code> and <code>frame-ancestors</code> set, no <code>unsafe-inline</code>. HSTS with a long <code>max-age</code> and <code>includeSubDomains</code>, served on every HTTPS response and re-asserted after the HTTP→HTTPS redirect, with preload once every subdomain supports HTTPS. <code>X-Content-Type-Options: nosniff</code>, a tight <code>Referrer-Policy</code>, and a <code>Permissions-Policy</code> locking down unused features. Remove deprecated headers like <code>X-XSS-Protection</code> and HPKP. Pin third-party scripts with SRI, or self-host them. And set these at the edge so they reach every user, consistently."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">The app has no CSP and no frame protection, but you've found no XSS. How do you rate and present it?</p>
+  <p class="ivsay">"I'd report the clickjacking exposure and the absent CSP as separate findings, and I'd demonstrate the clickjacking one — a tiny HTML page that frames a sensitive action proves it's real, not theoretical. The missing CSP I'd rate as defence-in-depth: on its own it's not exploitable, but it means any future or missed XSS has no second line of defence, so I frame its severity in terms of the controls it would have contained. I'm honest that these are hardening gaps rather than a direct breach — but I make the business impact concrete with the clickjacking proof-of-concept rather than just listing 'header missing.'"</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#misconfig">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–2 against your Juice Shop and paste the header list and the frame-header filter result — we'll turn the missing clickjacking protection into a finding with a tiny iframe proof-of-concept, and I'll show you how to phrase "defence-in-depth" severity so it doesn't get dismissed as noise.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/06-HTTP_Strict_Transport_Security/">WSTG 6.6 — HSTS</a>, <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/10-Content_Security_Policy/">6.10 — Content Security Policy</a> and <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/12-Additional_Browser_Security_Controls/">6.12 — Additional Browser Security Controls</a>. ~18 minutes across the three. In 6.10, the "Common CSP Bypass Patterns" section is the part worth re-reading; in 6.12, the Subresource Integrity subsection is the modern supply-chain angle.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/clickjacking/lab-basic-csrf-protected">Basic clickjacking with CSRF token protection</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">This lab is the direct payoff of a missing <code>X-Frame-Options</code>/<code>frame-ancestors</code> — you build the framing page yourself. A PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0004-http-methods.html">← 2.4 · HTTP methods</a>
+  <a href="0006-file-permissions-cloud-storage.html">Next: 2.6 · File permissions &amp; cloud storage →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

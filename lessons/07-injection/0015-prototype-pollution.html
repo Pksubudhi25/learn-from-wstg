@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.15 · WSTG-INPV-21 · Prototype pollution</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.15</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.15 · WSTG-INPV-21</p>
+<h1>Prototype pollution</h1>
+<p class="subtitle">Write one property onto <code>Object.prototype</code> and it appears on every object in the runtime.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> pollute <code>Object.prototype</code> via <code>__proto__</code>, detect it client- and server-side, and find the gadget that turns pollution into DOM XSS or RCE</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/11-Injection/15-Prototype_Pollution/">WSTG Prototype Pollution</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> JavaScript is everywhere — Node back ends and SPA front ends — and recursive merges of user input are a near-universal pattern. Prototype pollution is the bug that turns a harmless-looking config merge into DOM XSS on the client or, server-side, into denial of service, auth bypass and even RCE. It's modern, under-tested, and exactly the kind of finding that impresses a mature client.
+  <strong>Interviews:</strong> "What does <code>__proto__</code> do and why is it dangerous in a merge?" is the question that separates people who've read about it from people who understand prototypes.
+  <strong>OSCP / Node work:</strong> a server-side pollution with the right gadget is a genuine RCE path on Express apps.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (7.11 &amp; 11.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In mass assignment (7.11) you set a field the form didn't expose. How is injecting <code>__proto__</code> a twist on "setting a property you shouldn't"?</li>
+    <li>In DOM XSS (11.1) a <em>source</em> flowed to a dangerous <em>sink</em>. Why does prototype pollution also need a "gadget" to matter?</li>
+    <li>Why would adding a property to one object affect objects you never touched?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Instead of setting a field on <em>one</em> object, <code>__proto__</code> writes onto the shared prototype, so the property lands on <em>every</em> object. 2. Pollution alone is inert; it only bites when existing code reads the planted property in a sensitive way — that reader is the gadget, like the sink in DOM XSS. 3. Because JavaScript objects inherit from <code>Object.prototype</code>; a property there is visible through the prototype chain on all objects that don't override it.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: poison the shared parent</h2>
+<p>Every JavaScript object inherits from <code>Object.prototype</code>, so a property added <em>there</em> becomes visible on <em>every</em> object in the runtime that doesn't define its own. <strong>Prototype pollution</strong> (11.21) happens when attacker-controlled keys — <code>__proto__</code>, <code>constructor</code>, <code>prototype</code> — reach a recursive merge, clone, or path-based assignment, and get written onto the prototype instead of the object. On its own that's often harmless; the damage needs a <em>gadget</em> — existing code that later reads the polluted property in a sensitive way. Client-side, the gadget is usually a DOM XSS sink (a script <code>src</code> built from a config property). Server-side, in Node, it can be a template option, a config flag, or a child-process argument that leads to DoS, auth bypass, or RCE. So the bug has two halves: <em>can I pollute the prototype</em>, and <em>is there a gadget that reads what I planted</em>. You test the first with a unique marker; you hunt the second in the app's own code.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test prototype pollution — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether attacker-controlled keys can reach a merge/clone/assignment that writes onto <code>Object.prototype</code>, and whether a gadget exists that turns that pollution into real impact — DOM XSS client-side, or DoS / auth bypass / RCE server-side.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any JavaScript that merges, clones or deep-assigns user input: settings, profile and config endpoints, query strings and fragments using bracket or dot notation (<code>?__proto__[x]=y</code>), JSON bodies, and nested form data or cookies. Client-side it's in SPA code; server-side it's Express apps and recursive <code>merge</code>/<code>extend</code> helpers. The special keys are <code>__proto__</code>, <code>constructor</code> and <code>prototype</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Pollute with a unique marker and check a fresh object. Client-side, add <code>?__proto__[testpolluted]=reflected</code> (and the <code>constructor[prototype][testpolluted]</code> equivalent) to the URL, then in the console read <code>({}).testpolluted</code> — if it returns your value, the source pollutes the prototype. Server-side, send a JSON body like <code>{"__proto__":{"json spaces":10}}</code> and watch for an indirect tell.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Try both encodings and both source types (query/fragment, JSON). Server-side, detection is indirect — look for a later response that becomes indented after polluting Express's <code>json spaces</code>, unexpected new properties in responses, status/header/content-negotiation changes, or new parsing errors. Then hunt a gadget: client-side, a sink that reads a config property (a script <code>src</code>, <code>innerHTML</code>); server-side, template or child-process options. DOM Invader can automate source and gadget discovery.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Pollution is confirmed when a fresh object shows your planted property. Impact is confirmed when the gadget fires — <code>alert()</code>/script execution client-side, or the server behaviour the gadget drives. Capture the polluting request and the gadget's effect. Pollution with no reachable gadget is reported as lower severity, but it should still be flagged because a future code change can add a gadget.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A property set on the object itself, not the prototype (check a <em>fresh</em> <code>{}</code>, not the polluted one). A framework that already blocks <code>__proto__</code> (so the marker never lands). A strict server layer that rejects the non-standard body before it reaches the vulnerable merge. And a "polluted" value that no code ever reads — real pollution, but no impact unless a gadget exists.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Every merge/clone/assignment skips the special keys (<code>__proto__</code>, <code>constructor</code>, <code>prototype</code>) or uses a null-prototype / <code>Map</code>, and your markers never appear on a fresh object from any source. Then record the vector as tested and sound — noting it's worth re-checking when the JS dependencies change.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Client-side pollution with a gadget is DOM XSS — session theft and account actions in the victim's browser, often bypassing a security control. Server-side it has led to denial of service, authentication bypass, and remote code execution on Node back ends. Because impact hinges on gadgets, treat confirmed pollution as potentially high severity until gadget analysis rules impact out.</div></div>
+</div>
+
+<h2><span class="num">03</span>Sources, markers and gadgets</h2>
+<p>Prototype pollution is two questions. The first — <em>can I pollute?</em> — you answer with a marker. The second — <em>does it matter?</em> — you answer by finding a gadget.</p>
+<table>
+  <thead><tr><th>Where</th><th>Polluting source</th><th>Confirm</th></tr></thead>
+  <tbody>
+    <tr><td><b>Client (URL)</b></td><td><code>#__proto__[testpolluted]=reflected</code></td><td>console: <code>({}).testpolluted</code> returns your value</td></tr>
+    <tr><td><b>Client (alt)</b></td><td><code>#constructor[prototype][testpolluted]=reflected</code></td><td>same check — some filters block one form but not the other</td></tr>
+    <tr><td><b>Server (JSON)</b></td><td><code>{"__proto__":{"json spaces":10}}</code></td><td>a later JSON response becomes indented (Express read the polluted option)</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead><tr><th>Gadget type</th><th>What it reads → impact</th></tr></thead>
+  <tbody>
+    <tr><td><b>Client DOM sink</b></td><td>a config property used as a script <code>src</code> or <code>innerHTML</code> → <b>DOM XSS</b></td></tr>
+    <tr><td><b>Template option</b></td><td>a view/engine option read from a polluted key → server-side template injection / <b>RCE</b></td></tr>
+    <tr><td><b>Child-process option</b></td><td>a spawn/exec option (e.g. <code>shell</code>, <code>env</code>) → <b>RCE</b></td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's root-cause example: a naïve <code>merge({}, JSON.parse('{"__proto__":{"polluted":"yes"}}'))</code> leaves <code>({}).polluted === "yes"</code>. Server-side detection is indirect because you can't read the prototype directly — the <code>json spaces</code> indentation trick on Express is the canonical tell. Safe code skips <code>__proto__</code>/<code>constructor</code>/<code>prototype</code> or uses a <code>Map</code> / <code>Object.create(null)</code>.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A __proto__ key in a merge writes onto Object.prototype, visible on every object, then a gadget fires">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Pollute the shared prototype, then let a gadget read it</text>
+
+  <g>
+    <rect x="30" y="40" width="210" height="46" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="135" y="59" text-anchor="middle" font-weight="700">Your input</text>
+    <text x="135" y="76" text-anchor="middle" font-family="var(--mono)" font-size="9.5">{"__proto__":{"x":"evil"}}</text>
+  </g>
+  <text x="252" y="67" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="265" y="40" width="160" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="345" y="59" text-anchor="middle" font-weight="700">Recursive merge</text>
+    <text x="345" y="76" text-anchor="middle" fill="var(--muted)" font-size="10">follows __proto__ key</text>
+  </g>
+  <text x="437" y="67" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="450" y="40" width="160" height="46" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="530" y="59" text-anchor="middle" font-weight="700" fill="var(--bad)">Object.prototype</text>
+    <text x="530" y="76" text-anchor="middle" fill="var(--muted)" font-size="10">now has x = "evil"</text>
+  </g>
+
+  <text x="530" y="104" text-anchor="middle" fill="var(--muted)" font-size="16">↓ inherited by all objects ↓</text>
+
+  <g font-size="10.5">
+    <rect x="360" y="116" width="80" height="34" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="400" y="137" text-anchor="middle" font-family="var(--mono)">{}.x</text>
+    <rect x="450" y="116" width="80" height="34" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="490" y="137" text-anchor="middle" font-family="var(--mono)">user.x</text>
+    <rect x="540" y="116" width="80" height="34" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="580" y="137" text-anchor="middle" font-family="var(--mono)">cfg.x</text>
+  </g>
+  <text x="490" y="166" text-anchor="middle" fill="var(--muted)" font-size="11">every object reads "evil" through the chain</text>
+
+  <text x="320" y="190" text-anchor="middle" fill="var(--accent)" font-weight="700">The gadget decides the impact</text>
+  <g font-size="10.5">
+    <rect x="30" y="200" width="185" height="54" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="122" y="219" text-anchor="middle" font-weight="700">Client gadget</text>
+    <text x="122" y="235" text-anchor="middle" fill="var(--muted)">cfg.transport_url → script src</text>
+    <text x="122" y="249" text-anchor="middle" fill="var(--bad)">DOM XSS</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="225" y="200" width="185" height="54" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="317" y="219" text-anchor="middle" font-weight="700">Server gadget</text>
+    <text x="317" y="235" text-anchor="middle" fill="var(--muted)">template / spawn option</text>
+    <text x="317" y="249" text-anchor="middle" fill="var(--bad)">DoS · auth bypass · RCE</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="420" y="200" width="190" height="54" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="515" y="219" text-anchor="middle" font-weight="700">No gadget</text>
+    <text x="515" y="235" text-anchor="middle" fill="var(--muted)">pollution confirmed,</text>
+    <text x="515" y="249" text-anchor="middle" fill="var(--muted)">lower severity (flag it)</text>
+  </g>
+
+  <rect x="30" y="264" width="580" height="26" rx="5" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="281" text-anchor="middle" fill="var(--muted)" font-size="10.5">always check a FRESH {} — if the value is only on the polluted object, you set a property, not the prototype</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — client and server pollution on PortSwigger</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>The client-side walk-through uses the PortSwigger <em>DOM XSS via client-side prototype pollution</em> lab in a browser with DevTools; the server-side detection mirrors the <em>server-side prototype pollution</em> lab via Burp. For local Node experiments, spin up a small Express app in <code>wsl</code>. Payloads are shown as text; run them only in your own authorised labs.</p></div>
+
+<ol class="steps">
+  <li><b>Client — pollute with a marker (beat 3)</b>
+<pre><code><span class="c"># add a unique property to the prototype via the query string</span>
+/?__proto__[foo]=bar</code></pre>
+<p class="explain">This asks the app's URL-parsing/merge code to write <code>foo</code> onto the prototype. The key move is using <code>__proto__</code> as a path segment so the merge walks into the prototype instead of the object.</p></li>
+
+  <li><b>Client — confirm on a fresh object (beat 5)</b>
+<pre><code><span class="c"># in DevTools Console, read a brand-new empty object</span>
+Object.prototype   <span class="c">// should now show a foo: "bar" property</span>
+({}).foo           <span class="c">// returns "bar" if the prototype is polluted</span></code></pre>
+<p class="explain">Checking a <em>fresh</em> <code>{}</code> is critical: if <code>({}).foo</code> is <code>"bar"</code>, you polluted the shared prototype. If only the original object has it, you merely set a property and there's no pollution — the classic false positive.</p></li>
+
+  <li><b>Client — find the gadget and fire XSS</b>
+<pre><code><span class="c"># the lab's searchLogger.js uses config.transport_url as a script src if present</span>
+/?__proto__[transport_url]=data:,alert(document.domain)</code></pre>
+<p class="explain">The gadget is code that reads <code>config.transport_url</code> and injects a <code>&lt;script src&gt;</code>. By polluting that property you control the script source; a <code>data:</code> URL runs your JavaScript — DOM XSS. Finding the gadget in the app's own JS (or with DOM Invader's "Scan for gadgets") is the real work.</p></li>
+
+  <li><b>Server — indirect detection (beat 4)</b>
+<pre><code><span class="c"># pollute Express's "json spaces" option; a later JSON response becomes indented</span>
+POST /api/update   {"name":"test","__proto__":{"json spaces":10}}</code></pre>
+<p class="explain">You can't read the server's prototype directly, so you detect side effects. Express reads <code>json spaces</code> when serialising responses; if a subsequent JSON response comes back pretty-printed with 10-space indentation, your pollution took — a clean, non-destructive server-side confirmation.</p></li>
+
+  <li><b>Server — look for an impact gadget</b>
+<pre><code><span class="c"># other tells: unexpected new properties in responses, status/header changes, parse errors</span>
+<span class="c"># impact gadgets live in template engines and child_process options</span></code></pre>
+<p class="explain">Server-side impact depends on a gadget that reads the polluted key — a template-engine option leading to SSTI/RCE, or a <code>child_process</code> option. Enumerate the app's dependencies and known gadget advisories; the PortSwigger server-side track walks a privilege-escalation gadget end to end.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You polluted the prototype from a URL source, confirmed it on a fresh object, fired a DOM-XSS gadget, and detected server-side pollution via the <code>json spaces</code> tell. If every merge had skipped the special keys or used a null-prototype object, and your markers never appeared, you'd write "tested, not vulnerable — recheck on dependency change". Here they didn't — document the source, the fresh-object proof, and the gadget's effect in the TCS template, rated by the gadget's impact.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the payload</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="/?__proto__[testpolluted]=reflected">
+    <p class="task-text"><b>1.</b> Write a client-side URL payload that pollutes the prototype with a unique marker property.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"__proto__|constructor", "ok":"Targets the prototype key", "miss":"Use __proto__ (or constructor[prototype])"},
+        {"re":"\\[[a-z]", "ok":"Uses bracket notation for the property", "miss":"Add a property in bracket notation, e.g. [testpolluted]"},
+        {"re":"=", "ok":"Assigns a marker value", "miss":"Assign a value to the marker property"} ]
+    </script>
+    <p class="model-note">Confirm with <code>({}).testpolluted</code> on a fresh object in the console.</p>
+  </div>
+  <div class="task" data-model='{"name":"test","__proto__":{"json spaces":10}}'>
+    <p class="task-text"><b>2.</b> Write a JSON body that tests server-side pollution via Express's <code>json spaces</code> option.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"__proto__", "ok":"Includes the __proto__ key", "miss":"Nest a __proto__ object"},
+        {"re":"json spaces|json_spaces", "ok":"Targets the json spaces option", "miss":"Pollute the json spaces option"},
+        {"re":"[0-9]", "ok":"Sets a numeric indent", "miss":"Give it a number so the indentation is visible"} ]
+    </script>
+    <p class="model-note">If a later JSON response comes back indented, the pollution landed.</p>
+  </div>
+  <div class="task" data-model="/?__proto__[transport_url]=data:,alert(document.domain)">
+    <p class="task-text"><b>3.</b> Write the client payload that abuses a <code>transport_url</code> script-src gadget to fire XSS.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"__proto__|constructor", "ok":"Pollutes the prototype", "miss":"Use __proto__ to pollute"},
+        {"re":"transport_url", "ok":"Targets the gadget property", "miss":"Pollute the gadget property (transport_url)"},
+        {"re":"alert|data:|script", "ok":"Delivers an XSS payload", "miss":"Point it at a script/data: payload like alert()"} ]
+    </script>
+    <p class="model-note">The gadget reads <code>config.transport_url</code> into a <code>&lt;script src&gt;</code> — you control it.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why does polluting <code>Object.prototype</code> affect objects you never touched?</p>
+    <ol class="q-options">
+      <li>Because it rewrites the server's source code on disk</li>
+      <li>Because all objects inherit from it, so a property there is visible through the prototype chain</li>
+      <li>Because it changes the browser's user-agent string</li>
+      <li>Because JavaScript copies every object on each request</li>
+    </ol>
+    <div class="q-explain">Objects that don't define their own version of a property read it from <code>Object.prototype</code> via inheritance — so one write there appears everywhere.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. Which keys are the ones to inject for prototype pollution?</p>
+    <ol class="q-options">
+      <li><code>id</code>, <code>name</code>, <code>value</code></li>
+      <li><code>admin</code>, <code>role</code>, <code>token</code></li>
+      <li><code>__proto__</code>, <code>constructor</code>, <code>prototype</code></li>
+      <li><code>length</code>, <code>size</code>, <code>count</code></li>
+    </ol>
+    <div class="q-explain">These three keys let a recursive merge or path assignment walk into the prototype rather than setting a normal property.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why does confirmed pollution still need a "gadget" to be impactful?</p>
+    <ol class="q-options">
+      <li>Pollution is inert until existing code reads the planted property in a sensitive way</li>
+      <li>Because the prototype resets after one second</li>
+      <li>Because gadgets encrypt the payload</li>
+      <li>Because browsers block all prototype reads</li>
+    </ol>
+    <div class="q-explain">The gadget is the reader — a DOM sink, a template option, a spawn option. No reader, no impact, just as DOM XSS needs a sink.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. You set <code>?__proto__[foo]=bar</code> and the original object has <code>foo</code>, but a fresh <code>{}</code> does not. What happened?</p>
+    <ol class="q-options">
+      <li>You achieved full RCE</li>
+      <li>The prototype is polluted and you have XSS</li>
+      <li>The server crashed</li>
+      <li>You set a property on that object, not the prototype — no pollution</li>
+    </ol>
+    <div class="q-explain">Real pollution shows on a brand-new object. If only the original object has the property, the merge treated <code>__proto__</code> as a normal key — the classic false positive.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Why is server-side pollution detected indirectly (e.g. via <code>json spaces</code>)?</p>
+    <ol class="q-options">
+      <li>Because Node has no prototypes</li>
+      <li>Because you can't read the server's prototype directly, so you observe a side effect like indented JSON</li>
+      <li>Because the server always returns the prototype in a header</li>
+      <li>Because pollution only works on the client</li>
+    </ol>
+    <div class="q-explain">With no console on the server, you infer pollution from behaviour — Express reading a polluted <code>json spaces</code> option and indenting later responses is the canonical tell.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 11.1)</span> How is prototype-pollution DOM XSS like ordinary DOM XSS?</p>
+    <ol class="q-options">
+      <li>Both need a source reaching a dangerous sink — here the polluted property is the source, the gadget is the sink</li>
+      <li>Both require a SQL database</li>
+      <li>Both only work server-side</li>
+      <li>Both are impossible to fix</li>
+    </ol>
+    <div class="q-explain">The source→sink model holds: pollution provides the attacker-controlled value, and the gadget (a script <code>src</code>, <code>innerHTML</code>) is the sink that executes it.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 7.11)</span> How does <code>__proto__</code> injection differ from plain mass assignment?</p>
+    <ol class="q-options">
+      <li>They are identical in every way</li>
+      <li>Mass assignment only works in Python</li>
+      <li>Mass assignment sets a field on one object; <code>__proto__</code> writes onto the shared prototype, hitting every object</li>
+      <li><code>__proto__</code> injection requires admin rights first</li>
+    </ol>
+    <div class="q-explain">Both set properties from input, but mass assignment targets a single object while prototype pollution poisons the shared parent — far broader blast radius.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is prototype pollution?</p>
+  <p class="ivsay">"In JavaScript every object inherits from <code>Object.prototype</code>, so a property written there shows up on every object that doesn't override it. Prototype pollution is when attacker-controlled keys — <code>__proto__</code>, <code>constructor</code>, <code>prototype</code> — reach a recursive merge or path assignment and get written onto that shared prototype instead of the object. On its own it's often inert; it becomes dangerous when a gadget — existing code that reads the planted property — turns it into DOM XSS on the client or DoS, auth bypass or RCE on a Node server."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for it?</p>
+  <p class="ivsay">"I find merge/clone/config code that takes user input and inject a marker. Client-side I add <code>?__proto__[testpolluted]=x</code> and the <code>constructor[prototype]</code> variant, then check a fresh <code>{}</code> in the console. Server-side I send a JSON body with <code>__proto__</code> and watch for an indirect tell like Express indenting later JSON after I set <code>json spaces</code>. Once pollution is confirmed I hunt a gadget — a script-src config property client-side, a template or spawn option server-side — using the app's own code or DOM Invader."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your marker shows up — but is it really pollution?</p>
+  <p class="ivsay">"The discriminator is checking a <em>fresh</em> object, not the one I polluted. If <code>({}).testpolluted</code> on a brand-new <code>{}</code> returns my value, the prototype is polluted. If only the original object carries it, the merge just set a normal property and there's no pollution — a false positive. And even real pollution is only a finding's floor; I then ask whether any gadget reads it. Pollution with no reachable gadget I still report, but at lower severity, because a later code change can add one."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is it fixed?</p>
+  <p class="ivsay">"At the merge: skip the special keys <code>__proto__</code>, <code>constructor</code> and <code>prototype</code>, or use structures that don't inherit — <code>Map</code>, or objects created with <code>Object.create(null)</code>. You can also freeze <code>Object.prototype</code> so writes fail, validate input against a schema before merging, and keep merge/clone libraries patched since many had pollution advisories. The fix works by removing the path from attacker input to the shared prototype."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You confirm client-side pollution but can't immediately find a gadget. What do you report?</p>
+  <p class="ivsay">"I report the confirmed pollution with the exact source and the fresh-object proof, and I'm honest that I haven't yet found a gadget, so current exploitability is limited. I still flag it as a real issue — prototype pollution is one dependency update away from becoming DOM XSS or worse, and gadget hunting is open-ended. I'd rate it medium pending gadget analysis, recommend the merge-level fix regardless, and note DOM Invader's gadget scan as a follow-up. Overstating it as confirmed XSS without a gadget would be wrong."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the PortSwigger client-side DOM-XSS-via-prototype-pollution lab and paste the exact URL that fired <code>alert()</code>, plus the <code>json spaces</code> indentation you saw on the server-side lab. We'll talk through gadget hunting and write it as a TCS finding rated by the gadget's impact.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/11-Injection/15-Prototype_Pollution/">WSTG Prototype Pollution</a>. ~12 minutes. The source-identification examples and the indirect server-side detection section (the <code>json spaces</code> trick) are the parts you'll use directly — read them before the labs.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/prototype-pollution/client-side/lab-prototype-pollution-dom-xss-via-client-side-prototype-pollution">DOM XSS via client-side prototype pollution</a> <span class="lvl lvl-P">Practitioner</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/prototype-pollution/server-side/lab-privilege-escalation-via-server-side-prototype-pollution">Privilege escalation via server-side prototype pollution</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/prototypepollution">Prototype Pollution</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Start client-side (DOM Invader makes gadget hunting visual), then the server-side lab. A free Academy account is required for PortSwigger.</p>
+</div>
+
+<div class="next">
+  <a href="0014-insecure-deserialization.html">← 7.14 · Insecure deserialization</a>
+  <a href="0016-csv-document-rendering-injection.html">Next: 7.16 · CSV &amp; document rendering injection →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

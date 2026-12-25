@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1.2 · WSTG-INFO-02 · Fingerprint the web server</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 1 · Reconnaissance</a>
+  <span>›</span><span>Lesson 1.2</span>
+  <span class="spacer"></span>
+  <a href="../../reference/fingerprinting.html">Fingerprinting cheat sheet</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 1 · Reconnaissance · Lesson 1.2 · WSTG-INFO-02</p>
+<h1>Fingerprint the web server</h1>
+<p class="subtitle">Name the server and its version, because the version is what a known exploit targets.</p>
+<div class="meta">
+  <span><b>Time</b> ~35 min</span>
+  <span><b>You'll be able to</b> identify a web server by hand, even when it hides its banner</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server">WSTG 5.2</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> "Server: Apache/2.4.49" in a response header is a finding on its own (information disclosure) and the lead to a bigger one. Version 2.4.49 has a famous path-traversal-to-RCE bug; the version string is what tells you to go looking.
+  <strong>Interviews:</strong> "How do you fingerprint a web server?" is a stock recon question. Banner grabbing, error-page behaviour, header order, automated tools — this lesson is the full answer.
+  <strong>OSCP:</strong> the exam loop is <em>identify service and version → <code>searchsploit</code> that version → run the exploit</em>. Fingerprinting is step one of almost every web foothold.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall from 1.1</h4>
+  <p class="muted" style="margin-top:0;">Answer out loud before you read on. Retrieving it is what moves it to long-term memory.</p>
+  <ol style="margin:0;">
+    <li>Name three search operators you'd chain in a dork, and what each narrows.</li>
+    <li>Google removed <code>cache:</code> in 2024 — what do you use instead to see a deleted page?</li>
+    <li>You pulled 4,000 URLs with <code>gau</code>. What's the one thing you do before handing them to any active tool?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. e.g. <code>site:</code> (domain), <code>inurl:</code> (word in URL), <code>filetype:</code> (file type), <code>intitle:</code>, <code>intext:</code>. 2. The Wayback Machine (<code>web.archive.org/web/*/</code>) or archive.ph. 3. Confirm every host and path is in scope.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>Why the version is the whole point</h2>
+<p>Fingerprinting is identifying the type and version of the web server behind a target.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#summary">[WSTG 5.2]</a> Automated scanners do it for you, but you need to know how it works by hand, because scanners get fooled and because an interviewer will ask.</p>
+<p>The reason it matters: a server running an old, unpatched version is open to <strong>version-specific exploits</strong> that are already public.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#summary">[WSTG 5.2]</a> "It's Apache" tells you little. "It's Apache 2.4.49" tells you exactly which CVE to try. The test objective is one line: <em>determine the version and type of the running web server, to enable discovery of known vulnerabilities.</em><a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#test-objectives">[WSTG 5.2]</a></p>
+<p>Every technique below works the same way underneath: <strong>send something, read the response, compare it to known server behaviour.</strong><a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#how-to-test">[WSTG 5.2]</a></p>
+
+<h2><span class="num">02</span>Technique 1 — banner grabbing</h2>
+<p>A banner grab sends an HTTP request and reads the <strong>response headers</strong>.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#banner-grabbing">[WSTG 5.2]</a> The quickest way is <code>curl -I</code>, which sends a <code>HEAD</code> request and prints only the headers:</p>
+<pre><code>curl -I https://example.org</code></pre>
+<p class="explain">The header that usually gives it away is <code>Server:</code>. On an Apache box you might see <code>Server: Apache/2.4.58 (Ubuntu)</code>; on nginx, <code>Server: nginx/1.24.0 (Ubuntu)</code>; on lighttpd, <code>Server: lighttpd/1.4.74</code>.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#banner-grabbing">[WSTG 5.2]</a></p>
+<p>Also watch for <code>X-Powered-By</code> (often leaks <code>PHP/8.2.1</code> or <code>Express</code>) and other <code>X-</code> headers. For many hosts at once, <a href="https://github.com/projectdiscovery/httpx">httpx</a> probes a whole list; over TLS you can also talk to the server directly with <code>openssl s_client</code>.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#banner-grabbing">[WSTG 5.2]</a></p>
+
+<h2><span class="num">03</span>Technique 2 — when the banner lies</h2>
+<p>Here's the catch that separates someone who read a cheat sheet from someone who understands this: <strong>the <code>Server</code> header can be changed or removed.</strong><a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#banner-grabbing">[WSTG 5.2]</a> An admin can set it to <code>ExampleServer</code>, or strip it entirely. You'll meet this constantly: modern apps and reverse proxies hide it on purpose. So you need signals that don't depend on the banner being honest.</p>
+
+<h3>Signal A — header order (weak, corroborating only)</h3>
+<p>Different servers emit header fields in a characteristic order. WSTG shows Apache ordering them <code>Date, Server, Last-Modified, ETag, …</code> while nginx leads with <code>Server, Date, Content-Type</code>.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#banner-grabbing">[WSTG 5.2]</a> But treat this as a <strong>weak hint only</strong>: WSTG's own example shows a Python server whose header order matched nginx's.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#banner-grabbing">[WSTG 5.2]</a> <a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-5.3">RFC 9110 §5.3</a> says the order of differently-named fields carries no meaning, and proxies reorder them. Corroborate it; never conclude from it alone.</p>
+
+<h3>Signal B — error-page behaviour (stronger)</h3>
+<p>Send a deliberately <strong>malformed request</strong> and read how the server complains.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#sending-malformed-requests">[WSTG 5.2]</a> Default error pages differ a lot between servers, so they fingerprint even when the <code>Server</code> header is obscured. For example, a request with a nonsense HTTP version like <code>GET / SANTA CLAUS/1.1</code> makes Apache, nginx and lighttpd each return a visibly different <code>400 Bad Request</code> body and header set.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#sending-malformed-requests">[WSTG 5.2]</a> When even the error page is stripped, this <a href="https://0xdf.gitlab.io/cheatsheets/404">404 fingerprinting cheat sheet</a> helps match it.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#sending-malformed-requests">[WSTG 5.2]</a></p>
+
+<h2><span class="num">04</span>Technique 3 — automated tools</h2>
+<p>Tools make the same kinds of requests, plus server-specific probes, and compare the responses against large databases. They're faster and usually more accurate than doing it by hand.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server#using-automated-scanning-tools">[WSTG 5.2]</a> Know the method first, then let these confirm it:</p>
+<table>
+  <thead><tr><th>Tool</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><a href="https://github.com/urbanadventurer/WhatWeb">WhatWeb</a></td><td>Reads headers and page markers to name server + tech stack</td></tr>
+    <tr><td><a href="https://nmap.org/">Nmap</a> <code>-sV</code></td><td>Service/version detection on open ports</td></tr>
+    <tr><td><a href="https://github.com/sullo/nikto">Nikto</a></td><td>Server scan; flags version and known issues</td></tr>
+    <tr><td><a href="https://github.com/projectdiscovery/httpx">httpx</a> <code>-tech-detect</code></td><td>Server + technologies across many hosts at scale</td></tr>
+    <tr><td><a href="https://sitereport.netcraft.com/">Netcraft Site Report</a></td><td>Online lookup: server details without touching the target yourself</td></tr>
+  </tbody>
+</table>
+<p class="muted">WhatWeb and httpx also detect the wider tech stack — that's lesson 1.7 (WSTG-INFO-08). Here, you want the server and its version.</p>
+
+<h2><span class="num">05</span>The decision flow</h2>
+<p>Step through it at your own pace. This is the loop you run on every target.</p>
+
+<div class="stepper panel" data-stepper tabindex="0" aria-label="Web server fingerprinting decision flow">
+<svg viewBox="0 0 680 190" role="img" aria-label="Five-step fingerprinting flow">
+  <g data-step="1">
+    <rect class="box" x="14" y="20" width="150" height="56" rx="8"/>
+    <text class="box-text" x="89" y="44" text-anchor="middle">1 · Banner grab</text>
+    <text class="box-sub" x="89" y="62" text-anchor="middle"><tspan x="89">curl -I</tspan></text>
+  </g>
+  <g data-step="2">
+    <line class="arrow" x1="164" y1="48" x2="186" y2="48"/><polygon class="arrow-head" points="186,44 192,48 186,52"/>
+    <rect class="box" x="192" y="20" width="166" height="56" rx="8"/>
+    <text class="box-text" x="275" y="40" text-anchor="middle">Server header</text>
+    <text class="box-sub" x="275" y="58" text-anchor="middle"><tspan x="275">present and trusted?</tspan></text>
+  </g>
+  <g data-step="3">
+    <line class="arrow" x1="358" y1="48" x2="380" y2="48"/><polygon class="arrow-head" points="380,44 386,48 380,52"/>
+    <text class="box-sub" x="372" y="40" text-anchor="middle" style="font-weight:700;">yes</text>
+    <rect class="box" x="386" y="20" width="166" height="56" rx="8"/>
+    <text class="box-text" x="469" y="44" text-anchor="middle">Note type + version</text>
+    <text class="box-sub" x="469" y="62" text-anchor="middle"><tspan x="469">record it</tspan></text>
+  </g>
+  <g data-step="4">
+    <line class="arrow" x1="275" y1="76" x2="275" y2="104"/><polygon class="arrow-head" points="271,104 275,110 279,104"/>
+    <text class="box-sub" x="296" y="96" text-anchor="middle" style="font-weight:700;">no / hidden</text>
+    <rect class="box" x="150" y="110" width="250" height="56" rx="8"/>
+    <text class="box-text" x="275" y="134" text-anchor="middle">Malformed request + error page</text>
+    <text class="box-sub" x="275" y="152" text-anchor="middle"><tspan x="275">header order is a weak hint only</tspan></text>
+  </g>
+  <g data-step="5">
+    <line class="arrow" x1="400" y1="138" x2="430" y2="138"/><polygon class="arrow-head" points="430,134 436,138 430,142"/>
+    <rect class="box" x="436" y="110" width="230" height="56" rx="8"/>
+    <text class="box-text" x="551" y="134" text-anchor="middle">Confirm + hunt CVEs</text>
+    <text class="box-sub" x="551" y="152" text-anchor="middle"><tspan x="551">whatweb · nmap -sV · searchsploit</tspan></text>
+  </g>
+</svg>
+<ol class="stepper-captions">
+  <li><b>1 · Banner grab.</b> <code>curl -I</code> the target and read the headers. Fast, passive-ish, and often all you need. Look at <code>Server</code> and <code>X-Powered-By</code> first.</li>
+  <li><b>2 · Judge the banner.</b> Is there a <code>Server</code> header, and does it look real? A plausible <code>Apache/2.4.58 (Ubuntu)</code> is usually honest. A missing header, or a generic one, means someone hid it — don't trust silence.</li>
+  <li><b>3 · If trusted, record it.</b> Write down the exact type and version. That string is what you'll feed to the CVE hunt and into your report's evidence.</li>
+  <li><b>4 · If hidden, dig.</b> Send a malformed request and read the error page — default error bodies differ per server. Header order is a hint to corroborate, never to conclude from, because proxies and config change it.</li>
+  <li><b>5 · Confirm and hunt.</b> Run WhatWeb / <code>nmap -sV</code> / Nikto to confirm, then take the version to <code>searchsploit</code> or a CVE database. A version with a public exploit is your foothold (OSCP) and your finding (VAPT).</li>
+</ol>
+</div>
+
+<h2><span class="num">06</span>Hands-on — fingerprint OWASP Juice Shop</h2>
+<p><a href="https://owasp.org/www-project-juice-shop/">OWASP Juice Shop</a> is a deliberately vulnerable app built for practice, so you can hit it freely. It runs on Node.js, which makes it a <em>great</em> fingerprinting lesson: Node apps often send no <code>Server</code> header at all, so you'll practise exactly the "the banner won't help me" case from section 03.</p>
+
+<div class="callout ask"><span class="label">Where to run this</span><p>Every command here (Docker, and later <code>whatweb</code> and <code>nmap</code>) is a Linux tool. On Windows, don't use PowerShell or CMD — open <strong>WSL</strong> first by typing <code>wsl</code>, and run everything inside it. (Or use your Kali box.) Juice Shop on <code>localhost:3000</code> in WSL is reachable from your Windows browser too.</p></div>
+<div class="callout warn"><span class="label">Scope</span><p>Only ever run these against Juice Shop on your own machine (or another target in a signed scope). The commands here are active — they touch the server.</p></div>
+
+<ol class="steps">
+  <li><b>Start Juice Shop in Docker</b>
+<pre><code>docker run --rm -p 3000:3000 bkimminich/juice-shop   <span class="c"># pull + run the official image; map host port 3000 -> container 3000; --rm cleans up on exit</span></code></pre>
+<p class="explain">Leave it running in this terminal. Open a second terminal for the rest. Browse to <code>http://localhost:3000</code> once to confirm it's up.</p></li>
+
+  <li><b>Banner grab it</b>
+<pre><code>curl -I http://localhost:3000/   <span class="c"># -I = HEAD request, print response headers only</span></code></pre>
+<p class="explain">Read every header. Note what you <em>don't</em> see: there's likely no <code>Server</code> header giving a version. That absence is the lesson. Note any <code>X-</code> headers and the <code>Access-Control-*</code> and feature-policy headers it does send — those are themselves fingerprint clues.</p></li>
+
+  <li><b>Compare against a server that does announce itself</b>
+<pre><code>curl -I https://nginx.org/   <span class="c"># a site that returns a normal Server header, for contrast</span></code></pre>
+<p class="explain">Put the two header blocks side by side. One names its server and version; one stays silent. This is the difference between an easy target and one where you fall back to technique 2.</p></li>
+
+  <li><b>See the full response, not just headers</b>
+<pre><code>curl -i http://localhost:3000/   <span class="c"># -i (lowercase) = headers AND body, so you see the page too</span></code></pre>
+<p class="explain"><code>-I</code> is headers only; <code>-i</code> keeps the body. The HTML can carry its own tells (framework names, asset paths). Juice Shop is an Angular single-page app — the markup shows it.</p></li>
+
+  <li><b>Send a malformed request and read the error</b>
+<pre><code>curl -s -o /dev/null -D - http://localhost:3000/ -X TRACK   <span class="c"># -D - dumps headers to screen; -X sends an odd method the app likely rejects</span></code></pre>
+<p class="explain"><code>-D -</code> writes response headers to standard output; <code>-o /dev/null</code> throws the body away; <code>-X TRACK</code> uses an unusual method. How the app refuses it (status code, which headers, any error text) is a behavioural fingerprint that survives a stripped <code>Server</code> header.</p></li>
+
+  <li><b>Confirm with WhatWeb</b>
+<pre><code>whatweb http://localhost:3000/   <span class="c"># reads headers + page markers, names server and tech stack</span></code></pre>
+<p class="explain">Pre-installed on Kali (<code>sudo apt install whatweb</code> elsewhere). Compare what it reports to what you worked out by hand. It should name the framework even though the raw <code>Server</code> header was quiet.</p></li>
+
+  <li><b>Version detection with Nmap</b>
+<pre><code>nmap -sV -p 3000 localhost   <span class="c"># -sV probes the service on port 3000 for its name and version</span></code></pre>
+<p class="explain"><code>-sV</code> is service/version detection. On a bare Apache/nginx box this prints the server version directly. Here, note how Nmap labels a Node/Express service, and how that differs from naming a classic web server.</p></li>
+
+  <li><b>Close the loop: version → known exploits</b>
+<pre><code>searchsploit nginx 1.24   <span class="c"># example: once you HAVE a version, look up public exploits for it</span></code></pre>
+<p class="explain">This is the whole reason you fingerprinted. On a real engagement you'd run <code>searchsploit</code> (or search a CVE database) against the exact version you found. Juice Shop's own bugs aren't server-version bugs, so treat this step as the pattern to carry to other targets.</p></li>
+</ol>
+
+<h2><span class="num">07</span>Practice — pick the right command</h2>
+<p>Type a command for each goal. The checker flags what's right and what's missing. Try from memory first.</p>
+
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="curl -I http://localhost:3000/">
+    <p class="task-text"><b>1.</b> Grab only the response headers from Juice Shop at <code>localhost:3000</code>.</p>
+    <script type="application/json" class="checks">[
+      {"re": "curl", "ok": "Uses curl", "miss": "Use curl"},
+      {"re": "-I\\b", "ok": "-I = headers only (HEAD request)", "miss": "Add -I to get headers only"},
+      {"re": "localhost:3000|127\\.0\\.0\\.1:3000", "ok": "Points at Juice Shop", "miss": "Target localhost:3000"}
+    ]</script>
+    <p class="model-note muted"><code>curl -i</code> (lowercase) would also include the body; <code>-I</code> is the clean headers-only grab.</p>
+  </div>
+
+  <div class="task" data-model="whatweb http://localhost:3000/">
+    <p class="task-text"><b>2.</b> Run an automated tool that names the server and tech stack from headers and page markers.</p>
+    <script type="application/json" class="checks">[
+      {"re": "whatweb|httpx|nikto", "ok": "Uses a fingerprinting tool", "miss": "Use whatweb (or httpx / nikto)"},
+      {"re": "localhost:3000|127\\.0\\.0\\.1:3000|http", "ok": "Given a target", "miss": "Give it the target URL"}
+    ]</script>
+    <p class="model-note muted">WhatWeb is the quickest for a single host; httpx scales to many; Nikto also flags known issues.</p>
+  </div>
+
+  <div class="task" data-model="nmap -sV -p 3000 localhost">
+    <p class="task-text"><b>3.</b> Use Nmap to detect the service version on port 3000.</p>
+    <script type="application/json" class="checks">[
+      {"re": "nmap", "ok": "Uses Nmap", "miss": "Use nmap"},
+      {"re": "-sV", "ok": "-sV = version detection", "miss": "Add -sV for version detection"},
+      {"re": "-p\\s*3000|3000", "ok": "Scopes to port 3000", "miss": "Target port 3000 with -p 3000"}
+    ]</script>
+    <p class="model-note muted">Without <code>-sV</code>, Nmap tells you the port is open but not what's running on it.</p>
+  </div>
+
+  <div class="task" data-model="searchsploit nginx 1.24">
+    <p class="task-text"><b>4.</b> You found <code>nginx/1.24.0</code>. Look up public exploits for that version locally.</p>
+    <script type="application/json" class="checks">[
+      {"re": "searchsploit", "ok": "Uses searchsploit (local Exploit-DB)", "miss": "Use searchsploit"},
+      {"re": "nginx", "ok": "Searches the right product", "miss": "Search for nginx"},
+      {"re": "1\\.24|1\\.2", "ok": "Includes the version", "miss": "Include the version, e.g. 1.24"}
+    ]</script>
+    <p class="model-note muted">Searching the product + version is the fingerprint-to-foothold link that this whole lesson exists for.</p>
+  </div>
+</div>
+
+<h2><span class="num">08</span>Recall check</h2>
+<p>From memory. The two starred questions are spaced recall from lesson 1.1 — mixing old and new is deliberate.</p>
+
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Why does the server's <em>version</em> matter more than just its type?</p>
+    <ol class="q-options">
+      <li>Older versions always run faster than newer ones</li>
+      <li>The type alone reveals the admin's full name</li>
+      <li>A version maps to specific known, public exploits</li>
+      <li>Version strings are required by the HTTP standard</li>
+    </ol>
+    <div class="q-explain">An unpatched version is open to version-specific exploits that are already public. "Apache 2.4.49" points at an exact CVE; "Apache" alone doesn't.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Which curl flag sends a HEAD request and prints only the response headers?</p>
+    <ol class="q-options">
+      <li>curl with the -X flag</li>
+      <li>curl with the -I flag</li>
+      <li>curl with the -o flag</li>
+      <li>curl with the -L flag</li>
+    </ol>
+    <div class="q-explain"><code>-I</code> (uppercase) does a HEAD and shows headers only. Lowercase <code>-i</code> shows headers plus body; <code>-X</code> sets the method; <code>-L</code> follows redirects.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. The Server header is missing. Why is relying on header order to identify the server risky?</p>
+    <ol class="q-options">
+      <li>Header order is encrypted and cannot be read</li>
+      <li>Only paid tools are allowed to read header order</li>
+      <li>Servers never send headers in a fixed order ever</li>
+      <li>Config and proxies reorder it; it's a weak signal</li>
+    </ol>
+    <div class="q-explain">RFC 9110 §5.3 says order of differently-named fields carries no meaning, and proxies change it. WSTG shows a Python server matching nginx's order. Corroborate, don't conclude.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. What's the strongest way to fingerprint a server whose Server header is stripped?</p>
+    <ol class="q-options">
+      <li>Send a malformed request and read its error page</li>
+      <li>Refresh the homepage repeatedly and time it</li>
+      <li>Assume it is Apache because Apache is common</li>
+      <li>Report that the server cannot be identified</li>
+    </ol>
+    <div class="q-explain">Default error pages differ markedly between servers, so a malformed request surfaces a behavioural fingerprint even when the banner is hidden.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. ★ (from 1.1) Google dropped <code>cache:</code> in 2024. What do you use to view a page the live site deleted?</p>
+    <ol class="q-options">
+      <li>The site: search operator</li>
+      <li>The Wayback Machine or archive.ph</li>
+      <li>The filetype: search operator</li>
+      <li>A fresh nmap version scan</li>
+    </ol>
+    <div class="q-explain">Archives (web.archive.org, archive.ph) hold snapshots of removed pages. <code>site:</code> and <code>filetype:</code> are live-index operators, not archives.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. Which tool takes a found version string and lists public exploits for it locally?</p>
+    <ol class="q-options">
+      <li>The curl command-line tool</li>
+      <li>The WhatWeb scanning tool</li>
+      <li>The Wayback Machine archive</li>
+      <li>The searchsploit Exploit-DB tool</li>
+    </ol>
+    <div class="q-explain"><code>searchsploit</code> queries a local copy of Exploit-DB by product and version. curl and WhatWeb gather the fingerprint; searchsploit acts on it.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. ★ (from 1.1) Before handing harvested URLs to an active scanner, what must you do?</p>
+    <ol class="q-options">
+      <li>Report every single URL as its own finding</li>
+      <li>Delete every URL that contains a parameter</li>
+      <li>Confirm each host and path is in scope</li>
+      <li>Email the whole list to the client contact</li>
+    </ol>
+    <div class="q-explain">Archives return out-of-scope and third-party hosts freely. Filtering to scope before anything active is the non-negotiable step.</div>
+  </div>
+</div>
+
+<h2><span class="num">09</span>Do it for real (15 min)</h2>
+<ol class="steps">
+  <li>Run the eight hands-on steps against your own Juice Shop container. Save the <code>curl -I</code> output for Juice Shop and for <code>nginx.org</code> in one text file, side by side.</li>
+  <li>In two sentences, write what each one did or didn't reveal, and which technique you'd reach for next on the quiet one.</li>
+  <li>Pick any real server you're allowed to test (your own VPS, a lab box) and fingerprint it with <code>curl -I</code> then <code>whatweb</code>. Do the two agree?</li>
+  <li>Send me those two sentences in the chat and I'll give you feedback before you move to 1.3.</li>
+</ol>
+
+<h2><span class="num">10</span>Interview drill</h2>
+<p>Say it out loud in ~60 seconds before opening the model answer.</p>
+<div class="callout"><span class="label">Interviewer</span><p>"A target returns no <code>Server</code> header. How do you still work out what web server it's running?"</p></div>
+<details>
+  <summary>Model answer (open only after you've answered)</summary>
+  <p>"A missing <code>Server</code> header just means it's been stripped, which is common behind reverse proxies, so I don't stop there. First I read the rest of the headers — <code>X-Powered-By</code>, custom <code>X-</code> headers, cookie names — for clues. Then I send a malformed request, say a bad HTTP method or version, and read the error page, because default error bodies differ between Apache, nginx, lighttpd and others even when the banner is hidden. Header order can corroborate but I don't rely on it, since proxies and config reorder it. Then I confirm with WhatWeb and <code>nmap -sV</code>, which carry big signature databases. Once I have a type and version I take it to <code>searchsploit</code> or a CVE database to see what it's exposed to. And the stripped header itself I note as a minor information-disclosure hardening point in the report."</p>
+</details>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Stuck on Docker, curl output confusing, or want to see how this maps onto a real TCS engagement? Ask me in the chat — and paste your step-9 notes there for feedback.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server">WSTG 5.2 — Fingerprint Web Server</a>. ~8 minutes. Look closely at its three <code>400 Bad Request</code> examples — seeing how Apache, nginx and lighttpd each differ is the thing to carry forward.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/information-disclosure/exploiting/lab-infoleak-in-version-control-history">Information disclosure in version control history</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/activerecon">Active Reconnaissance</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Free TryHackMe rooms; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0001-search-engine-recon.html">← 1.1 · Search engine recon</a>
+  <a href="0003-webserver-metafiles.html">Next: 1.3 · Webserver metafiles →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+<script src="../../assets/stepper.js"></script>
+</body>
+</html>

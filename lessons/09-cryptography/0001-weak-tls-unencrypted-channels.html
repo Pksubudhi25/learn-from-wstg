@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9.1 · WSTG-CRYP-01/03 · Weak TLS &amp; unencrypted channels</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 9 · Cryptography</a>
+  <span>›</span><span>Lesson 9.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 9 · Cryptography · Lesson 9.1 · WSTG-CRYP-01 + WSTG-CRYP-03</p>
+<h1>Weak TLS &amp; unencrypted channels</h1>
+<p class="subtitle">Confirm the data in transit is actually protected — the protocol, the certificate, and every place the app forgets to use them.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> grade a service's TLS with testssl.sh / sslscan / nmap, and catch credentials, cookies and secrets travelling in clear text</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/13-Weak_Cryptography/01-Weak_Transport_Layer_Security/">WSTG 13.1</a> + <a href="https://wstg.owasp.org/latest/13-Weak_Cryptography/03-Sensitive_Information_Sent_via_Unencrypted_Channels/">13.3</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> transport findings are a staple of almost every report, but the skill is separating <em>scanner noise</em> from a real risk. A lab-only BEAST/POODLE hit on an internal app is low priority; a login form that posts over plain HTTP, a session cookie with no <code>Secure</code> flag, or Basic auth over HTTP is a credential-theft finding you can defend with confidence.
+  <strong>Interviews:</strong> "How do you test TLS?" wants the three fronts — <em>server configuration, the certificate, and how the application uses TLS</em> — not just "I ran SSL Labs."
+  <strong>OSCP / engagements:</strong> plaintext on the wire is a free credential capture on a shared network, and a certificate's SAN and issuer quietly leak internal hostnames you can pivot on.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (Ch 2 &amp; Ch 6)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In session management you tested the <code>Secure</code> flag on cookies. What does that flag actually stop?</li>
+    <li>In configuration you met the <code>Strict-Transport-Security</code> header. What does it instruct the browser to do?</li>
+    <li>Why is "the site redirects HTTP to HTTPS" <em>not</em> on its own proof that transport is safe?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The <code>Secure</code> flag tells the browser never to send that cookie over plain HTTP — without it, the session ID can leak on the first unencrypted request. 2. HSTS tells the browser to use HTTPS for that host for a set period, refusing plain HTTP automatically. 3. The very first request before the redirect still goes over HTTP, and an active attacker can intercept it and strip TLS — which is why the site also needs HSTS and ideally the preload list.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: three fronts, then where the app drops the ball</h2>
+<p>Data on the wire must be encrypted so an attacker can't read or modify it, and TLS is how that's done. Testing it (13.1) breaks into three fronts. <strong>Server configuration</strong>: which protocol versions and ciphers are offered — only TLS 1.2 and 1.3 should be enabled, and the old suites behind BEAST, POODLE, CRIME, FREAK, LOGJAM and RC4 should all be off. <strong>The certificate</strong>: is it trusted, in date, strong enough (RSA-3072 / ECDSA P-256 / SHA-256 or better), and does its SAN match the hostname? <strong>Application use</strong>: even with perfect TLS available, does the app actually use it everywhere — HSTS set, no mixed active content, HTTP redirecting to HTTPS? That last front overlaps with <strong>13.3</strong>: sensitive data sent over unencrypted channels — credentials, session cookies, tokens, PII — whether through Basic auth over HTTP, a form that posts to an <code>http://</code> action, or a session cookie missing the <code>Secure</code> flag. The honest tester's discipline here is proportionality: most protocol attacks need an active man-in-the-middle and significant resources, so they're low-priority confirmations that legacy wasn't re-enabled — but plaintext credentials are a real, cheap compromise.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test weak TLS &amp; unencrypted channels — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Validate the service's TLS configuration, review the certificate's strength and validity, confirm TLS can't be bypassed and is used consistently — and identify any sensitive data (credentials, cookies, tokens, PII) sent over an unencrypted channel.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Every TLS-enabled port (not just 443 — also mail, admin and API ports), the certificate presented in the handshake, and the application's use of transport: the <code>Strict-Transport-Security</code> header, the <code>Secure</code> flag on cookies, any <code>http://</code> form action or resource, a <code>WWW-Authenticate: Basic</code> over HTTP, and login/reset/payment flows. Tells of weakness: legacy protocols (SSLv3, TLS 1.0/1.1), RC4/CBC/EXPORT/NULL ciphers, a self-signed or expired cert, a SAN mismatch, and anything confidential visible in a plaintext capture.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Run one automated scanner against the endpoint — <code>testssl.sh</code>, <code>sslscan</code>, or <code>nmap --script ssl-enum-ciphers</code>. In seconds it lists the protocols and ciphers offered and grades them, and names the certificate's strength and validity. That's your map of what to look at.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Confirm by hand with <code>openssl s_client -connect host:443 -tls1</code> (and other versions/ciphers) — but make sure your OpenSSL even supports the legacy option, or you'll get false negatives. Then test the application's <em>use</em> of TLS: request the login over <code>http://</code> with <code>curl</code> and watch for a redirect vs a <code>200</code>; check the <code>Secure</code> flag on the session cookie; look for mixed active content; and capture the login in a proxy (or Wireshark) to see what crosses the wire.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>For a weak protocol/cipher, show it was actually <em>negotiated</em>, not just listed by a tool with an over-eager plugin. For plaintext exposure, capture the request/response that carries the credential, cookie or PII over HTTP — that packet is the evidence. For a certificate issue, record the exact reason (expired on <em>date</em>, SAN doesn't list the host, signed by an untrusted CA).</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A scanner flagging a lab-only MitM attack as high on an internal host; an "untrusted certificate" that's simply an internal CA your box doesn't trust (don't flag internal apps for that); a cert that looks invalid only because you browsed by IP instead of hostname; the absence of post-quantum signatures on a publicly trusted cert (the CA/B Forum doesn't allow them yet — not a finding); and your own proxy's certificate appearing in the chain.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>Only TLS 1.2/1.3 with strong ciphers are offered; the certificate is trusted, in date, strong, and its SAN matches; HSTS is set and HTTP redirects to HTTPS; cookies carry <code>Secure</code>; there's no mixed active content; and a capture of the sensitive flows shows everything over HTTPS. Then transport is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Credentials, session cookies or PII in clear text are captured by anyone on the path — a direct account takeover and a likely breach of regulation (GDPR, PCI-DSS). Weak protocols/ciphers erode the guarantee and can expose data to a capable attacker, and leaky certificate fields hand over internal hostnames for the next stage.</div></div>
+</div>
+
+<h2><span class="num">03</span>The legacy roll-call — weak protocols &amp; ciphers</h2>
+<table>
+  <thead><tr><th>Must be OFF</th><th>Named attack / reason</th></tr></thead>
+  <tbody>
+    <tr><td><b>SSLv2 / SSLv3</b></td><td>DROWN / POODLE — broken; never enable</td></tr>
+    <tr><td><b>TLS 1.0 / 1.1</b></td><td>BEAST; TLS 1.1 deprecated by RFC 8996 — only 1.2 &amp; 1.3 should remain</td></tr>
+    <tr><td><b>RC4</b></td><td>NOMORE — biased keystream, practically weak</td></tr>
+    <tr><td><b>CBC-mode ciphers</b></td><td>BEAST, Lucky 13 — padding/timing issues (TLS 1.3 dropped them entirely)</td></tr>
+    <tr><td><b>EXPORT / NULL / anonymous</b></td><td>FREAK; NULL gives no encryption; anon gives no authentication</td></tr>
+    <tr><td><b>TLS compression</b></td><td>CRIME — compression leaks secrets</td></tr>
+    <tr><td><b>Weak DHE keys</b></td><td>LOGJAM — small DH groups are factorable</td></tr>
+  </tbody>
+</table>
+<p class="muted">Most of these need an active man-in-the-middle and real resources, so on a modern stack the job is usually to <em>confirm they're off</em>, not to exploit them. Prefer TLS 1.3 — it drops CBC suites and supports post-quantum key exchange.</p>
+
+<h2><span class="num">04</span>What "sensitive over unencrypted" actually looks like</h2>
+<p>13.3 is the human-facing half: even a well-configured server is undone if the app sends secrets in clear text. Each of these is a capture-the-credential finding:</p>
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The three fronts of transport testing feeding a verdict, with the application-use checks that catch plaintext exposure">
+  <text x="320" y="18" text-anchor="middle" font-weight="700" fill="var(--accent)">Three fronts → one verdict</text>
+  <g>
+    <rect x="24" y="36" width="185" height="86" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="116" y="56" text-anchor="middle" font-weight="700">1 · Server config</text>
+    <text x="116" y="74" text-anchor="middle" fill="var(--muted)" font-size="11">only TLS 1.2 / 1.3</text>
+    <text x="116" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">no RC4 / CBC / EXPORT</text>
+    <text x="116" y="106" text-anchor="middle" fill="var(--muted)" font-size="11">no compression</text>
+  </g>
+  <g>
+    <rect x="227" y="36" width="185" height="86" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="319" y="56" text-anchor="middle" font-weight="700">2 · Certificate</text>
+    <text x="319" y="74" text-anchor="middle" fill="var(--muted)" font-size="11">trusted &amp; in date</text>
+    <text x="319" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">RSA-3072 / P-256 / SHA-256</text>
+    <text x="319" y="106" text-anchor="middle" fill="var(--muted)" font-size="11">SAN matches host</text>
+  </g>
+  <g>
+    <rect x="430" y="36" width="186" height="86" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="523" y="56" text-anchor="middle" font-weight="700">3 · Application use</text>
+    <text x="523" y="74" text-anchor="middle" fill="var(--muted)" font-size="11">HSTS + http→https</text>
+    <text x="523" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">Secure cookie flag</text>
+    <text x="523" y="106" text-anchor="middle" fill="var(--muted)" font-size="11">no secrets over http</text>
+  </g>
+  <text x="116" y="140" text-anchor="middle" fill="var(--muted)">↓</text>
+  <text x="319" y="140" text-anchor="middle" fill="var(--muted)">↓</text>
+  <text x="523" y="140" text-anchor="middle" fill="var(--muted)">↓</text>
+  <rect x="150" y="150" width="340" height="40" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+  <text x="320" y="167" text-anchor="middle" font-weight="700">Capture the sensitive flow on the wire</text>
+  <text x="320" y="183" text-anchor="middle" fill="var(--muted)" font-size="11">login · session cookie · password reset · payment</text>
+  <text x="320" y="208" text-anchor="middle" fill="var(--muted)">↓</text>
+  <rect x="60" y="218" width="230" height="64" rx="6" fill="var(--ok-soft)" stroke="var(--ok)"/>
+  <text x="175" y="240" text-anchor="middle" font-weight="700" fill="var(--ok)">All HTTPS, strong, consistent</text>
+  <text x="175" y="258" text-anchor="middle" fill="var(--muted)" font-size="11">→ transport sound,</text>
+  <text x="175" y="272" text-anchor="middle" fill="var(--muted)" font-size="11">record &amp; move on</text>
+  <rect x="350" y="218" width="230" height="64" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+  <text x="465" y="240" text-anchor="middle" font-weight="700" fill="var(--bad)">Plaintext secret seen</text>
+  <text x="465" y="258" text-anchor="middle" fill="var(--muted)" font-size="11">→ credential-theft finding,</text>
+  <text x="465" y="272" text-anchor="middle" fill="var(--muted)" font-size="11">the packet is the evidence</text>
+</svg>
+</div>
+<p class="muted">Basic auth over HTTP Base64-encodes the password — that's <em>encoding, not encryption</em>, and it's readable by anyone on the path. The same applies to a session cookie without <code>Secure</code>, a form whose <code>action</code> is <code>http://</code>, and a password-reset or payment step that slips to HTTP.</p>
+
+<h2><span class="num">05</span>Hands-on — grade a local TLS endpoint, then catch plaintext</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Open <code>wsl</code>. Install the tools once: <code>sudo apt install sslscan nmap</code>; <code>testssl.sh</code> runs via Docker (<code>docker run --rm -ti drwetter/testssl.sh</code>). Step 1 stands up a throwaway TLS server with OpenSSL — leave it running in one WSL tab and scan from a second. Juice Shop (from the last chapter) is your plaintext target on <code>http://localhost:3000</code>.</p></div>
+
+<ol class="steps">
+  <li><b>Stand up a throwaway TLS endpoint</b>
+<pre><code>openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -subj "/CN=localhost" -days 1 &amp;&amp; openssl s_server -accept 4443 -cert c.pem -key k.pem -www</code></pre>
+<p class="explain">The first command mints a self-signed cert; the second serves TLS on <code>:4443</code> using it. Leave it running. You now have a safe, in-scope endpoint to scan — a self-signed cert is itself a certificate finding you'll see the tools call out.</p></li>
+
+  <li><b>List protocols and ciphers with sslscan</b>
+<pre><code>sslscan localhost:4443</code></pre>
+<p class="explain"><code>sslscan</code> connects and prints every protocol version and cipher the server will accept, colour-coded by strength, plus the certificate details. This is the "server configuration" front — scan output in seconds tells you whether any legacy protocol or weak cipher is offered.</p></li>
+
+  <li><b>Get the full verdict with testssl.sh</b>
+<pre><code>docker run --rm -ti drwetter/testssl.sh https://host.docker.internal:4443</code></pre>
+<p class="explain"><code>testssl.sh</code> is the thorough one: protocols, ciphers, the certificate (strength, validity, SAN), HSTS, and a named check for each famous attack (BEAST, POODLE, CRIME, ROBOT…). It explicitly labels severities, which helps you keep lab-only attacks in proportion. <code>host.docker.internal</code> lets the container reach your host's <code>:4443</code>.</p></li>
+
+  <li><b>Grade ciphers with nmap</b>
+<pre><code>nmap --script ssl-enum-ciphers -p 4443 localhost</code></pre>
+<p class="explain">The <code>ssl-enum-ciphers</code> script lists each protocol's cipher suites and assigns an overall letter grade (A–F) like SSL Labs. A third tool agreeing is a confirmed configuration finding; one tool alone can mis-report, so corroborate (beat 5).</p></li>
+
+  <li><b>Check the application's <em>use</em> of TLS (ties to 13.3)</b>
+<pre><code>curl.exe -is -o NUL -D - http://localhost:3000/login</code></pre>
+<p class="explain"><code>-D -</code> dumps the response headers. A safe app answers plain HTTP with a <code>301/302</code> to <code>https://</code> and, over HTTPS, sets <code>Strict-Transport-Security</code> and a <code>Secure</code> session cookie. A <code>200</code> served over HTTP — or a <code>Set-Cookie</code> with no <code>Secure</code>, or a <code>WWW-Authenticate: Basic</code> — means credentials or the session can cross the wire in clear text. That captured exchange is your 13.3 evidence.</p></li>
+
+  <li><b>Separate noise from a finding, then stop</b>
+<p class="explain" style="font-family:var(--sans);">Triage what you have: a lab-only BEAST hit on an internal service is low/informational; a login that returns <code>200</code> over HTTP, a session cookie without <code>Secure</code>, or Basic auth over HTTP is a real credential-exposure finding — capture the packet. If everything had been TLS 1.2/1.3, strong ciphers, a trusted in-date cert with a matching SAN, HSTS on, and every sensitive flow over HTTPS, you'd write "transport sound." Rate each issue by real-world exploitability, not by the scanner's colour.</p></li>
+</ol>
+
+<h2><span class="num">06</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="sslscan localhost:4443">
+    <p class="task-text"><b>1.</b> Enumerate the protocols and ciphers a TLS service on port 4443 will accept.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"sslscan|testssl|sslyze", "ok":"Uses a TLS scanner", "miss":"Use sslscan (or testssl.sh / sslyze)"},
+        {"re":"(:| -p ?)4443|localhost|127\\.0\\.0\\.1", "ok":"Targets the TLS endpoint", "miss":"Point it at the host:port, e.g. localhost:4443"} ]
+    </script>
+    <p class="model-note"><code>testssl.sh https://localhost:4443</code> and <code>sslyze localhost:4443</code> are equally good answers.</p>
+  </div>
+  <div class="task" data-model="nmap --script ssl-enum-ciphers -p 4443 localhost">
+    <p class="task-text"><b>2.</b> Use nmap's cipher-enumeration script to grade the TLS configuration on port 4443.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"nmap", "ok":"Uses nmap", "miss":"Use nmap"},
+        {"re":"ssl-enum-ciphers", "ok":"Runs the cipher-enum script", "miss":"Add --script ssl-enum-ciphers"},
+        {"re":"-p ?4443", "ok":"Targets port 4443", "miss":"Scan the TLS port with -p 4443"} ]
+    </script>
+    <p class="model-note">The script grades each protocol's suites A–F, like a local SSL Labs.</p>
+  </div>
+  <div class="task" data-model="curl.exe -is -D - http://localhost:3000/login">
+    <p class="task-text"><b>3.</b> Check whether the login endpoint is reachable over plain HTTP (no redirect to HTTPS) and read its response headers.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-i|-I|--include|--head|-D", "ok":"Shows the response headers", "miss":"Dump headers with -i (or -D -)"},
+        {"re":"http://", "ok":"Requests over plain HTTP", "miss":"Target the http:// URL to see if it redirects"} ]
+    </script>
+    <p class="model-note">A safe app returns a <code>301/302</code> to <code>https://</code>; a <code>200</code> over HTTP means it serves the login in clear text.</p>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Which protocol versions should a modern service have enabled?</p>
+    <ol class="q-options">
+      <li>SSLv3 and TLS 1.0, for broad client compatibility</li>
+      <li>Only TLS 1.2 and TLS 1.3</li>
+      <li>Every version, so no client is ever turned away</li>
+      <li>TLS 1.1 and TLS 1.2 only, never 1.3</li>
+    </ol>
+    <div class="q-explain">WSTG is explicit: normally only TLS 1.2 and 1.3 should be enabled, and 1.3 is preferred (it drops CBC suites and supports post-quantum key exchange). Testing confirms the legacy ones haven't been re-enabled.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Why is "mixed active content" (an HTTP script loaded into an HTTPS page) dangerous?</p>
+    <ol class="q-options">
+      <li>It only makes the page load a little more slowly</li>
+      <li>It stops the browser from caching the page</li>
+      <li>It changes the page's language to the server default</li>
+      <li>The script travels unencrypted, so an attacker can modify it and run code in the page</li>
+    </ol>
+    <div class="q-explain">Active resources (scripts, CSS) fetched over HTTP can be rewritten in transit, giving arbitrary code execution inside the secure page. Modern browsers block it — but if the app relies on it, that's a finding.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Modern browsers validate a certificate's hostname against which field?</p>
+    <ol class="q-options">
+      <li>The Subject Alternative Name (SAN); the Common Name is ignored</li>
+      <li>The Common Name (CN) only</li>
+      <li>The certificate's serial number</li>
+      <li>The issuing CA's email address</li>
+    </ol>
+    <div class="q-explain">Browsers now read only the SAN, so a cert without a SAN that matches the host is untrusted even if the CN looks right. And remember: browse by hostname, not IP, or every cert looks invalid.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. Why is HTTP Basic authentication over plain HTTP a real finding?</p>
+    <ol class="q-options">
+      <li>Basic auth is disabled in all modern browsers</li>
+      <li>It forces the server to use a weak cipher</li>
+      <li>Credentials are Base64-<em>encoded</em>, not encrypted, so anyone on the path reads them</li>
+      <li>It always triggers an account lockout after one attempt</li>
+    </ol>
+    <div class="q-explain">Base64 is reversible encoding, not encryption. Over HTTP the <code>Authorization</code> header carries the username and password in effectively clear text, captured by any man-in-the-middle.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A session cookie is set without the <code>Secure</code> flag. What's the consequence?</p>
+    <ol class="q-options">
+      <li>The cookie can never be read by JavaScript</li>
+      <li>The browser may send it over plain HTTP, where it can be sniffed</li>
+      <li>The cookie is automatically deleted when the tab closes</li>
+      <li>The server rejects the cookie on the next request</li>
+    </ol>
+    <div class="q-explain">Without <code>Secure</code>, the browser is permitted to transmit the session ID over unencrypted HTTP — one plaintext request and an attacker on the network has the session.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 6.2)</span> Why does the cookie <code>Secure</code> flag belong to this transport test as well?</p>
+    <ol class="q-options">
+      <li>Because it changes how the cookie is encrypted at rest</li>
+      <li>Because it sets the cookie's maximum age</li>
+      <li>Because it governs whether the session ID can cross an unencrypted channel</li>
+      <li>Because it forces the cookie to use a different domain</li>
+    </ol>
+    <div class="q-explain">13.3 explicitly folds in the <code>Secure</code> flag: a session ID is sensitive data, so the control that keeps it off plain HTTP is part of testing unencrypted-channel exposure, not just session management.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 2.6)</span> HSTS plus the preload list defends against which attack on the <em>first</em> request?</p>
+    <ol class="q-options">
+      <li>A cross-site scripting payload in the URL</li>
+      <li>A SQL injection in the login form</li>
+      <li>A brute-force attack on the password</li>
+      <li>SSL stripping — downgrading that initial HTTP request before the redirect</li>
+    </ol>
+    <div class="q-explain">The plain-HTTP request before a redirect is the window an active attacker uses to strip TLS. HSTS tells the browser to use HTTPS anyway, and preloading closes the very first visit too.</div>
+  </div>
+</div>
+
+<h2><span class="num">08</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What does testing "transport layer security" actually cover?</p>
+  <p class="ivsay">"Three fronts. Server configuration — only TLS 1.2 and 1.3 with strong ciphers, none of the legacy suites behind POODLE, BEAST, CRIME, FREAK or RC4. The certificate — trusted, in date, strong enough, with a SAN that matches the host. And how the application <em>uses</em> TLS — HSTS set, HTTP redirecting to HTTPS, no mixed active content, and no sensitive data over plain HTTP. That last one is the companion test: credentials, session cookies, tokens or PII in clear text are the finding that actually costs the client."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a service's TLS?</p>
+  <p class="ivsay">"I start with an automated scanner — <code>testssl.sh</code>, <code>sslscan</code> or <code>nmap --script ssl-enum-ciphers</code> — to list and grade the protocols, ciphers and certificate in seconds. I confirm anything interesting by hand with <code>openssl s_client</code>, checking my OpenSSL actually supports the legacy option so I don't get a false negative. Then I test the app's use of TLS: request the login over HTTP and watch for a redirect, check the <code>Secure</code> flag and HSTS, look for mixed content, and capture the sensitive flows in a proxy to see what's really on the wire."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your scanner flags BEAST and POODLE as high severity on an internal app. Do you report them as high?</p>
+  <p class="ivsay">"Not blindly. Those attacks need an active man-in-the-middle and real resources, and on a modern stack they're usually only there if a legacy protocol was left on — so I confirm the weak protocol is actually negotiated, then rate it by real-world exploitability and exposure, which on an internal host is typically low or informational. I'd push far harder on a plaintext credential or a missing <code>Secure</code> flag, because that's a cheap, certain compromise. Scanner colour isn't severity — context is."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is weak transport fixed, and why does the fix work?</p>
+  <p class="ivsay">"Restrict the server to TLS 1.2 and 1.3 with a modern cipher list (follow the TLS cheat sheet / TLSRef), disable compression, and use a trusted, in-date certificate with a correct SAN and a strong key. Then make the app use it everywhere: redirect all HTTP to HTTPS, set HSTS and ideally preload, put the <code>Secure</code> flag on every cookie, and remove mixed content and any HTTP endpoint that carries secrets. It works because it removes both the weak options an attacker could force <em>and</em> the plaintext paths where data leaks regardless of how good the TLS is."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You capture the login and see the password posted to an <code>http://</code> endpoint. What do you do?</p>
+  <p class="ivsay">"That's a credential-exposure finding — likely high, because anyone on the network path captures the password. I save the exact request showing the plaintext credential as evidence, note whether the session cookie also lacks <code>Secure</code> and whether HSTS is missing (which lets an attacker keep the victim on HTTP), and check the reset and payment flows for the same slip. I rate it on real impact and a probable compliance breach, and recommend forcing HTTPS site-wide with HSTS and the <code>Secure</code> flag. I don't need a weak-cipher result to make this stick — plaintext is the whole story."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#crypto">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–4 against your <code>:4443</code> endpoint and paste the sslscan / testssl.sh / nmap output, plus the step-5 headers from Juice Shop's login. We'll triage which TLS items are real vs lab-only, and write the plaintext/<code>Secure</code>-flag issue as a 13.3 finding with the captured request as evidence.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/13-Weak_Cryptography/01-Weak_Transport_Layer_Security/">WSTG 13.1 — Weak Transport Layer Security</a> and <a href="https://wstg.owasp.org/latest/13-Weak_Cryptography/03-Sensitive_Information_Sent_via_Unencrypted_Channels/">13.3 — Sensitive Information Sent via Unencrypted Channels</a>. ~12 minutes. The 13.1 "Exploitability" note — that most protocol attacks are impractical outside a lab — is the paragraph that keeps your severities honest.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/cryptographybasics">Cryptography Basics</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Grounds the symmetric/asymmetric and key-exchange terms the scanners throw at you. There's no PortSwigger Academy lab for transport-layer testing — it's tool-based, so practise against your own local <code>openssl s_server</code> endpoint (above) or the public <a href="https://badssl.com/">badssl.com</a> demo hosts, which expose a weak cert/protocol per subdomain.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-padding-oracle-weak-primitives.html">Next: 9.2 · Padding oracle &amp; weak primitives →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

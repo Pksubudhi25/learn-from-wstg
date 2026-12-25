@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.8 · WSTG-ATHN-11 · SAML authentication</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Lesson 4.8</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · Lesson 4.8 · WSTG-ATHN-11</p>
+<h1>SAML authentication</h1>
+<p class="subtitle">The browser carries a signed statement of who you are — so the real question is whether the service provider actually checks it.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> read a SAML assertion, test signature validation, try XML signature wrapping and parser differentials, and check the assertion conditions</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/08-Authentication/11-SAML_Authentication/">WSTG 8.11</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> SAML SSO fronts a lot of enterprise portals, and a service provider that doesn't fully verify the assertion signature — or reads data a different element than it verified — is a "sign in as anyone" bypass. These are rare to find but headline-critical, and clients running Okta/Azure/Shibboleth integrations expect you to test them.
+  <strong>Interviews:</strong> "Explain XML signature wrapping" and "how do you test a SAML login" are the questions that separate senior AppSec candidates. Knowing assertion vs response signing, and the parser-differential class, lands you the role.
+  <strong>OSCP:</strong> less common on the exam, but the concept — trust a token the client carries only if its signature and conditions check out — generalises to JWT and OAuth, which are everywhere.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (4.2 &amp; 4.7)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 4.2 you forged a value the server trusted. A SAML assertion is a value the browser carries — what one thing stops you forging it?</li>
+    <li>In 4.7 you bypassed MFA by finding where a check wasn't enforced. How does that mindset map to "does the SP verify the signature it relies on?"</li>
+    <li>Why is a <em>valid</em> signature on a SAML response not the end of the story?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The IdP's digital signature over the assertion — if the SP verifies it against the IdP's key, you can't change the identity without breaking the signature. 2. Same hunt: you test whether the SP actually validates the signature, and whether it reads the identity from the <em>same</em> element it verified — a check shown but not truly enforced. 3. Because the signature might cover only part of the document, or the SP might read a different element than the one signed (signature wrapping), or two parsers might read the XML differently (parser differential) — a valid signature on the wrong data is still a bypass.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the SP must verify everything it trusts</h2>
+<p><strong>SAML 2.0</strong> is an XML standard for single sign-on: a user signs in at an <strong>identity provider (IdP)</strong>, which issues a signed <strong>assertion</strong> about the user to the <strong>service provider (SP)</strong>, which trusts it and starts a session. The catch is delivery — <em>the browser carries the <code>SAMLResponse</code> to the SP's Assertion Consumer Service (ACS) endpoint</em>, so the user (or an attacker) handles the message in transit. That makes one rule everything: <em>the SP must verify everything it relies on.</em> The bugs cluster into signature-validation failures (no check, wrong key, or the signature covers an element the SP doesn't read), <strong>XML signature wrapping</strong> (keep a valid signature but make the SP read a different, injected element), <strong>parser differentials</strong> (the verifier and the reader see different documents), and condition failures (audience, validity window, recipient, replay, issuer, <code>InResponseTo</code>). This lesson is specific to SAML; XML external entities live in XML Injection (Chapter 7), and post-login session handling in Chapter 6.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every SAML login you're authorized to test.</p>
+<div class="method">
+  <div class="mhead">Test SAML authentication — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify the SAML flow and endpoints; determine whether the SP validates the signature and that the signature covers the data it uses; determine whether it enforces the assertion conditions (audience, validity, recipient, request binding); and assess whether assertions can be replayed or accepted from an untrusted source.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The login redirect carrying a <code>SAMLRequest</code> (SP-initiated) or a POST of a <code>SAMLResponse</code> to an ACS endpoint like <code>/saml/acs</code> or <code>/saml2/consume</code> (and often <code>RelayState</code>). Metadata at paths like <code>/saml/metadata</code> lists entity IDs, endpoints and certificates. Inside the XML: <code>Issuer</code>, <code>Subject</code>/<code>NameID</code>, <code>Conditions</code> (<code>NotBefore</code>, <code>NotOnOrAfter</code>, <code>AudienceRestriction</code>), <code>SubjectConfirmationData</code> (<code>Recipient</code>, <code>InResponseTo</code>), attributes, and which elements carry a <code>Signature</code> — the <code>Response</code> and the <code>Assertion</code> can be signed separately.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Capture a login in a proxy, URL-decode and base64-decode the <code>SAMLResponse</code> to XML (SAML-tracer or Burp's SAML Raider make this editable), and read the structure. Then resend with the <code>Signature</code> element simply <em>removed</em> — a correct SP rejects it; acceptance means it doesn't verify signatures at all.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Work the signature: change a signed value (the <code>NameID</code>) leaving the signature as-is; re-sign with a self-signed certificate (SAML Raider clones one); and test the split case — a signature valid over the <code>Response</code> while the SP reads an <em>unsigned</em> <code>Assertion</code>, or vice versa. Try <em>signature wrapping</em>: keep the signed assertion but move it (into <code>Extensions</code> or after the original) and inject a modified assertion where the SP looks — try several placements. Probe <em>parser differentials</em> (comments, odd namespaces, duplicate elements — the 2025 <code>ruby-saml</code> bypass) and <code>NameID</code> comment injection (<code>user@example.com&lt;!----&gt;.attacker.com</code>). Then the conditions: wrong <code>Audience</code>, expired/early validity, mismatched <code>Recipient</code>, replay of a used assertion <code>ID</code>, missing <code>InResponseTo</code>, untrusted <code>Issuer</code>. Check <code>RelayState</code> for open redirect and test single logout.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Log in as an identity you weren't issued — change the <code>NameID</code> to another user and have the SP create or resume <em>their</em> session, or replay an assertion after logout — and capture the exact modified <code>SAMLResponse</code> plus the authenticated session it produced. An assertion the SP <em>rejected</em> is a clean negative; one it accepted with tampered identity is the critical.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>An SP that accepts unsolicited IdP-initiated responses is <em>valid</em> by design (though it drops the <code>InResponseTo</code> check and eases login CSRF) — note it, don't call it a straight bug. A small clock-skew allowance on <code>NotOnOrAfter</code> is normal. A signature you broke that the SP correctly rejected is the control working. And a tampered value that changes the signed digest and is refused proves verification is on — a negative result worth recording.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The SP verifies every message/assertion it uses against the IdP's configured certificate, reads only signed data from the same parsed document, rejects unsigned assertions, enforces <code>Audience</code>/<code>Recipient</code>/<code>Issuer</code>/validity and <code>InResponseTo</code>, records assertion IDs to block replay, disables DTDs/external entities, rejects XSLT transforms, maps users by a stable unique ID, and constrains <code>RelayState</code>. Then the SAML integration is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A SAML validation flaw is "sign in as anyone" — authentication bypass to any account, including administrators, on every application behind that SSO. It needs no password and often no interaction with the real user, so a single flaw in the SP compromises the whole federated estate it protects.</div></div>
+</div>
+
+<h2><span class="num">03</span>The assertion, and the four ways SPs get it wrong</h2>
+<table>
+  <thead><tr><th>Failure class</th><th>The test</th><th>Secure behaviour</th></tr></thead>
+  <tbody>
+    <tr><td><b>No / weak signature check</b></td><td>Strip the <code>Signature</code>; re-sign with your own cert</td><td>Verify against the IdP's configured key; reject unsigned</td></tr>
+    <tr><td><b>Signed ≠ read</b></td><td>Sign the <code>Response</code>, read an unsigned <code>Assertion</code> (or vice versa)</td><td>Use only data the signature covers</td></tr>
+    <tr><td><b>Signature wrapping</b></td><td>Move the signed element; inject a modified one where the SP looks</td><td>Read identity from the same element that was verified</td></tr>
+    <tr><td><b>Parser differential</b></td><td>Comments / namespaces that verifier &amp; reader interpret differently</td><td>One parsed document for verify and read; patched library</td></tr>
+    <tr><td><b>Weak conditions</b></td><td>Wrong audience, expired, replayed, bad issuer, no <code>InResponseTo</code></td><td>Enforce every condition; record IDs to block replay</td></tr>
+  </tbody>
+</table>
+<p class="muted">The classic takeaway from the research (<em>"Be Whoever You Want to Be"</em>, and GitHub's 2025 parser-differential work) is that a <b>valid signature over the wrong data</b> is the whole game: the SP checks a signature that passes, but the identity it then trusts came from an element the signature never covered. The <code>NameID</code> comment trick — <code>user@example.com&lt;!----&gt;.attacker.com</code> read as <code>user@example.com</code> — is the same idea in miniature, and the signature still verifies because canonicalization drops comments.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 280" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The SAML SSO flow and where an attacker tampers with the assertion the browser carries">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">SAML SSO — the browser carries the assertion, so the SP must verify it</text>
+
+  <g>
+    <rect x="30" y="48" width="130" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="95" y="68" text-anchor="middle" font-weight="700">IdP</text>
+    <text x="95" y="84" text-anchor="middle" fill="var(--muted)" font-size="11">signs assertion</text>
+  </g>
+  <text x="178" y="73" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="196" y="48" width="150" height="46" rx="6" fill="none" stroke="var(--accent)"/>
+    <text x="271" y="68" text-anchor="middle" font-weight="700">Browser (attacker)</text>
+    <text x="271" y="84" text-anchor="middle" fill="var(--muted)" font-size="11">holds SAMLResponse</text>
+  </g>
+  <text x="364" y="73" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="382" y="48" width="150" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="457" y="68" text-anchor="middle" font-weight="700">SP · ACS endpoint</text>
+    <text x="457" y="84" text-anchor="middle" fill="var(--muted)" font-size="11">/saml/acs</text>
+  </g>
+  <text x="550" y="73" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="568" y="48" width="56" height="46" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="596" y="70" text-anchor="middle" font-weight="700">Session</text>
+  </g>
+
+  <text x="271" y="118" text-anchor="middle" fill="var(--accent)" font-size="11">↓ attacker edits the message in transit</text>
+
+  <g font-size="10.5">
+    <rect x="30" y="134" width="138" height="54" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="99" y="153" text-anchor="middle" font-weight="700">strip signature</text>
+    <text x="99" y="168" text-anchor="middle" fill="var(--muted)">SP checks none?</text>
+    <text x="99" y="180" text-anchor="middle" fill="var(--muted)">→ forge NameID</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="178" y="134" width="138" height="54" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="247" y="153" text-anchor="middle" font-weight="700">sig wrapping</text>
+    <text x="247" y="168" text-anchor="middle" fill="var(--muted)">move signed elt,</text>
+    <text x="247" y="180" text-anchor="middle" fill="var(--muted)">inject fake one</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="326" y="134" width="138" height="54" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="395" y="153" text-anchor="middle" font-weight="700">parser diff</text>
+    <text x="395" y="168" text-anchor="middle" fill="var(--muted)">verifier ≠ reader</text>
+    <text x="395" y="180" text-anchor="middle" fill="var(--muted)">comment in NameID</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="474" y="134" width="150" height="54" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="549" y="153" text-anchor="middle" font-weight="700">weak conditions</text>
+    <text x="549" y="168" text-anchor="middle" fill="var(--muted)">replay · wrong</text>
+    <text x="549" y="180" text-anchor="middle" fill="var(--muted)">audience/issuer</text>
+  </g>
+
+  <rect x="30" y="212" width="594" height="48" rx="8" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="327" y="233" text-anchor="middle" font-weight="700">The one rule: read identity only from the element whose signature you verified, against the IdP's key</text>
+  <text x="327" y="251" text-anchor="middle" fill="var(--muted)" font-size="11">a valid signature over the wrong data is still "sign in as anyone"</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — decode and tamper a SAML assertion</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>SAML needs a real IdP/SP pair, so this is a <b>Burp</b>-driven test against any SAML login you're authorized to assess (a client SSO in scope, or a lab such as a local Keycloak/SimpleSAMLphp SP). Install the <b>SAML Raider</b> Burp extension and the <b>SAML-tracer</b> browser extension. <code>curl.exe</code> / <code>base64</code> decode the message by hand so you understand what the tools automate. Only tamper with an account you're permitted to test.</p></div>
+
+<ol class="steps">
+  <li><b>Capture and decode the SAMLResponse (beat 3)</b>
+<pre><code><span class="c"># grab the base64 SAMLResponse form field from the POST to the ACS endpoint, then:</span>
+echo "&lt;base64-SAMLResponse&gt;" | base64 -d</code></pre>
+<p class="explain">URL-decode then base64-decode to get the XML. Read the <code>Issuer</code>, <code>NameID</code>, <code>Conditions</code> and which elements carry a <code>&lt;Signature&gt;</code>. SAML Raider shows this decoded and editable; decoding once by hand teaches you the structure the tool manipulates.</p></li>
+
+  <li><b>Strip the signature and resend</b>
+<pre><code><span class="c"># in SAML Raider: "Remove Signatures", then forward the request to the ACS endpoint</span></code></pre>
+<p class="explain">The most basic check: delete the <code>&lt;Signature&gt;</code> element and submit. A correct SP rejects an unsigned assertion. If it logs you in, the SP doesn't verify signatures at all — a critical bypass, because you can now set any <code>NameID</code>.</p></li>
+
+  <li><b>Tamper the identity, keep the signature</b>
+<pre><code><span class="c"># change &lt;NameID&gt;you@test&lt;/NameID&gt; to &lt;NameID&gt;admin@test&lt;/NameID&gt;, leave Signature unchanged</span></code></pre>
+<p class="explain">If the SP accepts a changed <code>NameID</code> with the original signature, it isn't verifying the signature against the modified data — you've logged in as <code>admin</code>. If it rejects it (the digest no longer matches), verification is on; move to wrapping.</p></li>
+
+  <li><b>Try XML signature wrapping (SAML Raider)</b>
+<pre><code><span class="c"># keep the signed Assertion; copy it aside (e.g. into Extensions) and inject a modified</span>
+<span class="c"># assertion where the SP's logic reads identity. Try several placements.</span></code></pre>
+<p class="explain">Wrapping keeps a signature that <em>verifies</em> but makes the SP read identity from an <em>injected</em> element. SAML Raider automates the common layouts. Whether it works depends on the XML library and whether the SP selects elements by position or by <code>ID</code> reference — so try multiple placements before concluding it's safe.</p></li>
+
+  <li><b>Test the conditions and replay</b>
+<pre><code><span class="c"># resend a used assertion ID; send one with a wrong Audience / expired NotOnOrAfter</span></code></pre>
+<p class="explain">Even with signatures solid, replay the same assertion <code>ID</code> (including after logout), and send one issued for a different <code>Audience</code> or past its <code>NotOnOrAfter</code>. Each that the SP accepts is a finding — the SP trusts a signature but not the constraints that scope it to this login.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You decoded the assertion, stripped and re-signed, tried identity tampering, signature wrapping, parser differentials and the condition checks. Any accepted tamper is a "sign in as anyone" critical for the TCS template, with the modified <code>SAMLResponse</code> and the authenticated session as proof. Where the SP verifies against the IdP key, reads only signed data, and enforces every condition, write "SAML integration sound" — noting IdP-initiated acceptance as an informational point.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='echo "PHNhbWxwOlJlc3BvbnNl..." | base64 -d'>
+    <p class="task-text"><b>1.</b> Decode a captured base64 <code>SAMLResponse</code> back to XML so you can inspect the assertion.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"base64|FromBase64String|openssl|decode", "ok":"Base64-decodes the value", "miss":"Base64-decode the SAMLResponse"},
+        {"re":"-d|--decode|-D|-d ", "ok":"Decode mode", "miss":"Use the decode flag (base64 -d)"},
+        {"re":"saml|PHNhbWx|SAMLResponse|echo|cat", "ok":"Feeds it the SAML value", "miss":"Pass the captured SAMLResponse value"} ]
+    </script>
+    <p class="model-note">URL-decode first if needed; a Redirect-binding <code>SAMLRequest</code> is also deflate-compressed.</p>
+  </div>
+  <div class="task" data-model='SAML Raider: Remove Signatures, then change NameID to admin@test and forward to /saml/acs'>
+    <p class="task-text"><b>2.</b> Describe the signature-stripping test: what you remove, what you change, and where you send it.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"[Rr]emove|strip|delete", "ok":"Removes the signature", "miss":"Remove/strip the Signature element"},
+        {"re":"[Ss]ignature", "ok":"Targets the signature", "miss":"Name the Signature element"},
+        {"re":"NameID|admin|identity|Assertion", "ok":"Tampers the identity", "miss":"Change the NameID/identity"},
+        {"re":"acs|consume|ACS|forward|resend", "ok":"Sends it to the SP", "miss":"Send the modified response to the ACS endpoint"} ]
+    </script>
+    <p class="model-note">Acceptance of an unsigned, identity-changed response = the SP never verifies signatures. A rejection means move to wrapping.</p>
+  </div>
+  <div class="task" data-model='Signature wrapping: keep the signed Assertion, move it into Extensions, inject a modified Assertion where the SP reads identity'>
+    <p class="task-text"><b>3.</b> Describe an XML signature wrapping attempt against the assertion.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"wrap|wrapping|move|copy|relocate", "ok":"Describes relocating the signed element", "miss":"Move/relocate the signed element"},
+        {"re":"[Ss]ignature|signed", "ok":"Keeps the valid signature", "miss":"Keep the validly signed element"},
+        {"re":"inject|modified|fake|second|Assertion", "ok":"Injects an unsigned element the SP reads", "miss":"Inject a modified element where the SP reads identity"} ]
+    </script>
+    <p class="model-note">The signature still verifies; the SP reads the injected element. Try several placements — behaviour depends on the XML library.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. In SAML, what is the service provider (SP) actually trusting at login?</p>
+    <ol class="q-options">
+      <li>The user's password, forwarded from the IdP in cleartext</li>
+      <li>A signed assertion about the user, carried to the SP by the browser</li>
+      <li>The TLS certificate of the user's browser</li>
+      <li>A session cookie set directly by the identity provider</li>
+    </ol>
+    <div class="q-explain">The IdP issues a signed assertion; the browser delivers it to the SP's ACS endpoint. Because the browser (and attacker) handles it, the SP must verify everything it relies on.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. You remove the <code>&lt;Signature&gt;</code> element and change the <code>NameID</code>, and the SP logs you in. What does that prove?</p>
+    <ol class="q-options">
+      <li>The SP does not verify signatures, so you can forge any identity</li>
+      <li>The SP uses a stronger signature algorithm than expected</li>
+      <li>The IdP's certificate has expired</li>
+      <li>The assertion was correctly rejected for replay</li>
+    </ol>
+    <div class="q-explain">An SP that accepts an unsigned, identity-changed assertion isn't verifying signatures at all — the most direct SAML bypass, letting you set any <code>NameID</code>.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">3. What is XML signature wrapping?</p>
+    <ol class="q-options">
+      <li>Encrypting the whole assertion so the SP cannot read it</li>
+      <li>Compressing the SAMLResponse to fit a smaller form field</li>
+      <li>Keeping a validly signed element but making the SP read a different, injected element</li>
+      <li>Signing the response twice with two different keys</li>
+    </ol>
+    <div class="q-explain">The attacker relocates the signed element so the signature still verifies, then injects an unsigned element that the SP's logic reads for identity — a valid signature over data the SP doesn't actually use.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. Why is a <em>parser differential</em> dangerous in a SAML SP?</p>
+    <ol class="q-options">
+      <li>It makes the assertion too large to transmit</li>
+      <li>It forces the IdP to re-sign the assertion</li>
+      <li>It encrypts the NameID so the SP can't map the user</li>
+      <li>The parser that verifies the signature and the one that reads the data see different documents</li>
+    </ol>
+    <div class="q-explain">If verification and business logic use different XML parsers, markup like comments or odd namespaces can make them disagree — the 2025 ruby-saml bypass. The signature verifies against one view while identity is read from another.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Besides the signature, which assertion condition stops an assertion issued for a <em>different</em> application being reused against this SP?</p>
+    <ol class="q-options">
+      <li>The <code>NotBefore</code> timestamp</li>
+      <li>The <code>AudienceRestriction</code> / <code>Audience</code> value</li>
+      <li>The <code>RelayState</code> parameter</li>
+      <li>The HTTP <code>Referer</code> header</li>
+    </ol>
+    <div class="q-explain">The <code>Audience</code> scopes the assertion to a specific SP. If it isn't enforced, an assertion minted for another SP can be replayed here — a signature alone doesn't bind it to this application.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 4.7)</span> How is testing SAML signature validation the same mindset as the MFA enforcement test in 4.7?</p>
+    <ol class="q-options">
+      <li>Both ask whether the server truly enforces a check it appears to perform</li>
+      <li>Both require brute-forcing a six-digit code</li>
+      <li>Both only apply to mobile applications</li>
+      <li>Both depend on the account lockout being disabled</li>
+    </ol>
+    <div class="q-explain">4.7 asked whether MFA is actually enforced on every path; here you ask whether the SP actually verifies the signature it relies on, and reads only what it verified. Same hunt for a check that's displayed but not truly enforced.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 4.2)</span> The <code>NameID</code> comment trick (<code>user@example.com&lt;!----&gt;.attacker.com</code>) echoes which 4.2 idea?</p>
+    <ol class="q-options">
+      <li>Brute-forcing a password with a dictionary</li>
+      <li>Forcing an account lockout to deny service</li>
+      <li>Exploiting how two components interpret the same value differently</li>
+      <li>Predicting a linearly increasing session ID</li>
+    </ol>
+    <div class="q-explain">Like the loose-comparison and parser quirks in 4.2, it exploits a difference in interpretation: canonicalization drops the comment so the signature still verifies, while the SP's reader returns only the text before it — a different identity.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">How does SAML SSO work, and where does trust actually sit?</p>
+  <p class="ivsay">"The user authenticates at the identity provider, which issues a digitally signed XML assertion about them. The browser carries that assertion to the service provider's ACS endpoint, and the SP starts a session based on it. Trust sits entirely in the SP correctly verifying the assertion — because the message passes through the browser, an attacker can edit it in transit. So the whole security model reduces to one rule: the SP must verify the signature against the IdP's key and only use data that signature actually covers."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a SAML login?</p>
+  <p class="ivsay">"I capture a login in Burp, decode the <code>SAMLResponse</code>, and read the assertion — issuer, NameID, conditions, and which elements are signed. Then I attack the signature: strip it, change a signed value and keep the old signature, and re-sign with my own certificate using SAML Raider. I try XML signature wrapping — move the signed element and inject a modified one where the SP reads identity — and parser differentials like comment injection in the NameID. Finally the conditions: wrong audience, expired or early validity, mismatched recipient, replay of a used ID, missing InResponseTo, untrusted issuer. I confirm by signing in as an identity I wasn't issued."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You change the NameID and the SP rejects it. Does that mean SAML is secure here?</p>
+  <p class="ivsay">"No — it only means the basic signature check is on. The dangerous bugs survive a passing signature: signature wrapping, where I keep a valid signature but make the SP read an injected element, and parser differentials, where the verifier and the reader see different documents. So after a clean rejection I try multiple wrapping placements, comment and namespace tricks, and check the library version against known bypasses like the ruby-saml one. I also verify the conditions — a valid signature on a replayable or wrong-audience assertion is still a finding. Signature-verifies is a starting point, not a conclusion."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is a SAML SP hardened against these attacks?</p>
+  <p class="ivsay">"Verify the signature on every message and assertion the SP uses, against the IdP's configured certificate, and use only data the signature covers. Read the assertion from the same parsed document used to verify it, reject unsigned assertions and XSLT transforms, and disable DTDs and external entities. Use a maintained, patched SAML library. Enforce audience, recipient, issuer and the validity window, check InResponseTo for SP-initiated flows, and record assertion IDs to block replay. Map users by a stable unique identifier, don't let assertion attributes grant privileges the app should control, and allow only expected RelayState values."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">On a client SSO you find the SP reads the <code>NameID</code> from an assertion whose signature only covers the <code>Response</code>. What do you report?</p>
+  <p class="ivsay">"A signature-coverage flaw leading to authentication bypass. The SP trusts a signature that doesn't cover the data it actually reads, so I can inject or alter the unsigned assertion's <code>NameID</code> and sign in as anyone while the response-level signature still verifies. I'd confirm on a test account by changing the identity in the unsigned element and showing the SP creates that user's session, capturing the modified response and the result. I'd rate it critical — it's 'sign in as anyone' across everything behind the SSO — and recommend the SP verify and read the same signed assertion, rejecting responses where the used data isn't covered by a valid signature."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#authn">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>If you have a SAML lab or an in-scope client SSO, paste a decoded (sanitised) assertion and tell me which elements are signed. We'll plan the signature, wrapping and condition tests together, and write up any accepted tamper as a "sign in as anyone" finding for the TCS template — and talk through how SAML's trust model maps onto JWT and OAuth, which you'll meet in Chapters 6 and 5.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/08-Authentication/11-SAML_Authentication/">WSTG 8.11 — SAML Authentication</a>. ~15 minutes. The "Test for XML Signature Wrapping" and "Test Signature Validation" sections are the crux; follow the linked GitHub Security Lab write-up on parser differentials for the modern version of the attack.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="muted" style="margin:.25rem 0;">Neither PortSwigger nor TryHackMe has a dedicated SAML lab — it needs a real IdP/SP pair.</p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">Local</span> Stand up a SAML SP (SimpleSAMLphp or Keycloak) in Docker and attack it with the <a href="https://github.com/CompassSecurity/SAMLRaider">SAML Raider</a> Burp extension — strip signatures, wrap, and tamper conditions against an account you control.</p>
+</div>
+
+<div class="next">
+  <a href="0007-multi-factor-authentication.html">← 4.7 · Multi-factor authentication</a>
+  <a href="0009-passkeys-webauthn.html">Next: 4.9 · Passkeys &amp; WebAuthn →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

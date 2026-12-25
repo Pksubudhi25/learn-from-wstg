@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.6 · WSTG-SESS-10 · JSON Web Tokens</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 6 · Session Management</a>
+  <span>›</span><span>Lesson 6.6</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 6 · Session Management · Lesson 6.6 · WSTG-SESS-10</p>
+<h1>JSON Web Tokens</h1>
+<p class="subtitle">A signed JSON token is only as strong as the check on its signature — and apps get that check wrong constantly.</p>
+<div class="meta">
+  <span><b>Time</b> ~50 min</span>
+  <span><b>You'll be able to</b> read a JWT's claims, and test it for unverified signatures, the <code>none</code> algorithm, key confusion and weak secrets</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/10-Session_Management/10-JSON_Web_Tokens/">WSTG 10.10</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> JWTs are everywhere on modern REST APIs, and because they authenticate the user, one signature mistake is a complete compromise. Changing <code>sub</code> from your name to <code>administrator</code> and having the server accept it — because it <em>decodes</em> instead of <em>verifies</em>, or honours <code>alg:none</code> — is a critical finding you can prove in seconds and write up cleanly for the TCS template.
+  <strong>Interviews:</strong> "Name the ways a JWT implementation goes wrong" is a standard senior-level question. The six-point answer — <em>info leakage, unverified signature, <code>none</code> algorithm, algorithm confusion, weak HMAC secret, missing <code>exp</code> check</em> — is exactly what they want.
+  <strong>OSCP / engagements:</strong> a forged JWT is admin access with no password; it's one of the fastest escalations on a token-based app.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (6.1 &amp; 6.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>From 6.1: you decoded a JWT payload and saw a role and a password hash. Was that payload secret?</li>
+    <li>What's the difference between <em>decoding</em> a JWT and <em>verifying</em> it?</li>
+    <li>From 6.4: why doesn't changing a JWT's <code>exp</code> claim prove whether the timeout is enforced?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. No — the payload is base64url-encoded, not encrypted; the signature stops tampering, not reading. 2. Decoding just base64-expands the parts (<code>jwt.decode()</code>); verifying checks the signature against a key before trusting the claims (<code>jwt.verify()</code>). Trusting a decoded-but-unverified token is <em>the</em> JWT bug. 3. Editing <code>exp</code> breaks the signature, so a rejection only shows the signature is checked — you must replay the untampered token after <code>exp</code> passes.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the signature is the whole game</h2>
+<p>A JWT is three base64url parts — <strong>header</strong>.<strong>payload</strong>.<strong>signature</strong> — separated by dots. The header names the signing algorithm (<code>HS256</code>, <code>RS256</code>, …); the payload holds the claims (<code>sub</code>, <code>role</code>, <code>iat</code>, <code>exp</code>); the signature is computed over the first two with a key. Because the token travels with the client and carries the user's identity, the <em>only</em> thing stopping an attacker from rewriting "I am wiener" to "I am administrator" is the server correctly verifying that signature. Nearly every JWT finding is a failure of that check: the server decodes without verifying, accepts <code>alg:none</code> (no signature at all), is confused into verifying an <code>RS256</code> token as <code>HS256</code> using the public key as the HMAC secret, or signs with a weak secret you can brute-force. On top of that, the payload is readable by anyone (info leakage), and <code>exp</code> is worthless unless the server actually checks it. Read it, then attack the signature.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test JSON Web Tokens — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether the JWT exposes sensitive information in its claims, and whether it can be tampered with or forged — because the server fails to verify the signature, accepts <code>none</code>, can be confused about the algorithm, or uses a guessable key.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The session cookie or <code>Authorization: Bearer</code> header carrying a <code>eyJ…</code> value with two dots. Read the header's <code>alg</code> and the payload's claims. Tells: sensitive data in the payload (<code>role</code>, email, a hash), an <code>HS*</code> or <code>RS*</code> algorithm, a short or default-looking secret, no <code>exp</code> or an <code>exp</code> that's never enforced.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Decode all three parts and review the payload for leaked data. Then run the key test: change one payload claim (e.g. <code>sub</code>) <em>without</em> touching the signature and resend. If the server accepts the modified token, it's decoding instead of verifying — the most serious JWT flaw.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Climb the ladder: set <code>alg</code> to <code>none</code> (and case variants like <code>NoNe</code>) and strip the signature; attempt an <code>RS256→HS256</code> key-confusion forgery using the public key as the HMAC secret; brute-force a weak <code>HS256</code> secret with a wordlist; try <code>kid</code>/<code>jku</code>/<code>x5u</code> header injection to point verification at a key you control. For lifetime, replay the untampered token after <code>exp</code> has passed.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>A forgery is confirmed when a token <em>you</em> signed or altered grants access you shouldn't have — the admin panel loads, or a privileged action completes — end-to-end. Reading leaked claims is a finding in itself, but a signature bypass is only real once the forged token actually works against the server.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A modified token rejected only because the signature broke — that means verification works (good), not that a timeout or claim check runs. The <code>none</code>-case bypass only helps if the library matches <code>alg</code> case-insensitively; a compliant one rejects <code>NoNe</code>. The ECDSA "psychic signature" (CVE-2022-21449) needs a vulnerable Java 15–18, and a rejected DER form doesn't prove safety — test the raw form too. A readable payload is leakage, not forgeability.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The payload holds no sensitive data, every tampered token (changed claim, <code>none</code>, case variant, key confusion) is rejected, the HMAC secret resists a strong wordlist, no header-injection vector points verification at an attacker key, and <code>exp</code> is enforced on replay. Then the JWT implementation is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A forgeable JWT is a total authentication bypass: an attacker mints a token for any user, including an administrator, and gains full access with no credentials. Even without forgery, a readable payload leaks identities, roles and sometimes secrets to anyone who captures the token.</div></div>
+</div>
+
+<h2><span class="num">03</span>The attack ladder, and what each needs</h2>
+<table>
+  <thead><tr><th>Attack</th><th>The flaw it exploits</th><th>The move</th></tr></thead>
+  <tbody>
+    <tr><td><b>Info leakage</b></td><td>Payload is encoded, not encrypted</td><td>Decode and read it — never trust the data is hidden</td></tr>
+    <tr><td><b>Unverified signature</b></td><td>Server uses <code>decode()</code>, not <code>verify()</code></td><td>Change a claim, leave the signature, resend — accepted?</td></tr>
+    <tr><td><b>None algorithm</b></td><td>Server honours <code>alg:none</code></td><td>Set <code>alg</code> to <code>none</code>/<code>NoNe</code>, drop the signature (keep the trailing dot)</td></tr>
+    <tr><td><b>Algorithm confusion</b></td><td>Server doesn't pin the algorithm; public key is known</td><td>Re-sign an <code>RS256</code> token as <code>HS256</code> using the public key as the HMAC secret</td></tr>
+    <tr><td><b>Weak HMAC secret</b></td><td>Short/default signing key</td><td>Brute-force the secret (hashcat <code>-m 16500</code>, jwt_tool), then sign at will</td></tr>
+    <tr><td><b>Header injection</b></td><td><code>kid</code>/<code>jku</code>/<code>x5u</code> trusted from the token</td><td>Point verification at a key you control (path traversal, SQLi in <code>kid</code>, attacker <code>jku</code>)</td></tr>
+    <tr><td><b>Missing <code>exp</code> check</b></td><td>Lifetime claim never enforced</td><td>Replay the untampered token after its <code>exp</code> has passed</td></tr>
+  </tbody>
+</table>
+<p class="muted">Two reminders from WSTG. The algorithm table: <code>HSxxx</code> is HMAC with a shared secret; <code>RSxxx</code>/<code>PSxxx</code>/<code>ESxxx</code>/<code>EdDSA</code> are public-key signatures — the confusion attack turns a public-key token into an HMAC one. And <code>none</code> is case-sensitive per RFC 7515, so a correct library rejects <code>NoNe</code>; it's only a bypass when the server blocks the exact string <code>none</code> but matches algorithms case-insensitively.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 310" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Anatomy of a JWT — header, payload, signature — with the attack that targets each part">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Anatomy of a JWT — and where each attack lands</text>
+
+  <g font-family="var(--mono)" font-size="11">
+    <rect x="30" y="42" width="170" height="30" rx="5" fill="var(--accent)" opacity="0.14" stroke="var(--accent)"/>
+    <text x="115" y="61" text-anchor="middle" font-weight="700">header</text>
+    <text x="206" y="61" text-anchor="middle" fill="var(--muted)">.</text>
+    <rect x="216" y="42" width="210" height="30" rx="5" fill="var(--accent)" opacity="0.08" stroke="var(--accent)"/>
+    <text x="321" y="61" text-anchor="middle" font-weight="700">payload</text>
+    <text x="432" y="61" text-anchor="middle" fill="var(--muted)">.</text>
+    <rect x="442" y="42" width="168" height="30" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="526" y="61" text-anchor="middle" font-weight="700">signature</text>
+  </g>
+
+  <text x="115" y="88" text-anchor="middle" fill="var(--muted)" font-size="14">↓</text>
+  <text x="321" y="88" text-anchor="middle" fill="var(--muted)" font-size="14">↓</text>
+  <text x="526" y="88" text-anchor="middle" fill="var(--muted)" font-size="14">↓</text>
+
+  <g>
+    <rect x="30" y="96" width="170" height="92" rx="7" fill="none" stroke="var(--rule)"/>
+    <text x="115" y="114" text-anchor="middle" font-weight="700" font-size="11">alg, typ</text>
+    <text x="115" y="134" text-anchor="middle" fill="var(--muted)" font-size="10">alg:none</text>
+    <text x="115" y="150" text-anchor="middle" fill="var(--muted)" font-size="10">RS→HS confusion</text>
+    <text x="115" y="166" text-anchor="middle" fill="var(--muted)" font-size="10">kid/jku/x5u inject</text>
+  </g>
+  <g>
+    <rect x="216" y="96" width="210" height="92" rx="7" fill="none" stroke="var(--rule)"/>
+    <text x="321" y="114" text-anchor="middle" font-weight="700" font-size="11">claims</text>
+    <text x="321" y="134" text-anchor="middle" fill="var(--muted)" font-size="10">read leaked role / email / hash</text>
+    <text x="321" y="150" text-anchor="middle" fill="var(--muted)" font-size="10">change sub → administrator</text>
+    <text x="321" y="166" text-anchor="middle" fill="var(--muted)" font-size="10">replay after exp</text>
+  </g>
+  <g>
+    <rect x="442" y="96" width="168" height="92" rx="7" fill="none" stroke="var(--rule)"/>
+    <text x="526" y="114" text-anchor="middle" font-weight="700" font-size="11">the check</text>
+    <text x="526" y="134" text-anchor="middle" fill="var(--muted)" font-size="10">decode() not verify()?</text>
+    <text x="526" y="150" text-anchor="middle" fill="var(--muted)" font-size="10">weak HMAC secret?</text>
+    <text x="526" y="166" text-anchor="middle" fill="var(--muted)" font-size="10">brute-force &amp; re-sign</text>
+  </g>
+
+  <rect x="30" y="206" width="580" height="44" rx="6" fill="var(--bad-soft)" opacity="0.5" stroke="var(--bad)"/>
+  <text x="320" y="228" text-anchor="middle" font-weight="700" fill="var(--bad)">If the signature isn't truly verified…</text>
+  <text x="320" y="246" text-anchor="middle" fill="var(--muted)" font-size="11">any claim is yours to rewrite — sub: wiener → administrator → full account takeover</text>
+
+  <rect x="30" y="260" width="580" height="44" rx="6" fill="var(--ok-soft)" opacity="0.6" stroke="var(--ok)"/>
+  <text x="320" y="282" text-anchor="middle" font-weight="700" fill="var(--ok)">Sound implementation</text>
+  <text x="320" y="300" text-anchor="middle" fill="var(--muted)" font-size="11">verify() with a pinned algorithm &amp; strong key · reject none · enforce exp · no secrets in payload</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — read, then forge, a Juice Shop JWT</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Juice Shop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>) issues an <code>RS256</code> JWT and is the canonical JWT playground. Install <code>jwt_tool</code> in <code>wsl</code> (<code>pip install jwt_tool</code> or clone ticarpi/jwt_tool), and <code>hashcat</code> is already in your local toolkit for secret cracking. The PortSwigger JWT labs (Practice box) give you Burp's JWT Editor and a clean target for each attack.</p></div>
+
+<ol class="steps">
+  <li><b>Capture and decode the token</b>
+<pre><code><span class="c"># jwt_tool prints the decoded header and payload and highlights issues</span>
+python3 jwt_tool.py eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ3aWVuZXIifQ.&lt;sig&gt;</code></pre>
+<p class="explain">Beat 3. Read the header's <code>alg</code> (Juice Shop uses <code>RS256</code>) and the payload claims — on Juice Shop the payload leaks the user's <code>email</code>, <code>role</code> and a password hash. That's an information-leakage finding on its own (10.10's first objective), before any forgery.</p></li>
+
+  <li><b>Test unverified signature — change a claim, keep the signature</b>
+<pre><code><span class="c"># flip a claim in the payload WITHOUT re-signing, then send it to a protected endpoint</span>
+python3 jwt_tool.py &lt;token&gt; -I -pc role -pv admin   <span class="c"># tamper role=admin, leave the sig</span></code></pre>
+<p class="explain">The single most serious JWT test. If the server accepts the altered token, it's calling <code>decode()</code> not <code>verify()</code> — you can set any claim. Send the result to an admin-only route (Juice Shop <code>/#/administration</code>) and watch whether it loads.</p></li>
+
+  <li><b>Try the <code>none</code> algorithm</b>
+<pre><code><span class="c"># -X a rewrites alg to none and strips the signature (keeps the trailing dot)</span>
+python3 jwt_tool.py &lt;token&gt; -X a</code></pre>
+<p class="explain">Climb the ladder (beat 4). If the server honours <code>alg:none</code>, an unsigned token is accepted and you can set any claim freely. Also try case variants (<code>NoNe</code>) — that only works if the library blocks the exact string <code>none</code> but compares algorithms case-insensitively.</p></li>
+
+  <li><b>Algorithm confusion — RS256 verified as HS256</b>
+<pre><code><span class="c"># sign the token with HS256 using the server's PUBLIC key as the HMAC secret</span>
+python3 jwt_tool.py &lt;token&gt; -X k -pk public.pem</code></pre>
+<p class="explain">Juice Shop's public key is recoverable (recon 1.5 / <code>/encryptionkeys</code>). If the server doesn't pin the algorithm, it verifies an <code>HS256</code> token using that public key as the secret — which <em>you</em> also hold — so you can sign a forged admin token it will accept. This is the classic RS→HS confusion.</p></li>
+
+  <li><b>Weak HMAC secret — brute-force it</b>
+<pre><code><span class="c"># for an HS256 token, crack the signing secret with a wordlist (mode 16500 = JWT)</span>
+hashcat -a 0 -m 16500 &lt;hs256-token&gt; /usr/share/wordlists/rockyou.txt</code></pre>
+<p class="explain">For any HMAC-signed token, the signature's strength is the secret's strength. If hashcat (or jwt_tool's <code>-C -d wordlist</code>) recovers it, you can mint and sign arbitrary tokens — complete compromise. A strong, random secret is what makes this fail.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You read the claims and climbed the ladder — tamper-without-resign, <code>none</code>, key confusion, weak secret, plus an <code>exp</code> replay from lesson 6.4. Write "not applicable" only when every forged variant is rejected, the secret survives a strong wordlist, no <code>kid</code>/<code>jku</code> vector points at your key, and the payload holds nothing sensitive. Here Juice Shop fails several, so document each working forgery with the request and the admin content it unlocked — and with that, <strong>Chapter 6 is done</strong>.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="python3 jwt_tool.py eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ3aWVuZXIifQ.AbC123">
+    <p class="task-text"><b>1.</b> Decode a captured JWT to read its header and payload.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"jwt_tool|jwt\\.io|cut|base64", "ok":"Uses a JWT decoder", "miss":"Use jwt_tool (or cut+base64 the parts)"},
+        {"re":"ey[A-Za-z0-9]", "ok":"Passes the token", "miss":"Give it the JWT (it starts with ey...)"} ]
+    </script>
+    <p class="model-note">Manual equivalent: <code>echo $JWT | cut -d. -f1,2 | tr . '\n' | base64 -d</code>.</p>
+  </div>
+  <div class="task" data-model="python3 jwt_tool.py eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ3aWVuZXIifQ.AbC123 -X a">
+    <p class="task-text"><b>2.</b> Forge a variant that sets the algorithm to <code>none</code> and strips the signature.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"jwt_tool|jwt", "ok":"Uses jwt_tool", "miss":"Use jwt_tool"},
+        {"re":"ey[A-Za-z0-9]", "ok":"Passes the token", "miss":"Include the JWT to modify"},
+        {"re":"-X ?a|none|alg", "ok":"Targets the none-algorithm attack", "miss":"Use -X a (the none-algorithm attack)"} ]
+    </script>
+    <p class="model-note">By hand: set the header <code>alg</code> to <code>none</code>, re-encode, and leave the signature empty after the final dot.</p>
+  </div>
+  <div class="task" data-model="hashcat -a 0 -m 16500 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ3aWVuZXIifQ.sig jwt.secrets.list">
+    <p class="task-text"><b>3.</b> Brute-force the HMAC secret of an <code>HS256</code> token with a wordlist.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"hashcat|jwt_tool|john", "ok":"Uses a cracking tool", "miss":"Use hashcat (or jwt_tool -C / John)"},
+        {"re":"16500|-C|crack|secret", "ok":"Targets JWT HMAC cracking", "miss":"Select JWT mode (hashcat -m 16500)"},
+        {"re":"\\.txt|\\.list|wordlist|rockyou|secrets", "ok":"Supplies a wordlist", "miss":"Point it at a wordlist file"} ]
+    </script>
+    <p class="model-note">Recover the secret and you can sign any token the server will trust.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What are the three dot-separated parts of a JWT?</p>
+    <ol class="q-options">
+      <li>Key, salt, hash</li>
+      <li>Username, role, expiry</li>
+      <li>Header, payload, signature</li>
+      <li>Issuer, audience, nonce</li>
+    </ol>
+    <div class="q-explain">Header (algorithm and type), payload (the claims), and signature (computed over the first two with a key). Each is base64url-encoded; modifying any part should invalidate the signature.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. What is the single most serious JWT implementation flaw?</p>
+    <ol class="q-options">
+      <li>The server decodes the token without verifying its signature</li>
+      <li>The token is longer than 50 characters</li>
+      <li>The payload contains an <code>iat</code> claim</li>
+      <li>The token is sent in a cookie rather than a header</li>
+    </ol>
+    <div class="q-explain">Using <code>decode()</code> instead of <code>verify()</code> means any claim can be rewritten and still accepted. Test it by changing a claim without re-signing and seeing if the server honours it.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">3. How does the <code>alg:none</code> attack work?</p>
+    <ol class="q-options">
+      <li>It encrypts the payload so the server can't read it</li>
+      <li>It declares no signature algorithm, so an unsigned token is accepted if the server honours it</li>
+      <li>It forces the server to use a longer key</li>
+      <li>It brute-forces the HMAC secret automatically</li>
+    </ol>
+    <div class="q-explain">Setting <code>alg</code> to <code>none</code> and dropping the signature works if the server trusts the algorithm from the token. RFC 7515 makes <code>alg</code> case-sensitive, so a correct library rejects <code>NoNe</code> too.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. In the RS256→HS256 confusion attack, what does the attacker use as the HMAC secret?</p>
+    <ol class="q-options">
+      <li>A random string of their choosing</li>
+      <li>The server's private key</li>
+      <li>The <code>kid</code> header value</li>
+      <li>The server's public key, which is known</li>
+    </ol>
+    <div class="q-explain">If the server doesn't pin the algorithm, it verifies an <code>HS256</code> token using the <em>public</em> key as the HMAC secret — a value the attacker also holds — so they can sign a forged token it accepts.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Why is a JWT payload <em>not</em> a safe place to store secrets?</p>
+    <ol class="q-options">
+      <li>Because it has a maximum size of 256 bytes</li>
+      <li>Because it's only base64url-encoded, so anyone holding the token can read it</li>
+      <li>Because the browser strips it before sending</li>
+      <li>Because the signature deletes it after verification</li>
+    </ol>
+    <div class="q-explain">Signing proves integrity, not confidentiality. The payload decodes to plain JSON — treat every value in it as public, and keep secrets and sensitive data server-side.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 6.4)</span> You change a JWT's <code>exp</code> and the request is rejected. What has that proven?</p>
+    <ol class="q-options">
+      <li>The absolute timeout is enforced</li>
+      <li>The token is unsigned</li>
+      <li>The signature is verified — not that the expiry is enforced</li>
+      <li>The HMAC secret is weak</li>
+    </ol>
+    <div class="q-explain">Editing <code>exp</code> breaks the signature, so a rejection only shows verification works. To test whether expiry is enforced, replay the untampered token after its <code>exp</code> time has passed.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 6.1)</span> Why do you decode a JWT's payload as a <em>first</em> step, before any forgery attempt?</p>
+    <ol class="q-options">
+      <li>To find leaked claims (roles, emails, hashes) — a finding in itself and a map of what to forge</li>
+      <li>Because decoding is required to send the token at all</li>
+      <li>Because the payload must be decoded to make it <code>Secure</code></li>
+      <li>Because decoding verifies the signature</li>
+    </ol>
+    <div class="q-explain">Reading the claims is 10.10's first objective — it exposes any sensitive data (info leakage) and shows you which claim to rewrite (e.g. <code>role</code> or <code>sub</code>) once you find a signature weakness.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a JWT, and where does its security come from?</p>
+  <p class="ivsay">"A JSON Web Token is a base64url-encoded header, payload and signature, used to carry authenticated claims — commonly as a session token on REST APIs. Its security comes entirely from the signature: the server must verify that the token was signed with the right key and algorithm before trusting the claims. The payload isn't encrypted, so it's readable by anyone holding the token; the signature only guarantees integrity. If the verification is wrong in any way, the whole token is forgeable."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a JWT implementation?</p>
+  <p class="ivsay">"I decode all three parts and review the payload for leaked data. Then I attack the signature in order: change a claim without re-signing to see if the server decodes instead of verifies; set <code>alg</code> to <code>none</code> and case variants; try RS-to-HS key confusion using the public key as the HMAC secret; brute-force the secret with hashcat or jwt_tool if it's HMAC; and test <code>kid</code>/<code>jku</code>/<code>x5u</code> injection. I confirm each by sending the forged token to a privileged endpoint and checking it actually grants access, and I replay the untampered token after <code>exp</code> to test expiry."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You tamper the payload and the token is rejected. Does that mean the JWT is secure?</p>
+  <p class="ivsay">"It means the signature is being verified for that change — which is good, but not the whole picture. A rejection when I alter a claim just rules out the decode-without-verify bug; I still have to try <code>alg:none</code> and its case variants, algorithm confusion, and a weak-secret brute-force, because those produce tokens with <em>valid</em> signatures under the server's flawed logic. And a rejected <code>exp</code> edit says nothing about expiry — that breaks the signature too. I only call it sound after every forgery path fails and the secret survives a strong wordlist."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should JWTs be implemented so these attacks fail?</p>
+  <p class="ivsay">"Always verify, never just decode. Pin the expected algorithm server-side so <code>none</code> and RS-to-HS confusion are impossible — don't let the token choose the algorithm. Use a long, random secret for HMAC or proper key management for public-key signing, and never resolve a key from an attacker-controllable <code>kid</code>/<code>jku</code>. Enforce <code>exp</code> (and <code>nbf</code>/<code>iat</code>) on every request, keep no secrets in the payload, and for logout keep a server-side revocation list or short-lived tokens with refresh. The through-line is: the server, not the token, decides the algorithm and the key."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">An API uses RS256 JWTs and the public key is published in a JWKS endpoint. What do you try?</p>
+  <p class="ivsay">"That's the setup for an algorithm-confusion attack. I fetch the public key from the JWKS, convert it to a PEM, and re-sign a modified token — say <code>sub</code> changed to an admin — with HS256 using that public key as the HMAC secret. If the server doesn't pin the algorithm, it'll verify my HS256 token with the public key it already trusts and accept it. I confirm by hitting an admin route with the forged token, capture the request and the privileged response, rate it critical as a full auth bypass, and recommend pinning the algorithm to RS256 on verification."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#session">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the PortSwigger "unverified signature" lab, then paste the forged token that unlocked <code>/admin</code> — we'll write it up as a critical auth-bypass finding in the TCS template, then try the RS-to-HS confusion forgery against Juice Shop using its public key and compare the two bypasses.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/10-Session_Management/10-JSON_Web_Tokens/">WSTG 10.10 — Testing JSON Web Tokens</a>. ~15 minutes. The "Signature Verification" section (unverified signature, the <code>none</code> algorithm, the ECDSA "psychic signatures" CVE-2022-21449 caveat) and "HMAC vs Public Key Confusion" are the parts to read line by line — they're exactly what interviewers probe.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/jwt/lab-jwt-authentication-bypass-via-unverified-signature">JWT authentication bypass via unverified signature</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/jwt/lab-jwt-authentication-bypass-via-flawed-signature-verification">JWT authentication bypass via flawed signature verification</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/jwt/lab-jwt-authentication-bypass-via-weak-signing-key">JWT authentication bypass via weak signing key</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/jwtsecurity">JWT Security</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium (you have Premium); the PortSwigger labs need a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0005-session-puzzling-hijacking.html">← 6.5 · Session puzzling &amp; hijacking</a>
+  <span class="muted">Next: Chapter 7 · Injection</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 6 complete</span>
+  <p>That's all six Session Management lessons. You can now read and judge a session token and its cookie flags (6.1), test fixation and token exposure (6.2), find and prove CSRF (6.3), check that logout and timeouts truly end a session (6.4), spot session puzzling and hijacking (6.5), and attack a JWT's signature six ways (6.6) — the full "the token is the identity" chapter, grounded in WSTG 10. Next up is <strong>Chapter 7 · Injection</strong>: SQLi, command injection, SSTI and the payloads that turn input into code. Want a short interleaved review of Chapter 6 first, or a mixed lab where you don't know which session flaw applies?</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

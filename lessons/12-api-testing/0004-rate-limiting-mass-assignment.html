@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.4 · WSTG-APIT-06/07 · Rate limiting &amp; API mass assignment</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 12 · API Testing</a>
+  <span>›</span><span>Lesson 12.4</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 12 · API Testing · Lesson 12.4 · WSTG-APIT-06 + WSTG-APIT-07</p>
+<h1>Rate limiting &amp; API mass assignment</h1>
+<p class="subtitle">Two failures of "too much": too many requests the server never throttles, and too many fields the server blindly accepts.</p>
+<div class="meta">
+  <span><b>Time</b> ~50 min</span>
+  <span><b>You'll be able to</b> test for missing and bypassable rate limits, and bind privileged fields by adding them to a request the server auto-maps</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/16-API_Testing/06-Rate_Limiting_and_Resource_Consumption/">WSTG 16.6</a> + <a href="https://wstg.owasp.org/latest/16-API_Testing/07-Mass_Assignment/">16.7</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> missing rate limits (<em>API4</em>) are how a login endpoint becomes brute-forceable, an export endpoint dumps the whole dataset in one unbounded page, and an AI endpoint runs up the client's compute bill. Mass assignment (<em>API3</em>, property-level) is the one-extra-field privilege escalation — add <code>"role":"admin"</code> or <code>"isAdmin":true</code> to a request the UI never sends, and the framework writes it straight to the model. Both are high-value because they're invisible to a scanner and map to concrete business harm: fraud, account takeover, denial of service.
+  <strong>Interviews:</strong> "How do you confirm a mass assignment, not just a <code>200</code>?" is the discriminator — the re-GET to prove the field actually stuck. And "how would you bypass a rate limit?" tests whether you know header spoofing, path variation and parameter pollution.
+  <strong>OSCP / engagements:</strong> mass assignment to <code>isAdmin</code> is a self-service admin account; no rate limit on login is unlimited credential stuffing.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (12.2 &amp; 3.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 12.2, excessive data exposure was "the object gives me too many fields <em>out</em>." How is mass assignment the mirror image?</li>
+    <li>In 3.1 you set <code>"role":"admin"</code> on a signup. Mass assignment is the general name for that trick — what makes it <em>API-specific</em> here?</li>
+    <li>Why does a <code>200 OK</code> after adding a privileged field <em>not</em> prove the field was applied?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Exposure leaks fields on the way out of the server; mass assignment lets you push unauthorised fields <em>in</em> — both are property-level (API3) authorization failures. 2. The API-specific vectors are the ones a browser form can't reach: <code>PUT</code> vs <code>PATCH</code> differences, nested JSON, content-type switching, and GraphQL mutation inputs. 3. Many frameworks silently drop unknown fields and still return <code>200</code> — the proof is re-fetching the object and seeing the value actually changed.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: bound the requests, allowlist the fields</h2>
+<p>These two tests are both about the server failing to put a limit on what the client sends. <a href="https://wstg.owasp.org/latest/16-API_Testing/06-Rate_Limiting_and_Resource_Consumption/">Rate limiting and resource consumption (API4)</a> asks whether the API caps <em>how much</em> a caller can demand — requests per window, page size, batch size, query complexity, upload size, response size, connection time. When those caps are missing or bypassable, you get denial of service, runaway cost, and brute-force at scale. <a href="https://wstg.owasp.org/latest/16-API_Testing/07-Mass_Assignment/">Mass assignment (also called auto-binding, API3 property-level)</a> asks whether the API caps <em>which fields</em> a caller can set — when a framework binds a whole request body straight onto a model, you add a field the UI never sends (<code>role</code>, <code>isAdmin</code>, <code>balance</code>, <code>verified</code>) and the server writes it. You learned the registration version of this in 3.1; here you test the full API surface — <code>PUT</code> vs <code>PATCH</code>, nested objects, content-type switching, and GraphQL mutations — and, crucially, you confirm by re-reading the object, because a <code>200</code> alone proves nothing.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test rate limiting &amp; mass assignment — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm the API bounds resource consumption — per-client and per-endpoint rate limits, page and batch sizes, query cost, upload and response size, timeouts — and that it binds only permitted properties from client input, rejecting privileged fields such as <code>role</code>, <code>isAdmin</code> or <code>balance</code>.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Rate limiting: auth and data endpoints, pagination params (<code>page</code>, <code>per_page</code>, <code>limit</code>, <code>cursor</code>), batch and bulk arrays, GraphQL depth/alias/batch, file uploads. Mass assignment: any endpoint taking a JSON, XML or form body to create or update an object — and the fields that appear in a <code>GET</code> but shouldn't be writable.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Rate limiting: send a burst of requests and watch for <code>429 Too Many Requests</code> and rate-limit headers. Mass assignment: <code>GET</code> the object and note every field, then add one privileged field to a write request and <em>re-GET to see whether it changed</em>.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Rate limiting: bypass with spoofed IP headers (<code>X-Forwarded-For</code>, <code>X-Real-IP</code>), path and method variation (trailing slash, case, double slash, <code>HEAD</code>), and parameter pollution; then abuse pagination (<code>per_page=100000</code>, <code>per_page=0</code>, negative offset), inflate batches, GraphQL batching/aliases/depth, large uploads, broad date ranges, slow requests and high concurrency. Mass assignment: compare <code>PUT</code> vs <code>PATCH</code>, inject nested and dot-notation fields, overwrite arrays, switch content type (form, XML), and read GraphQL mutation input types via introspection to inject declared-but-privileged fields.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Rate limiting: no <code>429</code> after clearly excessive volume, or a bypass variant that returns <code>200</code> after the limit was triggered. Mass assignment: the <em>follow-up <code>GET</code></em> shows the injected field actually changed — a <code>200</code> on the write alone is not proof, because frameworks silently discard unknown fields.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A write that returns <code>200</code> but silently ignored the extra field (re-GET shows no change); a GraphQL validation error for a field not in the input type (not a result — only declared fields count); a field that is legitimately user-writable; and a rate limit that exists but is scoped per endpoint, so hitting a <em>different</em> path isn't a bypass. Run heavy resource tests only in an agreed window — they can degrade production.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "bounded"</b>Per-client rate limits are enforced and survive the header/path/pollution bypasses; pagination, batch and query cost are capped; uploads, response size and timeouts are bounded; and every write endpoint allowlists properties across all methods and content types, including nested, array and GraphQL inputs. Then resource consumption and property-level authorization are sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Unrestricted consumption is denial of service, runaway cloud and AI cost, unlimited brute force, and whole-dataset dumps through unbounded pagination. Mass assignment is direct privilege escalation and data tampering — one unexpected field turns a profile update into an admin account, a credit top-up, or a verified-email bypass.</div></div>
+</div>
+
+<h2><span class="num">03</span>The two attack surfaces, at a glance</h2>
+<table>
+  <thead><tr><th>Test</th><th>Vector</th><th>Tell / proof</th></tr></thead>
+  <tbody>
+    <tr><td><b>Rate limit missing</b></td><td>Burst of requests to one endpoint</td><td>No <code>429</code>, no rate-limit headers after high volume</td></tr>
+    <tr><td><b>Rate limit bypass</b></td><td>Spoof <code>X-Forwarded-For</code>; path/case/slash variants; param pollution</td><td><code>200</code> returns after the limit was triggered → limit resets per value</td></tr>
+    <tr><td><b>Pagination abuse</b></td><td><code>per_page=100000</code>, <code>per_page=0</code>, <code>cursor</code>+huge <code>limit</code></td><td>Server returns the requested (or all) rows regardless of value</td></tr>
+    <tr><td><b>Batch / GraphQL</b></td><td>Inflated <code>ids[]</code>; batched/aliased/deep queries</td><td>Response time grows with size → no cap</td></tr>
+    <tr><td><b>Mass assignment (PUT/PATCH)</b></td><td>Add <code>role</code>/<code>isAdmin</code>/<code>credits</code> to the body</td><td><em>Re-GET shows the field changed</em></td></tr>
+    <tr><td><b>Mass assignment (nested/CT)</b></td><td>Nested JSON, dot-notation, form/XML content type</td><td>A path that skips the JSON allowlist binds the field</td></tr>
+    <tr><td><b>Mass assignment (GraphQL)</b></td><td>Privileged field present in the mutation input type</td><td>Mutation persists the injected field</td></tr>
+  </tbody>
+</table>
+<p class="muted">The recurring discipline for mass assignment: a <code>200</code> on the write is a lead, never the finding. Frameworks drop unknown fields silently — only the follow-up <code>GET</code> showing the changed value confirms it.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A request body carrying name, email and an injected role:admin field is auto-bound to the model; an allowlist is the gate that should drop the privileged field, and a re-GET confirms whether it stuck">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Mass assignment — one extra field, auto-bound</text>
+
+  <g font-size="11.5">
+    <rect x="20" y="52" width="170" height="92" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="105" y="72" text-anchor="middle" font-weight="700">PATCH body (client)</text>
+    <text x="105" y="92" text-anchor="middle" fill="var(--muted)">{ "name": "Test",</text>
+    <text x="105" y="108" text-anchor="middle" fill="var(--muted)">  "email": "...",</text>
+    <text x="105" y="124" text-anchor="middle" fill="var(--bad)" font-weight="700">  "role": "admin" }</text>
+    <text x="105" y="139" text-anchor="middle" fill="var(--muted)" font-size="10">UI never sends role</text>
+  </g>
+
+  <path d="M190 98 L 250 98" stroke="var(--muted)" stroke-width="1.2" marker-end="url(#m1)"/>
+
+  <g>
+    <rect x="252" y="70" width="150" height="56" rx="6" fill="var(--accent)" opacity="0.1" stroke="var(--accent)"/>
+    <text x="327" y="92" text-anchor="middle" font-weight="700">Property allowlist?</text>
+    <text x="327" y="108" text-anchor="middle" fill="var(--muted)" font-size="11">name, email only</text>
+  </g>
+
+  <g>
+    <rect x="252" y="176" width="150" height="46" rx="6" fill="none" stroke="var(--ok)"/>
+    <text x="327" y="196" text-anchor="middle" font-weight="700" fill="var(--ok)">Present → role dropped</text>
+    <text x="327" y="212" text-anchor="middle" fill="var(--muted)" font-size="11">safe</text>
+  </g>
+  <path d="M310 126 L 320 176" stroke="var(--ok)" stroke-width="1.2" marker-end="url(#mok)"/>
+
+  <path d="M402 98 L 470 98" stroke="var(--bad)" stroke-width="1.2" marker-end="url(#mbad)"/>
+  <g>
+    <rect x="472" y="56" width="150" height="84" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="547" y="78" text-anchor="middle" font-weight="700" fill="var(--bad)">Missing → auto-bind</text>
+    <text x="547" y="98" text-anchor="middle" fill="var(--muted)" font-size="11">model.role = "admin"</text>
+    <text x="547" y="118" text-anchor="middle" fill="var(--muted)" font-size="11">200 OK returned</text>
+    <text x="547" y="133" text-anchor="middle" fill="var(--muted)" font-size="10">but is it real?</text>
+  </g>
+
+  <path d="M547 140 L 547 176" stroke="var(--muted)" stroke-width="1.2" marker-end="url(#m1)"/>
+  <g>
+    <rect x="452" y="176" width="190" height="46" rx="6" fill="none" stroke="var(--accent)"/>
+    <text x="547" y="196" text-anchor="middle" font-weight="700" fill="var(--accent)">Re-GET to confirm</text>
+    <text x="547" y="212" text-anchor="middle" fill="var(--muted)" font-size="11">role actually == admin → finding</text>
+  </g>
+
+  <text x="320" y="262" text-anchor="middle" fill="var(--muted)" font-size="11">A 200 is a lead — frameworks drop unknown fields silently. The follow-up GET is the proof.</text>
+
+  <defs>
+    <marker id="m1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--muted)"/></marker>
+    <marker id="mok" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--ok)"/></marker>
+    <marker id="mbad" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--bad)"/></marker>
+  </defs>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — mass-assign a role, then probe the limits</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Juice Shop in Docker with a registered account. The write steps use <code>curl.exe</code> in PowerShell; the burst and bypass loops run in WSL. Keep heavy resource tests to your own local lab — <em>never</em> fire bursts at a client without an agreed window, since they can degrade production. For a fuller rate-limit target, a local <a href="https://github.com/OWASP/crAPI">crAPI</a> or the PortSwigger lab below model it better than Juice Shop.</p></div>
+
+<ol class="steps">
+  <li><b>List the fields the object exposes (candidates to inject)</b>
+<pre><code><span class="c"># GET your own user object and list its keys — privileged ones are the targets</span>
+curl.exe -s http://localhost:3000/api/Users/1 -H "Authorization: Bearer &lt;token&gt;" | jq "keys"</code></pre>
+<p class="explain">Beat 3: a field that appears in the <code>GET</code> but shouldn't be user-writable — <code>role</code>, <code>isAdmin</code>, <code>deluxeToken</code>, <code>verified</code> — is a mass-assignment candidate. You're building the list of fields to try pushing back <em>in</em>.</p></li>
+
+  <li><b>Baseline write, then inject a privileged field</b>
+<pre><code><span class="c"># first a clean PATCH (no injection) to learn the normal response, then add role</span>
+curl.exe -s -X PATCH http://localhost:3000/api/Users/1 -H "Authorization: Bearer &lt;token&gt;" -H "Content-Type: application/json" --data "{\"role\":\"admin\"}"</code></pre>
+<p class="explain">Beat 4: send the privileged field the UI never sends. The server may auto-bind it onto the model. But a <code>200</code> here is only a lead — many frameworks accept the request and silently discard <code>role</code>.</p></li>
+
+  <li><b>Confirm by re-reading the object</b>
+<pre><code><span class="c"># re-GET and check whether role actually changed — THIS is the proof</span>
+curl.exe -s http://localhost:3000/api/Users/1 -H "Authorization: Bearer &lt;token&gt;" | jq ".data.role"</code></pre>
+<p class="explain">Beat 5: this is the whole discipline. If <code>role</code> now reads <code>"admin"</code>, the mass assignment is real and you've escalated. If it's unchanged, the field was dropped — note it as "attempted, not applied," not a finding. The follow-up GET, not the write's status, is what you screenshot.</p></li>
+
+  <li><b>Detect rate limiting with a burst</b>
+<pre><code><span class="c"># fire 50 logins and print each status; look for 429 or rate-limit headers (WSL)</span>
+for i in $(seq 1 50); do curl -s -o /dev/null -w "%{http_code}\n" \
+  -X POST http://localhost:3000/rest/user/login -H "Content-Type: application/json" \
+  --data '{"email":"user@test.local","password":"wrong"}'; done</code></pre>
+<p class="explain">Beat 3 for API4: a wall of <code>401</code>s with no <code>429</code> and no <code>Retry-After</code>/<code>X-RateLimit-*</code> headers means the login endpoint isn't throttled — unlimited credential stuffing. On a client, cap the volume to the agreed window.</p></li>
+
+  <li><b>Try a rate-limit bypass (and pagination abuse)</b>
+<pre><code><span class="c"># if a limit exists, a spoofed client IP may reset it per header value</span>
+curl.exe -s -o NUL -w "spoof=%{http_code}`n" http://localhost:3000/api/Users -H "X-Forwarded-For: 203.0.113.9"
+<span class="c"># and test unbounded pagination: a huge page size dumping the whole table</span>
+curl.exe -s -o NUL -w "size=%{size_download}`n" "http://localhost:3000/api/Users?limit=100000"</code></pre>
+<p class="explain">Beat 4: if the limiter keys on a client-supplied IP header, rotating <code>X-Forwarded-For</code> values resets it — a bypass. And if <code>limit=100000</code> returns a giant body, pagination isn't bounded server-side, so one request dumps the dataset. Both are API4 findings.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If the re-GET showed <code>role:admin</code>, you have a mass-assignment privilege escalation (API3) — capture the write, the re-GET, and the before/after. If the burst drew no <code>429</code>, or a spoofed header or huge page size got through, you have resource-consumption findings (API4). If writes allowlisted fields and the limits held across bypass variants, write "bounded" and move on.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -X PATCH http://localhost:3000/api/Users/1 -H "Authorization: Bearer TOKEN" -H "Content-Type: application/json" --data "{role:admin}"'>
+    <p class="task-text"><b>1.</b> Attempt a mass assignment: inject a privileged <code>role</code> field into a profile update.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-X\\s*(PATCH|PUT|POST)|PATCH|PUT|POST", "ok":"Uses a write method", "miss":"Use PATCH/PUT/POST to update the object"},
+        {"re":"role|isAdmin|credits|verified", "ok":"Injects a privileged field", "miss":"Add a privileged field like role or isAdmin"},
+        {"re":"application/json|--data|-d ", "ok":"Sends a JSON body", "miss":"Send a JSON body (--data + Content-Type: application/json)"} ]
+    </script>
+    <p class="model-note">This is only step one — the finding isn't the <code>200</code>, it's the re-GET showing the field changed.</p>
+  </div>
+  <div class="task" data-model='for i in $(seq 1 50); do curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/rest/user/login; done'>
+    <p class="task-text"><b>2.</b> Fire a burst of requests at an endpoint and print each status code, to detect missing rate limiting.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"for\\b|seq|xargs|while", "ok":"Loops the request", "miss":"Loop the request (for / seq)"},
+        {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"http_code|%\\{http_code\\}|status", "ok":"Prints the status code", "miss":"Print %{http_code} so you can see 429s"},
+        {"re":"\\d{2,}", "ok":"Sends a meaningful volume", "miss":"Send enough requests (e.g. 50) to trip a limit"} ]
+    </script>
+    <p class="model-note">A wall of the same status with no <code>429</code> and no <code>X-RateLimit-*</code> headers means no throttle. Keep bursts to your own lab or an agreed window.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/api/Users -H "X-Forwarded-For: 203.0.113.9"'>
+    <p class="task-text"><b>3.</b> Attempt a rate-limit bypass by spoofing the client IP header.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"X-Forwarded-For|X-Real-IP|X-Client-IP|True-Client-IP|Forwarded", "ok":"Spoofs a client-IP header", "miss":"Add a spoofable IP header like X-Forwarded-For"},
+        {"re":"\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}", "ok":"Supplies an IP value", "miss":"Give the header an IP value to rotate"} ]
+    </script>
+    <p class="model-note">If a <code>200</code> returns after the limit was triggered, the limiter keys on the client-supplied IP — a bypass.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is API mass assignment?</p>
+    <ol class="q-options">
+      <li>Sending the same request many times to overwhelm the server</li>
+      <li>The API binding client-supplied fields directly to a model without filtering which ones a caller may set</li>
+      <li>Assigning multiple users to one role at once</li>
+      <li>Returning more fields than the UI displays</li>
+    </ol>
+    <div class="q-explain">Mass assignment (auto-binding) is the server writing whatever fields arrive in the body onto the object. Add <code>role</code> or <code>isAdmin</code> and the framework may set them — property-level authorization failure, API3.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. You add <code>"isAdmin":true</code> to a <code>PATCH</code> and get a <code>200</code>. Is the mass assignment confirmed?</p>
+    <ol class="q-options">
+      <li>Yes — a <code>200</code> always means the field was applied</li>
+      <li>Yes — <code>PATCH</code> never returns <code>200</code> on failure</li>
+      <li>No — you must switch to <code>PUT</code> to confirm</li>
+      <li>No — re-GET the object and check whether <code>isAdmin</code> actually changed</li>
+    </ol>
+    <div class="q-explain">Many frameworks accept the request and silently drop unknown fields, still returning <code>200</code>. Only the follow-up <code>GET</code> showing the changed value proves the field was bound.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why compare <code>PUT</code> and <code>PATCH</code> behaviour when testing mass assignment on an API?</p>
+    <ol class="q-options">
+      <li>They often run different validation paths, and both are reachable only via direct API calls, not HTML forms</li>
+      <li><code>PUT</code> is encrypted and <code>PATCH</code> is not</li>
+      <li><code>PATCH</code> can only ever update one field</li>
+      <li>Browsers send <code>PUT</code> but never <code>PATCH</code></li>
+    </ol>
+    <div class="q-explain">REST APIs frequently treat <code>PUT</code> as full replace and <code>PATCH</code> as partial update with different filtering. HTML forms can't send either, so these are genuinely API-specific vectors.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. A login endpoint returns 200 wrong-password responses to 500 rapid attempts with no <code>429</code>. What's the finding?</p>
+    <ol class="q-options">
+      <li>Excessive data exposure</li>
+      <li>Broken object level authorization</li>
+      <li>Unrestricted resource consumption — no rate limit, enabling brute force at scale</li>
+      <li>Nothing — login endpoints never need limits</li>
+    </ol>
+    <div class="q-explain">No throttle and no <code>429</code>/<code>Retry-After</code> under clearly excessive volume is API4. On an auth endpoint it means unlimited credential stuffing and brute force.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. After a limit trips, you resend with a new <code>X-Forwarded-For</code> and get a <code>200</code>. What does that show?</p>
+    <ol class="q-options">
+      <li>The server is down</li>
+      <li>The limiter keys on a client-supplied IP header, so rotating it bypasses the limit</li>
+      <li>The endpoint requires authentication</li>
+      <li>The response is cached</li>
+    </ol>
+    <div class="q-explain">If a <code>200</code> comes back after spoofing the IP header, the rate limit resets per header value — a bypass. Limits should key on authenticated identity and ignore client-supplied IP headers.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 12.2)</span> How are excessive data exposure and mass assignment two sides of one coin?</p>
+    <ol class="q-options">
+      <li>Exposure leaks fields out of the object; mass assignment pushes unauthorised fields in — both are property-level (API3) failures</li>
+      <li>They are unrelated and never appear together</li>
+      <li>Both are forms of denial of service</li>
+      <li>Both only affect GraphQL APIs</li>
+    </ol>
+    <div class="q-explain">Both are broken object <em>property</em> level authorization. One reads fields you shouldn't see; the other writes fields you shouldn't set. The same loose object handling causes both.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 3.1)</span> In identity testing you set <code>"role":"admin"</code> on a signup. What does the API lesson add to that trick?</p>
+    <ol class="q-options">
+      <li>Nothing — it's exactly the same test</li>
+      <li>That signup forms always accept a role field</li>
+      <li>API-specific vectors — PUT vs PATCH, nested JSON, content-type switching, GraphQL mutation inputs — plus the re-GET confirmation discipline</li>
+      <li>That mass assignment only works during registration</li>
+    </ol>
+    <div class="q-explain">3.1 was the registration case. The API lesson generalises it to update endpoints and the vectors a browser can't reach, and adds the rule that you confirm with a follow-up <code>GET</code>, not the write's status.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is mass assignment, and why is it dangerous on an API?</p>
+  <p class="ivsay">"Mass assignment, or auto-binding, is when the framework takes the whole request body and writes its fields straight onto the object without filtering which ones the caller may set. On an API that's dangerous because I can add a field the UI never sends — <code>role</code>, <code>isAdmin</code>, <code>balance</code>, <code>verified</code> — and the server persists it. It's the property-level half of the authorization problem, API3, and it turns an ordinary profile update into self-service privilege escalation, a credit top-up, or an email-verification bypass."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an API for mass assignment and for resource-consumption flaws?</p>
+  <p class="ivsay">"For mass assignment I GET the object and list its fields, pick the ones that shouldn't be writable, then add them to a write — comparing PUT and PATCH, trying nested and dot-notation paths, switching the content type to form or XML, and for GraphQL reading the mutation input type via introspection and injecting declared-but-privileged fields. I confirm every one with a follow-up GET. For resource consumption I burst requests and look for 429 and rate-limit headers, then try bypasses — spoofed IP headers, path and method variants, parameter pollution — and abuse pagination, batches, GraphQL depth and aliases, uploads and slow requests. Heavy tests go in an agreed window."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your injected <code>role:admin</code> returns <code>200</code>. Finding or false positive?</p>
+  <p class="ivsay">"Undetermined until I re-read the object. Lots of frameworks accept the request and silently drop fields they don't recognise, still returning <code>200</code>, so the status proves nothing. I GET the object back and check whether <code>role</code> is actually <code>admin</code> now. If it changed, it's a confirmed mass assignment and I capture the before and after; if not, I log it as attempted-but-dropped, which isn't a finding. For GraphQL I'm also careful that a validation error for an undeclared input field isn't a result — only fields in the input type count."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are mass assignment and missing rate limits fixed?</p>
+  <p class="ivsay">"Mass assignment: use an explicit allowlist of the properties each endpoint accepts and deny everything else, and separate the DTO from the internal model so client data never binds directly to privileged fields — apply the same filtering to every method and content type, and to nested and array inputs; for GraphQL, define strict input types that exclude sensitive fields. Rate limiting: enforce per-client, per-endpoint limits keyed on authenticated identity, not client-supplied IP headers; normalise paths before counting; cap page sizes, batch sizes and GraphQL query cost and depth; and set upload, response-size, timeout and connection limits. Both work by refusing to trust the volume and the shape of what the client sends."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A GraphQL API lets you top up your own wallet via a mutation. What do you test?</p>
+  <p class="ivsay">"Both lessons at once. First mass assignment: I read the mutation's input type with introspection and see whether it exposes a <code>balance</code> or <code>credits</code> field that the UI doesn't use; if so I set it in the mutation and re-query to confirm the balance actually changed. Then resource consumption: I check whether the top-up or any expensive query is rate-limited, whether batching or aliases let me multiply it in one request, and whether query depth and cost are bounded. I test only my own wallet and a second test account, capture the input type and the before/after balance as proof, and rate a working balance change as critical."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#api">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–3 against your Juice Shop and paste the re-GET showing whether <code>role</code> changed. We'll decide together whether it's a confirmed mass assignment or an attempted-but-dropped note, and look at the PortSwigger mass-assignment lab for a case where the field definitely sticks.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/16-API_Testing/06-Rate_Limiting_and_Resource_Consumption/">WSTG 16.6 — API Rate Limiting and Resource Consumption</a> and <a href="https://wstg.owasp.org/latest/16-API_Testing/07-Mass_Assignment/">16.7 — API Mass Assignment</a>. ~15 minutes. 16.6's bypass catalogue (header spoofing, path variation, parameter pollution) and 16.7's content-type-switching and GraphQL-mutation sections are the parts to internalise.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/api-testing/lab-exploiting-mass-assignment-vulnerability">Exploiting a mass assignment vulnerability</a> <span class="lvl lvl-P">Practitioner</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/api-testing/server-side-parameter-pollution/lab-exploiting-server-side-parameter-pollution-in-rest-url">Exploiting server-side parameter pollution in a REST URL</a> <span class="lvl lvl-E">Expert</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/owaspapisecuritytop10d0">OWASP API Security Top 10 - 2</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The mass-assignment lab is the clean case where the field sticks; the SSPP lab is the harder parameter-pollution angle. The THM room (Premium — on your subscription) covers API4 resource consumption and the property-level risks.</p>
+</div>
+
+<div class="next">
+  <a href="0003-function-level-auth-api-authentication.html">← 12.3 · Function-level auth &amp; API authentication</a>
+  <a href="0005-webhooks-grpc.html">Next: 12.5 · Webhooks &amp; gRPC →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

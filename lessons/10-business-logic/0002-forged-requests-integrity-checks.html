@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10.2 · WSTG-BUSL-02/03 · Forged requests &amp; integrity checks</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 10 · Business Logic</a>
+  <span>›</span><span>Lesson 10.2</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 10 · Business Logic · Lesson 10.2 · WSTG-BUSL-02 + 03</p>
+<h1>Forged requests &amp; integrity checks</h1>
+<p class="subtitle">The browser is just one client. Hidden fields, drop-downs and "disabled" controls are editable the moment you leave it.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> forge requests that bypass the GUI, uncover hidden features, and test whether the server keeps its own trusted copy of non-editable values</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/14-Business_Logic/02-Ability_to_Forge_Requests/">WSTG 14.2</a> + <a href="https://wstg.owasp.org/latest/14-Business_Logic/03-Integrity_Checks/">14.3</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> half of the logic findings you'll write up come from one realisation — the server trusts a value only because the browser renders it as fixed. A hidden <code>price</code>, a disabled <code>discount-taken</code> flag, a drop-down of "your" projects: all editable in a proxy. Forging those requests is where "the UI wouldn't let me" turns into a critical finding.
+  <strong>Interviews:</strong> "Why can't you trust a hidden field or a drop-down?" is a staple. The answer — <em>non-editable only in the context of the browser</em> — is one sentence that shows you think server-side.
+  <strong>OSCP / engagements:</strong> forged requests expose debug flags, dev-only "Easter eggs" and privileged endpoints the GUI hides, which is often the first real foothold on an app.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (10.1 &amp; 1.6)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 10.1 you learned the front end only <em>suggests</em>. What one tool lets you ignore every client-side restriction?</li>
+    <li>From 1.6, why is a hidden form field or a JSON key you never see an "entry point"?</li>
+    <li>If a review is tied to <em>your</em> account automatically, where does the server learn which account that is — and could you override it?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. An intercepting proxy (Burp / ZAP) — it edits the request after the browser has done its checks. 2. Because the server reads and acts on it; the UI not showing it changes nothing. 3. Ideally from your <em>session</em>, server-side; if it instead reads a <code>UserId</code> you send, you can forge it to post as someone else.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the GUI is a suggestion, the request is the truth</h2>
+<p>These two tests are the same insight seen from two sides. <strong>Ability to forge requests</strong> (14.2) is the attacker's move: use a proxy to send HTTP requests the GUI would never generate — guessing or incrementing predictable parameters, flipping a hidden <code>discount_taken</code> flag back to <code>0</code>, or invoking a developer-only "debug" or "Easter egg" feature that leaks data or skips a check. <strong>Integrity checks</strong> (14.3) is the defender's duty the attacker probes: the app <em>must not depend on</em> non-editable controls, drop-down menus or hidden fields for business decisions, because those are <em>non-editable only in the context of the browser</em>. If a business value such as a price or a quantity is shipped as a hidden field, the server has to keep its own trusted copy and ignore what you send. The test, then: find every value the UI treats as fixed, forge a request that changes it, and see whether the server has its own copy — or just believes you.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test request forging &amp; integrity — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm the application rejects forged requests — predicted or manipulated parameters, replayed hidden fields, invoked hidden features — and never trusts a value for a business decision just because the browser rendered it as fixed or non-editable.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Hidden <code>&lt;input&gt;</code> fields, disabled controls and drop-downs that carry business values (<code>price</code>, <code>quantity</code>, <code>discount</code>, <code>UserId</code>, <code>projectId</code>); parameters that increment or look guessable; and feature switches such as <code>debug=1</code>, <code>test</code>, admin-only JSON keys, or dev "Easter egg" routes. Find them by reading the HTML source and the requests in a proxy.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Capture one legitimate request, change a single non-editable value the server might trust — a hidden field or a value tied to identity such as <code>UserId</code> — and replay it, comparing the result with the untampered request.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Walk predictable parameters up and down (IDs, counters) for unexpected visibility; replay a one-time flag (<code>discount_taken=0</code>) repeatedly; submit values the GUI marks fixed (a different project, another user's record); and probe hidden functionality by toggling <code>debug</code>/<code>test</code> switches or requesting dev-only routes. For logs and audit records, try to read, edit or delete entries you shouldn't.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The forged request must change an outcome the server owns — feedback posted under <em>another</em> user, a price the server billed, a project you reached, a debug feature that ran. Capture the forged request and the response or state change; a value the server recomputed or ignored is not a finding.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A hidden field the server recomputes from trusted state and only echoes back; a value protected by a server-side signature or HMAC you can't forge; a drop-down whose options the back end re-checks against your permissions; and a "debug" parameter the server strips in production.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You enumerated every hidden, disabled and drop-down value plus predictable parameters and hidden features, forged each one, and the server either recomputed the value from its own copy or rejected the request. Then integrity enforcement is sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A trusted client value is forgery on a plate — fraudulent prices, actions taken in another user's name, data edited past the point the process allowed, or hidden features leaking information and bypassing controls the business relies on.</div></div>
+</div>
+
+<h2><span class="num">03</span>What the browser calls "fixed", the proxy calls "editable"</h2>
+<table>
+  <thead><tr><th>Control the GUI treats as fixed</th><th>What it really is</th><th>The forge</th></tr></thead>
+  <tbody>
+    <tr><td><b>Hidden <code>&lt;input&gt;</code></b> (price, basket total)</td><td>A plain request parameter</td><td>Edit it in the proxy; if the server bills it, no server-side copy exists.</td></tr>
+    <tr><td><b>Disabled / read-only field</b></td><td>A cosmetic lock in the DOM only</td><td>Submit a value anyway — "disabled" never reaches the wire as a rule.</td></tr>
+    <tr><td><b>Drop-down of allowed options</b> (your projects)</td><td>A list the server should re-check</td><td>Send an option not in the list; access to another tenant's project is a broken integrity check.</td></tr>
+    <tr><td><b>One-time flag</b> (<code>discount_taken=1</code>)</td><td>State the client reports back</td><td>Reset it to <code>0</code> and replay to take the discount again.</td></tr>
+    <tr><td><b>Identity field</b> (<code>UserId</code>) sent by the client</td><td>Something the server should read from your session</td><td>Change it to post or act as another user.</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's worked example: an ASP.NET admin screen shows username/password fields only to admins — but a non-admin who submits those fields through a proxy may "trick" the server into treating the request as an admin's. The lesson is identical for logs: audit records must be protected from unauthorised read, write and delete, or their integrity is worthless.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A hidden or disabled field is editable in the proxy; only a server-side copy or signature protects it">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">"Non-editable" is true only inside the browser</text>
+
+  <g>
+    <rect x="30" y="46" width="180" height="92" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="120" y="66" text-anchor="middle" font-weight="700">Rendered page</text>
+    <text x="120" y="86" text-anchor="middle" fill="var(--muted)" font-size="11">hidden price=20.00</text>
+    <text x="120" y="102" text-anchor="middle" fill="var(--muted)" font-size="11">disabled total field</text>
+    <text x="120" y="118" text-anchor="middle" fill="var(--muted)" font-size="11">drop-down: your projects</text>
+  </g>
+  <text x="228" y="96" text-anchor="middle" fill="var(--accent)" font-size="18">✎</text>
+  <g>
+    <rect x="246" y="46" width="180" height="92" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="336" y="66" text-anchor="middle" font-weight="700">Proxy — edit freely</text>
+    <text x="336" y="86" text-anchor="middle" fill="var(--muted)" font-size="11">price=0.01</text>
+    <text x="336" y="102" text-anchor="middle" fill="var(--muted)" font-size="11">UserId=someone-else</text>
+    <text x="336" y="118" text-anchor="middle" fill="var(--muted)" font-size="11">projectId=not-yours</text>
+  </g>
+  <text x="444" y="96" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="462" y="46" width="150" height="92" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="537" y="70" text-anchor="middle" font-weight="700">Server</text>
+    <text x="537" y="92" text-anchor="middle" fill="var(--muted)" font-size="11">keeps its own copy?</text>
+    <text x="537" y="108" text-anchor="middle" fill="var(--muted)" font-size="11">signs the value?</text>
+    <text x="537" y="124" text-anchor="middle" fill="var(--muted)" font-size="11">checks your session?</text>
+  </g>
+
+  <rect x="30" y="164" width="280" height="48" rx="6" fill="var(--bad-soft)" stroke="var(--bad)" opacity="0.85"/>
+  <text x="170" y="184" text-anchor="middle" font-weight="700" fill="var(--ink)">Trusts the request → forged</text>
+  <text x="170" y="202" text-anchor="middle" fill="var(--muted)" font-size="11">fraud, cross-user action, free goods</text>
+
+  <rect x="332" y="164" width="280" height="48" rx="6" fill="var(--ok-soft)" stroke="var(--ok)" opacity="0.85"/>
+  <text x="472" y="184" text-anchor="middle" font-weight="700" fill="var(--ink)">Recomputes / re-checks → safe</text>
+  <text x="472" y="202" text-anchor="middle" fill="var(--muted)" font-size="11">the client value is ignored or re-derived</text>
+
+  <rect x="30" y="232" width="582" height="42" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="321" y="252" text-anchor="middle" font-weight="700">If a business value rides in the request, the server needs its own trusted copy</text>
+  <text x="321" y="268" text-anchor="middle" fill="var(--muted)" font-size="11">identity comes from the session, not a client-supplied UserId</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — post feedback as another user (Juice Shop)</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Open <code>wsl</code> and start Juice Shop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>; Docker Desktop is the alternative). <code>curl</code> runs in WSL; Burp Repeater is ideal for seeing the field you forge. This reproduces Juice Shop's <em>Forged Feedback</em> challenge: feedback should be tied to your session, but the API trusts a <code>UserId</code> you can supply.</p></div>
+
+<ol class="steps">
+  <li><b>Fetch a captcha (same as 10.1)</b>
+<pre><code><span class="c"># the feedback POST needs a solved captcha; the server returns the answer</span>
+curl -s http://localhost:3000/rest/captcha</code></pre>
+<p class="explain">Grab the <code>captchaId</code> and <code>answer</code>. You're forging the request straight to the API, so you never touch the feedback form in the browser — that's test 14.2's "circumvent the front-end GUI" in one move.</p></li>
+
+  <li><b>Submit normal feedback and watch the identity (beat 3)</b>
+<pre><code><span class="c"># a plain submission — note the UserId the server attaches</span>
+curl -s http://localhost:3000/api/Feedbacks -H "Content-Type: application/json" \
+  --data '{"comment":"mine","rating":3,"captchaId":1,"captcha":"6"}'</code></pre>
+<p class="explain">The response shows the created feedback and which <code>UserId</code> it belongs to. That field is the integrity question (14.3): is the owner decided by your session, or by a value you can send?</p></li>
+
+  <li><b>Forge the owner — add a <code>UserId</code> that isn't yours</b>
+<pre><code><span class="c"># UserId is a value the UI never sends; forge it to attribute feedback to user 3</span>
+curl -s http://localhost:3000/api/Feedbacks -H "Content-Type: application/json" \
+  --data '{"comment":"not mine","rating":1,"UserId":3,"captchaId":1,"captcha":"6"}'</code></pre>
+<p class="explain">You added one field the browser never includes. If the response comes back with <code>"UserId":3</code>, the server trusted your value instead of reading identity from the session — a broken integrity check that lets you act in someone else's name.</p></li>
+
+  <li><b>Confirm it's real — read the feedback back (beat 5)</b>
+<pre><code><span class="c"># prove the forged record is stored against the wrong user</span>
+curl -s http://localhost:3000/api/Feedbacks | grep -o '"UserId":3'</code></pre>
+<p class="explain">The finding is the <em>stored</em> ownership, not the field you sent. Seeing your comment persisted under <code>UserId 3</code> is the evidence. Capture both the forged request and this response for the report.</p></li>
+
+  <li><b>Hunt a hidden feature (14.2's "Easter egg")</b>
+<pre><code><span class="c"># dev leftovers and hidden routes are forgeable too — e.g. the FTP directory</span>
+curl -s http://localhost:3000/ftp/</code></pre>
+<p class="explain">Request paths and switches the GUI never links to — here Juice Shop's exposed <code>/ftp/</code> directory, a classic hidden-functionality leak. Toggling <code>debug</code> or <code>test</code> flags on other apps is the same move: forge a request to a feature meant only for developers.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If the server had derived ownership from the session and ignored your <code>UserId</code>, and no hidden feature responded, you'd write "integrity enforced." Here it trusted a client value, so you have a 14.2/14.3 finding to document with the forged request and the feedback stored under the wrong user.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl http://localhost:3000/api/Feedbacks -H "Content-Type: application/json" --data "{comment:x,rating:1,UserId:3,captchaId:1,captcha:6}"'>
+    <p class="task-text"><b>1.</b> Forge a feedback request that attributes the comment to another user by adding a <code>UserId</code> field.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"/api/Feedbacks", "ok":"Hits the feedback API", "miss":"Target /api/Feedbacks"},
+        {"re":"UserId", "ok":"Includes the forged owner field", "miss":"Add a UserId field the UI never sends"} ]
+    </script>
+    <p class="model-note">One extra field the browser never sends is the whole forgery — identity should come from the session.</p>
+  </div>
+  <div class="task" data-model="curl -s http://localhost:3000/api/Feedbacks | grep UserId">
+    <p class="task-text"><b>2.</b> Read the feedback list back and confirm the forged owner persisted.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"/api/Feedbacks", "ok":"Reads the feedback list", "miss":"GET /api/Feedbacks"},
+        {"re":"grep|Select-String|UserId", "ok":"Looks for the owner field", "miss":"Filter for UserId"} ]
+    </script>
+    <p class="model-note">The proof is the stored ownership, not the request you sent.</p>
+  </div>
+  <div class="task" data-model="curl -s http://localhost:3000/ftp/">
+    <p class="task-text"><b>3.</b> Request a hidden directory the GUI never links to, to test for leaked dev functionality.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"/ftp", "ok":"Targets the hidden path", "miss":"Request the hidden /ftp/ path"} ]
+    </script>
+    <p class="model-note">Forging requests to unlinked routes and debug switches is how hidden features surface.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Why can't an application rely on a hidden field or a disabled control for a business decision?</p>
+    <ol class="q-options">
+      <li>Hidden fields are always stripped by the web server automatically</li>
+      <li>Disabled controls are encrypted before they leave the page</li>
+      <li>They are non-editable only inside the browser; a proxy edits them freely</li>
+      <li>The HTTP specification forbids sending hidden field values</li>
+    </ol>
+    <div class="q-explain">WSTG says it plainly: these remain non-editable only in the context of the browser. Once you use a proxy, the value is just another request parameter.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. An app reads the feedback owner from a <code>UserId</code> field in the request body. What's the problem?</p>
+    <ol class="q-options">
+      <li>Identity should come from the session, so you can post as anyone</li>
+      <li>UserId values must always be UUIDs, never integers</li>
+      <li>The field makes the request body too large to process</li>
+      <li>Nothing — sending your own UserId is required by REST</li>
+    </ol>
+    <div class="q-explain">Ownership is a server-owned fact; if it's taken from a client-supplied field, you forge it to act in another user's name. The server must read identity from the authenticated session.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Which of these is a forged-request attack on <em>hidden functionality</em>?</p>
+    <ol class="q-options">
+      <li>Submitting the login form with a valid username and password</li>
+      <li>Clicking a visible "Apply discount" button once</li>
+      <li>Loading the public home page over HTTPS</li>
+      <li>Setting <code>debug=1</code> to switch on a developer-only feature</li>
+    </ol>
+    <div class="q-explain">Toggling a dev/debug flag or hitting an unlinked route invokes functionality the GUI hides — WSTG's "Easter egg" case. The others are normal, intended use.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. A price arrives as a hidden field and you change it to 0.01, but the order total is unchanged. What's the likely reason?</p>
+    <ol class="q-options">
+      <li>The proxy failed to forward your edited request</li>
+      <li>The server keeps its own price and recomputes the total</li>
+      <li>Hidden fields can't contain decimal values</li>
+      <li>The browser reverted the field before sending</li>
+    </ol>
+    <div class="q-explain">An integrity check done right keeps a server-side copy and ignores the client value — a red herring, not a finding. You'd note it and move on.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">5. A one-time "senior discount" rides in a hidden <code>discount_taken</code> flag. How do you abuse it?</p>
+    <ol class="q-options">
+      <li>Delete the flag so the request is rejected outright</li>
+      <li>Encrypt the flag so the server can't read it</li>
+      <li>Reset it to 0 and replay to take the discount repeatedly</li>
+      <li>Change the HTTP method from POST to GET</li>
+    </ol>
+    <div class="q-explain">The client is reporting state the server should own. Resetting the flag and replaying lets you take a once-only benefit many times — WSTG's theatre-ticket example.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">6. <span class="muted">(from 10.1)</span> What single tool makes every forged-request test possible?</p>
+    <ol class="q-options">
+      <li>A password cracker running a large wordlist</li>
+      <li>An intercepting proxy such as Burp or ZAP</li>
+      <li>A port scanner enumerating open services</li>
+      <li>A DNS resolver mapping subdomains</li>
+    </ol>
+    <div class="q-explain">The proxy sits after the browser's checks, so you can edit hidden fields, forge identity values and craft requests the GUI would never send.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 1.6)</span> Why does a JSON key the UI never displays still count as an entry point?</p>
+    <ol class="q-options">
+      <li>Because every key is mandatory under the JSON standard</li>
+      <li>Because hidden keys are automatically signed in transit</li>
+      <li>Because the browser refuses to send a request without it</li>
+      <li>Because the server reads and acts on it regardless of the UI</li>
+    </ol>
+    <div class="q-explain">Entry points are anything the server consumes — params, headers, cookies, hidden fields, JSON keys. A key the UI never sends is still an input you can forge and the back end may trust.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What does "ability to forge requests" mean, and how does it relate to integrity checks?</p>
+  <p class="ivsay">"Forging requests means using a proxy to send HTTP the GUI would never generate — editing hidden fields, predicting parameters, invoking hidden features. Integrity checks are the flip side: the server must not base a business decision on a value just because the browser rendered it as fixed, because hidden fields and drop-downs are non-editable only inside the browser. So forging is the attack and the integrity check is the control it probes — does the server keep its own trusted copy, or believe what I send?"</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an app for request forging and weak integrity checks?</p>
+  <p class="ivsay">"I read the HTML and proxy history for every value the UI treats as fixed — hidden inputs, disabled fields, drop-downs, identity fields like UserId — plus guessable parameters and debug switches. Then I capture a legitimate request and change one of those values: forge the owner, lower a hidden price, reset a one-time flag, pick an option that isn't mine, toggle a dev feature. I confirm by proving the server acted on it, and I write it off only when the server recomputes the value from its own state or rejects the request."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You edited a hidden price field. How do you tell a real integrity flaw from a red herring?</p>
+  <p class="ivsay">"By whether the server <em>acts</em> on my value. If the order is billed at the tampered price, or the total recalculates from it, the server has no trusted copy — that's the finding. If the total ignores my edit, or the field is protected by a server-side signature or HMAC I can't forge, the server is recomputing or verifying it, and my edit is a dead end. I always confirm against the stored state or the final charge, never the echoed field."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an app be built so forged requests and tampered fields fail?</p>
+  <p class="ivsay">"Never trust a client value for a business decision: keep the authoritative copy server-side — look up the price from the catalogue, derive identity from the session, re-check a drop-down option against the user's permissions. Where a value must round-trip through the client, protect it with a server-side signature or HMAC and verify it on return. Enforce the intended state for one-time actions server-side, and remove or gate debug features in production. The rule is one line: the request is input, not instruction."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A project drop-down lets a user pick only their own projects. What do you test?</p>
+  <p class="ivsay">"I forge the request with a project ID that isn't in my list — ideally one I know belongs to another tenant. If the server returns or acts on it, the drop-down was the only control and the back end skipped the authorisation check: a broken integrity check that's effectively cross-tenant access. I confirm with a second account that the data is genuinely theirs, capture the forged request and the response, rate it high, and recommend the server re-check every supplied ID against the session's permissions rather than trusting the option list."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#logic">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–4 and paste the feedback response that comes back owned by a <code>UserId</code> that isn't yours — we'll decide the severity together and talk through why "identity from the session, not the request" is the one-line fix that kills a whole family of forging bugs.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/14-Business_Logic/02-Ability_to_Forge_Requests/">WSTG 14.2 — Ability to Forge Requests</a> and <a href="https://wstg.owasp.org/latest/14-Business_Logic/03-Integrity_Checks/">14.3 — Integrity Checks</a>. ~10 minutes. The 14.3 note on protecting <em>logs and audit records</em> from unauthorised read/write/delete is easy to forget and worth a careful read.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/logic-flaws/examples/lab-logic-flaws-inconsistent-security-controls">Inconsistent security controls</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/logic-flaws/examples/lab-logic-flaws-flawed-enforcement-of-business-rules">Flawed enforcement of business rules</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/guidedpentestweb">Guided Pentest: Web</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0001-thinking-in-business-logic.html">← 10.1 · Thinking in business logic</a>
+  <a href="0003-timing-and-usage-limits.html">Next: 10.3 · Timing &amp; usage limits (race conditions) →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

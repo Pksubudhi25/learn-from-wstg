@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.4 · WSTG-SESS-06/07/11 · Logout, timeout &amp; concurrent sessions</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 6 · Session Management</a>
+  <span>›</span><span>Lesson 6.4</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 6 · Session Management · Lesson 6.4 · WSTG-SESS-06 + 07 + 11</p>
+<h1>Logout, timeout &amp; concurrent sessions</h1>
+<p class="subtitle">A session has to <em>end</em>. Test that logout, inactivity, age and parallel logins all actually kill the token server-side.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> prove whether a token survives logout, outlives its timeouts, or lingers across concurrent logins — all by replaying it server-side</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/10-Session_Management/06-Logout_Functionality/">WSTG 10.6</a> + <a href="https://wstg.owasp.org/latest/10-Session_Management/07-Session_Timeout/">10.7</a> + <a href="https://wstg.owasp.org/latest/10-Session_Management/11-Concurrent_Sessions/">10.11</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> these are the findings that survive a "we logged out" assurance. If clicking logout only clears the cookie while the token stays valid server-side, a stolen or cached token works forever — a clean replay in Repeater proves it. Missing idle/absolute timeouts, and unlimited concurrent sessions with no revocation, are concrete report items with simple, well-known fixes.
+  <strong>Interviews:</strong> "What's the difference between deleting the cookie and ending the session?" is a favourite trap — the answer (server-side invalidation vs client-side cleanup) shows you understand where state actually lives.
+  <strong>OSCP / engagements:</strong> a token that outlives logout or has no timeout turns one stolen session into permanent access — the difference between a short foothold and persistence.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (6.1 &amp; 6.2)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>From 6.1: do the cookie's <code>Expires</code>/<code>Max-Age</code> attributes tell the <em>server</em> anything about when a token stops being valid?</li>
+    <li>What's the single technique that proves a session is <em>really</em> dead, not just gone from the browser?</li>
+    <li>From 6.2: why is a stateless JWT especially awkward for logout?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. No — <code>Expires</code>/<code>Max-Age</code> only tell the browser when to delete the cookie; they're never sent back and don't bind server-side validity. 2. Replay the old token with a proxy after it should be dead — if the server still accepts it, it isn't invalidated. 3. A stateless JWT carries its own validity (the <code>exp</code> claim); unless the server keeps a revocation list, "logging out" can't actually invalidate it before it expires.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: ending a session is a server-side job</h2>
+<p>Everything so far protected a live session; this lesson tests that it <em>ends</em>. Three failures all share one root cause — treating client-side cleanup as if it were termination. <strong>Logout</strong> (10.6) must invalidate the session server-side, not merely clear or rename the cookie; a well-known mistake (ASP.NET Forms Auth, stateless JWTs) is that the token still works if you set it back. <strong>Session timeout</strong> (10.7) must enforce both an <em>idle</em> timeout (inactivity) and an <em>absolute</em> timeout (total lifetime) on the server — a client-controlled timer, or a cookie <code>Expires</code>, proves nothing. <strong>Concurrent sessions</strong> (10.11) asks whether many simultaneous logins for one account match the app's security needs: parallel sessions can be fine, but there should be a way to see, limit, notify about and terminate them. The unifying test is the same every time: <em>replay the token after it should be dead and see if the server still honours it.</em></p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test logout, timeout &amp; concurrent sessions — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Verify that the session is terminated server-side on logout, that idle and absolute timeouts are enforced server-side, and that concurrent sessions for one account behave in line with the application's security requirements — so a token can't be reused after it should be dead.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The logout control and the request it sends, the session cookie / token before and after logout, any client-side timer or <code>exp</code>/last-access value in the token, and the login flow when repeated. Tells: logout that only clears the cookie or shows a message, a timeout governed by <code>Expires</code>/<code>Max-Age</code> or a token field, no session-management page, and unlimited parallel logins with every old token still live.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Log in, save the token, click logout, then replay the <em>saved</em> token to an authenticated endpoint. If the protected page still loads, logout didn't invalidate the session server-side — the core finding of 10.6.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>For idle timeout, send no requests until past the expected window, then replay. For absolute timeout, keep the session active at intervals shorter than the idle timeout and replay after the expected maximum lifetime. Try tampering any client-side time value or <code>exp</code> claim. For concurrency, log in many times and confirm whether earlier tokens stay valid, and whether logging out one kills the others.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Each finding is confirmed by a <em>replay</em> that the server accepts when it shouldn't — the old token returning authenticated content after logout, after the idle window, or after the absolute lifetime. For concurrency, show two independent sessions acting on the account at once, or an old session still live after logout elsewhere.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A browser that drops the cookie on logout while the server <em>does</em> invalidate it (replay to check which). A rejected request after you tampered a JWT <code>exp</code> — that proves the signature is verified, not that the timeout is enforced; replay the untampered token after <code>exp</code> instead. An SSO app that silently renews via the IdP (the IdP session is the real timeout). Concurrent sessions that are intentional and controlled.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Logout invalidates the token server-side (replay is rejected), both idle and absolute timeouts are enforced server-side and survive tampering, and concurrent-session behaviour matches the stated requirement (limited, visible, revocable, or deliberately allowed). Then termination and lifetime are sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A token that outlives logout or has no timeout turns a single theft — from a shared PC, a cache, a stolen laptop — into indefinite access the user believes they've closed. Uncontrolled concurrent sessions let a compromised credential stay live everywhere even after the real user re-secures their account.</div></div>
+</div>
+
+<h2><span class="num">03</span>Three questions about the end of a session</h2>
+<table>
+  <thead><tr><th>Test</th><th>The question</th><th>The confirming replay</th></tr></thead>
+  <tbody>
+    <tr><td><b>10.6 Logout</b></td><td>Does logout invalidate the session <em>server-side</em>, or just clear the cookie?</td><td>Save the token, log out, replay it — a 200 on a protected page means it's still alive</td></tr>
+    <tr><td><b>10.7 Timeout</b></td><td>Are idle <em>and</em> absolute timeouts enforced by the server?</td><td>Replay the untampered token after the idle window, and again after the maximum lifetime</td></tr>
+    <tr><td><b>10.11 Concurrent</b></td><td>Do parallel logins match the security requirement (limit / notify / revoke)?</td><td>Log in many times; confirm old tokens stay live and whether one logout kills the rest</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG is blunt about the trap: clearing the cookie from the browser, renaming it, or showing "You have been logged out" is <em>not</em> termination if setting the old value back still works (the classic ASP.NET Forms Auth and stateless-JWT case). For timeouts, the server must call the real invalidation API (<code>HttpSession.invalidate()</code> in Java, <code>Session.Abandon()</code> in .NET); a black-box test can only show the lifetime <em>exceeds</em> your test window, so report the observed lifetime ("still valid after nine hours") rather than claiming no timeout exists.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 320" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A session lifecycle timeline showing logout, idle timeout and absolute timeout, each of which must invalidate the token server-side, plus concurrent sessions">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The end of a session — three ways it must die server-side</text>
+
+  <line x1="40" y1="70" x2="600" y2="70" stroke="var(--rule)" stroke-width="2"/>
+  <circle cx="60" cy="70" r="5" fill="var(--accent)"/>
+  <text x="60" y="56" text-anchor="middle" font-weight="700" font-size="11">login</text>
+  <text x="60" y="90" text-anchor="middle" fill="var(--muted)" font-size="10">token issued</text>
+
+  <circle cx="230" cy="70" r="5" fill="var(--bad)"/>
+  <text x="230" y="56" text-anchor="middle" font-weight="700" font-size="11">logout (10.6)</text>
+  <text x="230" y="90" text-anchor="middle" fill="var(--muted)" font-size="10">must invalidate server-side</text>
+
+  <circle cx="400" cy="70" r="5" fill="var(--bad)"/>
+  <text x="400" y="56" text-anchor="middle" font-weight="700" font-size="11">idle timeout (10.7)</text>
+  <text x="400" y="90" text-anchor="middle" fill="var(--muted)" font-size="10">no activity → dead</text>
+
+  <circle cx="560" cy="70" r="5" fill="var(--bad)"/>
+  <text x="560" y="56" text-anchor="middle" font-weight="700" font-size="11">absolute (10.7)</text>
+  <text x="560" y="90" text-anchor="middle" fill="var(--muted)" font-size="10">max lifetime → dead</text>
+
+  <text x="320" y="124" text-anchor="middle" font-weight="700" fill="var(--accent)" font-size="12">the one test at every red point: replay the token — is it still accepted?</text>
+
+  <!-- client vs server -->
+  <g>
+    <rect x="40" y="146" width="260" height="70" rx="7" fill="var(--bad-soft)" opacity="0.5" stroke="var(--bad)"/>
+    <text x="170" y="168" text-anchor="middle" font-weight="700" fill="var(--bad)">Client-side only ✗</text>
+    <text x="170" y="188" text-anchor="middle" fill="var(--muted)" font-size="11">cookie cleared / renamed /</text>
+    <text x="170" y="203" text-anchor="middle" fill="var(--muted)" font-size="11">"logged out" message — token still live</text>
+  </g>
+  <g>
+    <rect x="340" y="146" width="260" height="70" rx="7" fill="var(--ok-soft)" opacity="0.6" stroke="var(--ok)"/>
+    <text x="470" y="168" text-anchor="middle" font-weight="700" fill="var(--ok)">Server-side ✓</text>
+    <text x="470" y="188" text-anchor="middle" fill="var(--muted)" font-size="11">session store entry destroyed;</text>
+    <text x="470" y="203" text-anchor="middle" fill="var(--muted)" font-size="11">replayed token rejected</text>
+  </g>
+
+  <!-- concurrent -->
+  <rect x="40" y="236" width="560" height="70" rx="7" fill="none" stroke="var(--rule)"/>
+  <text x="320" y="258" text-anchor="middle" font-weight="700">Concurrent sessions (10.11)</text>
+  <text x="150" y="282" text-anchor="middle" font-family="var(--mono)" font-size="10">phone: token A</text>
+  <text x="320" y="282" text-anchor="middle" font-family="var(--mono)" font-size="10">laptop: token B</text>
+  <text x="490" y="282" text-anchor="middle" font-family="var(--mono)" font-size="10">attacker: token C?</text>
+  <text x="320" y="300" text-anchor="middle" fill="var(--muted)" font-size="10.5">allowed by design? then limit, show &amp; let the user revoke — logging out one should kill the others</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — replay a token past its grave</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Juice Shop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>) is a good demo: its JWT is <em>stateless</em>, so "logout" is purely client-side and the token keeps working — exactly the 10.6 finding. Use <code>curl.exe</code> to replay the saved token; Burp Repeater is the GUI equivalent. For a server-side session store to contrast with, DVWA (<code>vulnerables/web-dvwa</code>) in <code>wsl</code> uses <code>PHPSESSID</code>.</p></div>
+
+<ol class="steps">
+  <li><b>Log in and save the token</b>
+<pre><code><span class="c"># capture the JWT the login returns; store it in a shell variable for replay</span>
+TOKEN=$(curl.exe -s http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"admin@juice-sh.op\",\"password\":\"admin123\"}" | python -c "import sys,json;print(json.load(sys.stdin)['authentication']['token'])")</code></pre>
+<p class="explain">Beat 3 setup — you need the exact token in hand to replay it later. Run this in <code>wsl</code>; it pulls the JWT out of the login JSON so every later step can present the <em>same</em> token the server issued.</p></li>
+
+  <li><b>Log out, then replay the saved token</b>
+<pre><code><span class="c"># after clicking logout in the app, present the OLD token to an authenticated endpoint</span>
+curl.exe -s http://localhost:3000/rest/user/whoami -H "Authorization: Bearer $TOKEN"</code></pre>
+<p class="explain">The core 10.6 test. If <code>whoami</code> still returns your identity <em>after</em> logout, the session was never invalidated server-side — logout only cleared the client. On Juice Shop's stateless JWT it does still work; that's the finding, and the fix is server-side revocation.</p></li>
+
+  <li><b>Read the token's lifetime (exp) for the timeout picture</b>
+<pre><code><span class="c"># decode the payload and look at iat/exp to see the absolute lifetime the token claims</span>
+echo "$TOKEN" | cut -d. -f2 | base64 -d 2>/dev/null | python -m json.tool</code></pre>
+<p class="explain">Beat 4 for 10.7. The gap between <code>iat</code> and <code>exp</code> is the token's claimed lifetime. But remember: the claim is only enforced if the server checks it — which you confirm by replay, not by reading the number.</p></li>
+
+  <li><b>Test the idle timeout by replaying after the window</b>
+<pre><code><span class="c"># wait past the expected idle window with NO requests, then replay the same token</span>
+sleep 1200; curl.exe -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/rest/user/whoami -H "Authorization: Bearer $TOKEN"</code></pre>
+<p class="explain">Replay the <em>untampered</em> token after inactivity. A <code>401</code> means the idle timeout is enforced; a <code>200</code> means the session is still alive long after it should have expired — report the observed lifetime rather than guessing the configured value.</p></li>
+
+  <li><b>Test concurrency — do old tokens survive new logins?</b>
+<pre><code><span class="c"># log in three more times (new tokens each), then replay the FIRST token again</span>
+for i in 1 2 3; do curl.exe -s http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"admin@juice-sh.op\",\"password\":\"admin123\"}" &gt;/dev/null; done
+curl.exe -s http://localhost:3000/rest/user/whoami -H "Authorization: Bearer $TOKEN"</code></pre>
+<p class="explain">10.11 in action. If the original token still authenticates after several fresh logins, the app allows unlimited concurrent sessions with no revocation — fine if intended, a finding if the requirement is one active session or there's no way to see and kill the others.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You replayed the token after logout, after the idle window, and after parallel logins. Write "not applicable" only when every one of those replays is rejected server-side and the concurrent-session behaviour matches the client's stated requirement. Here Juice Shop's stateless JWT survives logout — a documented 10.6 finding, with the recommendation to maintain server-side revocation (a denylist or short-lived tokens plus refresh).</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/rest/user/whoami -H "Authorization: Bearer OLDTOKEN"'>
+    <p class="task-text"><b>1.</b> After logging out, replay the <em>saved</em> token to an authenticated endpoint to test whether logout invalidated it server-side.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"whoami|rest/user|my-account", "ok":"Hits an authenticated endpoint", "miss":"Target a page that needs a valid session"},
+        {"re":"Authorization|Bearer|-b |Cookie", "ok":"Replays the saved token", "miss":"Attach the old token (Authorization: Bearer or the cookie)"} ]
+    </script>
+    <p class="model-note">A 200 here after logout = the session wasn't killed server-side.</p>
+  </div>
+  <div class="task" data-model="echo $TOKEN | cut -d. -f2 | base64 -d | python -m json.tool">
+    <p class="task-text"><b>2.</b> Decode the JWT payload to read its <code>iat</code>/<code>exp</code> and work out the claimed absolute lifetime.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"cut|-f2|\\.", "ok":"Isolates the payload", "miss":"Split on dots and take the payload field"},
+        {"re":"base64", "ok":"Decodes it", "miss":"Pipe to base64 -d"} ]
+    </script>
+    <p class="model-note">The <code>exp</code> − <code>iat</code> gap is the claimed lifetime — but only enforced if the server checks it.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s -o /dev/null -w "%{http_code}" http://localhost:3000/rest/user/whoami -H "Authorization: Bearer $TOKEN"'>
+    <p class="task-text"><b>3.</b> Replay the token after the idle window and print only the HTTP status code, so you can tell 401 (expired) from 200 (still alive).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"http_code|-w |-I|status", "ok":"Surfaces the status code", "miss":"Print the HTTP status (-w %{http_code} or -I)"},
+        {"re":"Authorization|Bearer|-b |Cookie", "ok":"Replays the token", "miss":"Attach the token being tested"} ]
+    </script>
+    <p class="model-note">A 200 long after the expected timeout = the lifetime exceeds policy; report the observed value.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="4">
+    <p class="q-text">1. What does a secure logout actually have to do?</p>
+    <ol class="q-options">
+      <li>Show a "you have been logged out" message</li>
+      <li>Rename the session cookie to a new value</li>
+      <li>Redirect the user to the login page</li>
+      <li>Invalidate the session server-side so the old token no longer works</li>
+    </ol>
+    <div class="q-explain">A message, a redirect, or clearing/renaming the cookie are client-side cosmetics. If setting the old token back still authenticates, the session was never terminated — the server must destroy its session state.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Why can't you trust the cookie's <code>Max-Age</code> to enforce a session timeout?</p>
+    <ol class="q-options">
+      <li>Because <code>Max-Age</code> is encrypted and unreadable</li>
+      <li>Because it only tells the browser when to delete the cookie; the server isn't bound by it</li>
+      <li>Because browsers ignore <code>Max-Age</code> on secure cookies</li>
+      <li>Because <code>Max-Age</code> resets on every request automatically</li>
+    </ol>
+    <div class="q-explain"><code>Max-Age</code>/<code>Expires</code> are client-side delete instructions, never sent back to the server. A token can vanish from the browser yet still be valid server-side — so you replay it to find out.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. What's the difference between an idle timeout and an absolute timeout?</p>
+    <ol class="q-options">
+      <li>Idle ends a session after inactivity; absolute caps its total lifetime regardless of activity</li>
+      <li>Idle applies to admins; absolute applies to normal users</li>
+      <li>Idle is client-side; absolute is server-side</li>
+      <li>They are two names for the same control</li>
+    </ol>
+    <div class="q-explain">An idle timeout fires after no requests for a while; an absolute timeout forces re-auth after a maximum lifetime even if the user stays active — which stops an attacker keeping a hijacked session alive forever.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. You tamper a JWT's <code>exp</code> claim and the request is rejected. What have you proven?</p>
+    <ol class="q-options">
+      <li>The absolute timeout is enforced</li>
+      <li>The idle timeout is enforced</li>
+      <li>The signature is verified — not that any timeout is enforced</li>
+      <li>The token is stored in a cookie</li>
+    </ol>
+    <div class="q-explain">Changing <code>exp</code> breaks the signature, so a rejection only shows the signature is checked. To test the timeout, replay the <em>untampered</em> token after its <code>exp</code> time has passed.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. An app allows unlimited concurrent logins and never shows or revokes them. When is that a finding?</p>
+    <ol class="q-options">
+      <li>Always — concurrent sessions are forbidden</li>
+      <li>When it conflicts with the app's security requirement, or there's no way to see/limit/revoke them</li>
+      <li>Never — more sessions is always a feature</li>
+      <li>Only if the sessions come from the same IP</li>
+    </ol>
+    <div class="q-explain">Concurrent sessions can be legitimate. It's a finding when they clash with the stated requirement or lack controls — a session list, limits, new-login notifications, or the ability to terminate other sessions.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 6.2)</span> Why is a stateless JWT the textbook logout problem?</p>
+    <ol class="q-options">
+      <li>Because JWTs cannot be stored in cookies</li>
+      <li>Because JWTs are always sent over HTTP</li>
+      <li>Because the browser refuses to delete them</li>
+      <li>Because the server keeps no session state, so it can't invalidate the token before <code>exp</code> without a revocation list</li>
+    </ol>
+    <div class="q-explain">A stateless JWT carries its own validity; "logout" just drops it client-side. Real revocation needs a server-side denylist or short-lived tokens with refresh — otherwise a stolen JWT works until it expires.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 6.1)</span> Which single technique confirms every finding in this lesson?</p>
+    <ol class="q-options">
+      <li>Replaying the saved token after it should be dead and seeing if the server accepts it</li>
+      <li>Reading the cookie's <code>Expires</code> attribute</li>
+      <li>Checking whether the logout button is visible on every page</li>
+      <li>Decoding the JWT header's <code>alg</code> value</li>
+    </ol>
+    <div class="q-explain">Logout, idle timeout, absolute timeout and concurrency all come down to one move: replay the token after logout / after the window / after new logins. If the server still honours it, it wasn't invalidated.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why does the <em>end</em> of a session matter as much as the start?</p>
+  <p class="ivsay">"Because a session that never properly ends is a credential that never expires. If logout, inactivity or maximum lifetime don't actually invalidate the token server-side, then any copy of it — from a shared PC, a cache, a stolen laptop — keeps working. Good termination shrinks the window an attacker has with a stolen token; its absence turns one theft into permanent access the user thinks they've closed."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test logout and session timeout?</p>
+  <p class="ivsay">"I log in, save the token, and after each terminating event I replay it to a protected endpoint. For logout I replay immediately after clicking it; for the idle timeout I go quiet past the expected window then replay; for the absolute timeout I keep the session active at short intervals and replay after the maximum lifetime. If any replay still returns authenticated content, the server didn't invalidate it. For concurrency I log in several times and check whether old tokens stay live and whether one logout kills the rest."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The cookie disappears from the browser on logout. Is the session terminated?</p>
+  <p class="ivsay">"Not necessarily — that's client-side cleanup, which says nothing about server state. I prove it by capturing the token before logout and replaying it afterwards with a proxy: if the server still accepts it, logout only cleared the browser. The trap with JWTs is similar — if I tamper the <code>exp</code> and it's rejected, that just shows the signature is checked, not that the timeout is enforced. So I always replay the untampered token after it should be dead; the server's response is the only honest answer."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are these fixed, and why do the fixes work?</p>
+  <p class="ivsay">"Logout must call the real server-side invalidation so the session store entry is destroyed and the token is dead on the next request. Enforce both timeouts server-side — idle on time since last request, absolute on time since authentication, not reset by activity — never from a client value. For stateless JWTs, use short lifetimes with refresh tokens or a server-side denylist so revocation is possible. For concurrency, track active sessions and give the user a way to see and terminate them. They all work by moving the authority over 'is this session still valid' onto trusted server state."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You replay a token two hours after logout and it still works. How do you report it?</p>
+  <p class="ivsay">"I capture the logout request, then the replay returning authenticated content with a timestamp, so the evidence is unambiguous. I describe the impact concretely: a token stolen from a cache or shared machine remains valid long after the user believes they've logged out, and if there's also no absolute timeout I note the observed lifetime rather than claiming it's infinite. I'd rate it on the exposure and recommend server-side invalidation on logout plus enforced idle and absolute timeouts, and for JWTs a revocation mechanism."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#session">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–2 against Juice Shop and paste the <code>whoami</code> response you get <em>after</em> logging out — we'll write up the "logout doesn't invalidate the JWT server-side" finding together, decide severity against the client's session requirements, and design the revocation fix (denylist vs short-lived tokens).</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/10-Session_Management/06-Logout_Functionality/">WSTG 10.6 — Logout Functionality</a>, <a href="https://wstg.owasp.org/latest/10-Session_Management/07-Session_Timeout/">10.7 — Session Timeout</a> and <a href="https://wstg.owasp.org/latest/10-Session_Management/11-Concurrent_Sessions/">10.11 — Concurrent Sessions</a>. ~12 minutes. The 10.7 "Client-Side and Server-Side Enforcement" section (why <code>exp</code> tampering proves the wrong thing) and the 10.6 SSO single-sign-off notes are the sharpest parts.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="muted" style="margin:.25rem 0 0;">There's no dedicated PortSwigger or TryHackMe lab for logout/timeout/concurrency — practise the token-replay tests against your local Juice Shop (stateless JWT survives logout) and DVWA (server-side <code>PHPSESSID</code>). The broad TryHackMe <a href="https://tryhackme.com/room/sessionmanagement">Session Management</a> <span class="tier tier-P">Premium</span> room (assigned in 6.1) walks through termination too.</p>
+</div>
+
+<div class="next">
+  <a href="0003-cross-site-request-forgery.html">← 6.3 · Cross-site request forgery (CSRF)</a>
+  <a href="0005-session-puzzling-hijacking.html">Next: 6.5 · Session puzzling &amp; hijacking →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

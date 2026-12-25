@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1.5 · WSTG-INFO-05 · Page content leaks</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 1 · Reconnaissance</a>
+  <span>›</span><span>Lesson 1.5</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 1 · Reconnaissance · Lesson 1.5 · WSTG-INFO-05</p>
+<h1>Page content leaks</h1>
+<p class="subtitle">The browser renders the page. You read everything it was <em>sent</em>.</p>
+<div class="meta">
+  <span><b>Time</b> ~35 min</span>
+  <span><b>You'll be able to</b> pull secrets, hidden routes and internal details out of HTML, JavaScript and generated files</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/05-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/">WSTG 5.5</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> front-end code is shipped to every visitor, so a hardcoded API key or an admin route in <code>main.js</code> is readable with zero exploitation — just "view source." It's the highest return-on-effort finding in recon, and it's embarrassing for a client to learn an attacker got it for free.
+  <strong>Interviews:</strong> "How do you review a modern single-page app's front end?" is a standard VAPT question now that everything is React/Angular/Vue.
+  <strong>OSCP / bug bounty:</strong> a leaked endpoint or credential in JavaScript is a classic foothold — many bounties are won entirely in <code>main.js</code>.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.3–1.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>ffuf returns <code>200</code> for every path on your Juice Shop. Why, and what one flag fixes it?</li>
+    <li>Name the four dimensions of attack surface.</li>
+    <li>A <code>robots.txt</code> <code>Disallow: /ftp</code> — is that a finding on its own?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The Angular SPA serves the same <code>index.html</code> for every route; filter the repeating size with <code>-fs</code>. 2. Hidden paths, ports, virtual hosts, subdomains. 3. No — a hint only; it's a finding once you request it and confirm it exposes something.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the browser hides, view-source doesn't</h2>
+<p>Your browser takes everything the server sends and shows you only the rendered result — it quietly drops HTML comments, ignores metadata, runs JavaScript without showing it, and follows redirects without revealing their bodies. <strong>An attacker reads the raw bytes instead.</strong> Everything the server sent to build the page is sitting right there in view-source and in the JavaScript files — and developers leak an astonishing amount into it: debug comments, API keys, internal IP addresses, and the full list of "hidden" routes the app can reach.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Review web page content — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Review everything the server sends the client but the browser doesn't render — HTML comments, metadata, JavaScript source, source maps, redirect bodies and generated-file metadata — for leaked secrets, routes and internal details.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>HTML comments (<code>&lt;!-- --&gt;</code>); <code>&lt;meta&gt;</code> tags and the <code>DOCTYPE</code>; inline <code>&lt;script&gt;</code> and external <code>.js</code> files (especially SPA bundles like <code>main.js</code>); source maps (<code>.js.map</code>); <code>3xx</code> redirect response bodies; and metadata inside generated PDFs / Office files (<em>Producer</em>, <em>Creator</em>).</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>View source of each page (<code>Ctrl+U</code> or <code>curl</code>): read the comments and <code>&lt;meta&gt;</code>, list every <code>&lt;script src&gt;</code>, and pull the main JavaScript bundle.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Grep / beautify the JS for keys, internal IPs, routes and endpoints (<code>jsluice</code>, <code>LinkFinder</code>, <code>SecretFinder</code>); check each <code>.js</code> for a matching <code>.map</code>; pull historical JS with <code>gau</code> / <code>waybackurls</code>; capture <code>3xx</code> bodies in Burp; and run <code>exiftool</code> on any downloadable file.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>A leaked key or route is a finding only once you confirm it <em>works</em>: the API key actually calls the service, the "hidden" route actually loads, the internal host actually resolves. A commented-out password must be tested, never assumed valid.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Third-party library comments and vendor banners; keys that are <em>meant</em> to be public (a reCAPTCHA <em>site</em> key, a Firebase config); placeholder / example values; minified noise; and routes that 404 or are feature-flagged off. Confirm before reporting.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "reviewed, not missing"</b>You've read the comments and meta, pulled and reviewed every JS bundle and its source map, checked redirect bodies and generated-file metadata, and extracted and tested every candidate. Source always holds <em>something</em>, so this isn't "not applicable" — it's "I've reviewed it all." Record what's real and move to entry points (1.6).</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Front-end code is shipped to every visitor, so a hardcoded key, a leaked admin route or an internal hostname needs no exploit — just "view source." Leaked keys mean account takeover or billing abuse; leaked routes and IPs hand the attacker a map of the soft interior. Lowest effort, highest return of any recon step.</div></div>
+</div>
+
+<h2><span class="num">03</span>What leaks, and where</h2>
+<table>
+  <thead><tr><th>Location</th><th>What leaks</th><th>How to find it</th></tr></thead>
+  <tbody>
+    <tr><td><b>HTML comments</b></td><td>SQL, credentials, debug notes, TODOs, old endpoints</td><td>view-source, grep <code>&lt;!--</code></td></tr>
+    <tr><td><b>Meta / DOCTYPE</b></td><td>author, CMS/generator, framework, legacy version</td><td>view-source</td></tr>
+    <tr><td><b>JavaScript (.js, SPA bundle)</b></td><td>API keys, internal IPs, hidden routes, API endpoints, role model</td><td>fetch bundle; <code>jsluice</code>/<code>LinkFinder</code>; grep</td></tr>
+    <tr><td><b>Source maps (.js.map)</b></td><td>original un-minified source, file paths, dev usernames</td><td>append <code>.map</code>; DevTools</td></tr>
+    <tr><td><b>Redirect bodies (3xx)</b></td><td>content behind a failed auth/authz check</td><td>Burp / <code>curl -i</code></td></tr>
+    <tr><td><b>Generated files (PDF/DOCX)</b></td><td>the library and <em>version</em> that made them → CVE fingerprint</td><td><code>exiftool</code>, <code>pdfinfo</code></td></tr>
+  </tbody>
+</table>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 250" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="13" role="img" aria-label="What the browser renders versus what view-source reveals underneath">
+  <rect x="40" y="20" width="230" height="200" rx="8" fill="none" stroke="var(--rule)"/>
+  <text x="155" y="40" text-anchor="middle" font-weight="700">What the browser shows</text>
+  <rect x="62" y="56" width="186" height="30" rx="4" fill="var(--rule)" opacity="0.25"/>
+  <text x="155" y="76" text-anchor="middle" fill="var(--muted)">a normal-looking shop</text>
+  <rect x="62" y="96" width="186" height="20" rx="3" fill="var(--rule)" opacity="0.18"/>
+  <rect x="62" y="124" width="186" height="20" rx="3" fill="var(--rule)" opacity="0.18"/>
+  <rect x="62" y="152" width="120" height="20" rx="3" fill="var(--rule)" opacity="0.18"/>
+  <text x="155" y="200" text-anchor="middle" fill="var(--muted)" font-size="11">comments · scripts · redirects: invisible</text>
+
+  <text x="340" y="30" text-anchor="middle" font-weight="700" fill="var(--accent)">view-source / curl sees it all</text>
+  <g font-size="11.5">
+    <rect x="300" y="44" width="300" height="30" rx="4" fill="none" stroke="var(--accent)" opacity="0.6"/>
+    <text x="312" y="63" fill="var(--ink)">&lt;!-- googleoff / debug comment --&gt;</text>
+    <rect x="300" y="80" width="300" height="30" rx="4" fill="none" stroke="var(--accent)" opacity="0.6"/>
+    <text x="312" y="99" fill="var(--ink)">&lt;meta&gt; generator · author · version</text>
+    <rect x="300" y="116" width="300" height="42" rx="4" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="312" y="133" fill="var(--ink)">main.js → /score-board, /administration,</text>
+    <text x="312" y="149" fill="var(--ink)">API keys, 10.10.10.2, roles{admin}</text>
+    <rect x="300" y="164" width="300" height="30" rx="4" fill="none" stroke="var(--accent)" opacity="0.6"/>
+    <text x="312" y="183" fill="var(--ink)">main.js.map → original source paths</text>
+  </g>
+  <text x="340" y="222" text-anchor="middle" font-weight="700" fill="var(--accent)">the page is the disguise; the source is the truth</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — read Juice Shop's source</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Docker Desktop running, Juice Shop up (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>). All steps use <code>curl.exe</code> and PowerShell's <code>Select-String</code> — nothing to install. (Or run the browser's <b>Ctrl+U</b> view-source and <b>F12</b> DevTools alongside.)</p></div>
+
+<ol class="steps">
+  <li><b>Read the HTML comments</b>
+<pre><code>curl.exe -s http://localhost:3000 | Select-String "&lt;!--"</code></pre>
+<p class="explain">You'll see a copyright banner and <code>&lt;!--googleoff: all--&gt;</code> / <code>&lt;!--googleon: all--&gt;</code> (directives that tell a search appliance not to index a region — a hint that something there was meant to stay quiet). Mild here, but this is exactly where real apps leak SQL and credentials.</p></li>
+
+  <li><b>Pull the JavaScript bundle and hunt hidden routes</b>
+<pre><code>curl.exe -s http://localhost:3000/main.js | Select-String "score-board","administration","accounting"</code></pre>
+<p class="explain">The Angular bundle contains the whole client-side router. These matches reveal routes the menu never links to — now browse to <code>http://localhost:3000/#/score-board</code>. That's the famous Juice Shop Score Board, found exactly the way WSTG describes: a sensitive route hardcoded in JavaScript.</p></li>
+
+  <li><b>Hunt endpoints and the role model</b>
+<pre><code>curl.exe -s http://localhost:3000/main.js | Select-String "redirect\?to=","/ftp/order","admin:"</code></pre>
+<p class="explain">You'll surface a <code>redirect?to=</code> endpoint (an open-redirect candidate for later), the <code>/ftp/order_&lt;id&gt;.pdf</code> invoice path (ties straight back to the <code>/ftp</code> directory from 1.3), and the app's role model <code>{customer, deluxe, accounting, admin}</code>. That one line tells you the app has an <code>admin</code> role and where its area lives.</p></li>
+
+  <li><b>Check for a source map</b>
+<pre><code>curl.exe -I http://localhost:3000/main.js.map</code></pre>
+<p class="explain">A <code>200</code> here means the un-minified original source is downloadable — file paths, dev usernames, the lot. (Juice Shop's prod build usually returns <code>404</code>; on real React/Angular apps a stray <code>.map</code> is a common, high-value find. Also check the last line of any <code>.js</code> for a <code>//# sourceMappingURL=</code> footer.)</p></li>
+
+  <li><b>Read generated-file metadata</b>
+<pre><code><span class="c"># after placing an order, Juice Shop writes an invoice to /ftp/order_&lt;id&gt;.pdf</span>
+Select-String -Path .\order.pdf -Pattern "Producer","Creator"</code></pre>
+<p class="explain">PDF metadata is plaintext, so even without <code>exiftool</code> this prints the library and version that generated the file — a free fingerprint you can match to known CVEs. <code>exiftool order.pdf</code> is the proper tool when you have it.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You've covered all the surfaces: comments, meta, the JS bundle, its source map, and generated-file metadata. The judgement call now — which of these are <em>real</em> findings (a working hidden route, a live key) versus informational (a public config value, a 404 map) — is the same finding/informational split you'll make on every engagement.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/main.js | Select-String "score-board"'>
+    <p class="task-text"><b>1.</b> Fetch the Juice Shop JS bundle and search it for the hidden <code>score-board</code> route.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|iwr|Invoke-WebRequest", "ok":"Fetches the file", "miss":"Fetch main.js with curl"},
+        {"re":"main\\.js", "ok":"Targets the JS bundle", "miss":"Point it at /main.js"},
+        {"re":"(Select-String|findstr|grep|sls)", "ok":"Searches the output", "miss":"Pipe into a search (Select-String / grep / findstr)"} ]
+    </script>
+    <p class="model-note">In Git Bash it's <code>curl -s http://localhost:3000/main.js | grep score-board</code>.</p>
+  </div>
+  <div class="task" data-model="curl.exe -I http://localhost:3000/main.js.map">
+    <p class="task-text"><b>2.</b> Check whether the bundle's <em>source map</em> is exposed (headers only, no body).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"-I|--head|-Method\\s+Head", "ok":"Headers only", "miss":"Request headers only with -I"},
+        {"re":"\\.map", "ok":"Targets the .map file", "miss":"Append .map to the JS filename"} ]
+    </script>
+    <p class="model-note">A <code>200</code> = source map exposed; a <code>404</code> = not present.</p>
+  </div>
+  <div class="task" data-model='exiftool order.pdf'>
+    <p class="task-text"><b>3.</b> Read a downloaded invoice PDF's metadata to fingerprint the library that made it.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"exiftool|pdfinfo|Select-String|strings", "ok":"Uses a metadata reader", "miss":"Use exiftool, pdfinfo, or Select-String"},
+        {"re":"\\.pdf", "ok":"Targets the PDF", "miss":"Name the .pdf file"} ]
+    </script>
+    <p class="model-note">No exiftool? <code>Select-String -Path order.pdf -Pattern Producer</code> works because PDF metadata is plaintext.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Why review a page's source when the app looks completely normal in the browser?</p>
+    <ol class="q-options">
+      <li>Because the browser renders pages too slowly to trust</li>
+      <li>Because source code always contains exploitable vulnerabilities</li>
+      <li>Because the browser hides comments, scripts and redirect bodies the server still sends</li>
+      <li>Because view-source is faster than using the application normally</li>
+    </ol>
+    <div class="q-explain">The server ships comments, JavaScript and redirect bodies to every client, but the browser only renders the result. View-source reads the raw bytes, where developers leak keys, routes and internal details.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Where do modern single-page apps most often leak API keys, internal IPs and hidden routes?</p>
+    <ol class="q-options">
+      <li>In the server's TLS certificate chain</li>
+      <li>In the bundled JavaScript file, such as main.js</li>
+      <li>In the HTTP response status line</li>
+      <li>In the favicon.ico image metadata</li>
+    </ol>
+    <div class="q-explain">React/Angular/Vue ship the whole front end as a JS bundle, and developers hardcode keys, endpoints and the route table into it — all readable by any visitor.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. You append <code>.map</code> to a JS filename and get a <code>200</code>. What have you found?</p>
+    <ol class="q-options">
+      <li>A redirect loop in the application router</li>
+      <li>A rate-limit that blocks automated requests</li>
+      <li>A cached copy of the minified production script</li>
+      <li>A source map exposing the original, un-minified source</li>
+    </ol>
+    <div class="q-explain">A source map ties the minified bundle back to the original code, so a reachable <code>.js.map</code> hands you readable source, file paths and sometimes developer usernames.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. You find a Google Maps API key in <code>main.js</code>. Is it automatically a finding?</p>
+    <ol class="q-options">
+      <li>Not necessarily — you must check whether the key is restricted</li>
+      <li>Yes — any key in client-side code is always a critical finding</li>
+      <li>No — keys in JavaScript are never a real security issue</li>
+      <li>Yes — but only if the key is longer than 32 characters</li>
+    </ol>
+    <div class="q-explain">Some keys are meant to be public (a reCAPTCHA site key). A Maps key matters only if it's unrestricted, so an attacker can run up the owner's bill. Confirm the restrictions before reporting.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A failed authorization check returns a <code>302</code> redirect to the home page. Why inspect the redirect's body?</p>
+    <ol class="q-options">
+      <li>Because the body sets the new session cookie value</li>
+      <li>Because the body may still contain protected content the browser won't show</li>
+      <li>Because redirect bodies always contain the user's password</li>
+      <li>Because the body determines the HTTP status code returned</li>
+    </ol>
+    <div class="q-explain">The server may build the protected page, then redirect — but still transmit that page's content in the 3xx body. The browser discards it; a proxy or <code>curl -i</code> reveals it.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.4)</span> ffuf returns <code>200</code> for every path on an Angular app. What do you do?</p>
+    <ol class="q-options">
+      <li>Report every path as a confirmed finding</li>
+      <li>Switch to a completely different fuzzing tool</li>
+      <li>Recognise the SPA catch-all and filter by response size</li>
+      <li>Slow the request rate to avoid the rate-limiter</li>
+    </ol>
+    <div class="q-explain">The SPA answers every route with the same <code>index.html</code>; the repeating size is the catch-all. Filter it with <code>-fs</code> so only genuinely different paths survive.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 1.2)</span> A generated PDF's metadata reads <code>Producer: iText 2.1.7</code>. What's the next move?</p>
+    <ol class="q-options">
+      <li>Report the version string on its own as the finding</li>
+      <li>Search public exploits / CVEs for that exact library version</li>
+      <li>Assume it's patched and move on to another file</li>
+      <li>Delete the PDF so the version can't be fingerprinted</li>
+    </ol>
+    <div class="q-explain">Same move as a server banner: a version string is only useful once you check whether that build has known CVEs. The string alone isn't the finding; a matching exploit makes it one.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why review page content and JavaScript when the app looks normal in the browser?</p>
+  <p class="ivsay">"Because the browser only shows me the rendered result — it hides HTML comments, runs JavaScript without showing it, and throws away redirect bodies. But the server sent all of that to every visitor. In view-source and the JS bundle I find what developers leaked: API keys, internal IPs, and routes the menu never links to. It's the highest-return recon there is, because it needs no exploit — just reading."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you review a modern single-page app's front end for leaks?</p>
+  <p class="ivsay">"I view-source for comments and meta first. Then I pull every JS bundle — <code>main.js</code> and friends — beautify it, and run it through jsluice or LinkFinder to extract endpoints and secrets, plus a grep for keys, internal IPs and route strings. I check each <code>.js</code> for a <code>.map</code> source map, pull historical JS with gau, and watch redirect bodies in Burp. Every candidate I find, I confirm actually works before it's a finding."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You find an API key hardcoded in <code>main.js</code>. Is that a finding?</p>
+  <p class="ivsay">"It depends what the key is and whether it's restricted. A reCAPTCHA site key or a Firebase config is <em>meant</em> to be public — not a finding. But an unrestricted Google Maps key, a secret access key, or a private API token is, because I can actually abuse it. So I identify the key type, test what it unlocks, and only report the ones that genuinely expose something."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should developers stop secrets leaking into front-end code?</p>
+  <p class="ivsay">"Secrets never belong in client-side code — anything shipped to the browser is public. Real secrets stay server-side behind an API. For keys that must be in the front end, restrict them hard — by referrer, IP and API. Strip comments and source maps from production builds, and run a secret scanner in CI so a committed key fails the build before it ever ships."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">In a JS bundle you find <code>/score-board</code> and an internal IP, <code>10.10.10.2</code>, in a backoffice API URL. What do you do?</p>
+  <p class="ivsay">"Both are findings if they're in scope. I confirm the route actually loads and note it as a sensitive-route exposure. The internal IP is an information leak — it maps part of their internal network and hints at a backoffice API, so I record it and feed it into entry-point mapping. I don't start poking <code>10.10.10.2</code> unless the scope covers it — I report it and let the client widen scope if they want it tested."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#recon">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run step 2 and 3 against your Juice Shop and paste what <code>main.js</code> leaks — we'll sort the real findings (hidden routes, the redirect endpoint) from the informational noise together. Or try <code>jsluice secrets main.js</code> if you want to go deeper on automated extraction.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/05-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/">WSTG 5.5 — Review Web Page Content for Information Leakage</a>. ~10 minutes. The JavaScript and source-map sections map directly onto what you just did to <code>main.js</code>.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/information-disclosure/exploiting/lab-infoleak-on-debug-page">Information disclosure on debug page</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/walkinganapplication">Walking An Application</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Free TryHackMe rooms; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0004-attack-surface-identification.html">← 1.4 · Attack surface identification</a>
+  <a href="0006-entry-points.html">Next: 1.6 · Entry points &amp; execution paths →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

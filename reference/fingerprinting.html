@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cheat sheet · Fingerprint web server (WSTG-INFO-02)</title>
+<link rel="stylesheet" href="../assets/course.css">
+</head>
+<body>
+<main>
+<nav class="topnav">
+  <a href="../index.html">WSTG course</a><span>›</span><span>Reference</span>
+  <span class="spacer"></span>
+  <a href="../lessons/01-reconnaissance/0002-fingerprint-web-server.html">Lesson 1.2</a>
+  <a href="recon-search-engines.html">Recon cheat sheet</a>
+</nav>
+
+<p class="kicker">Reference · Chapter 1 · WSTG-INFO-02</p>
+<h1>Fingerprint web server cheat sheet</h1>
+<p class="subtitle">Name the server and version by hand, then confirm with tools. Source: <a href="https://wstg.owasp.org/latest/05-Information_Gathering/02-Fingerprint_Web_Server">WSTG 5.2</a>.</p>
+
+<div class="callout warn"><span class="label">Rule zero</span><p>These are active — they touch the target. Only against a signed scope or a practice app you run yourself.</p></div>
+
+<h2><span class="num">A</span>The loop</h2>
+<ol class="steps">
+  <li>Banner grab (<code>curl -I</code>) → read <code>Server</code>, <code>X-Powered-By</code>.</li>
+  <li>Banner missing or fake? → malformed request, read the error page.</li>
+  <li>Header order = weak hint, corroborate only (RFC 9110 §5.3).</li>
+  <li>Confirm with WhatWeb / <code>nmap -sV</code> / Nikto.</li>
+  <li>Version → <code>searchsploit</code> or CVE database → foothold / finding.</li>
+</ol>
+
+<h2><span class="num">B</span>Commands</h2>
+<table>
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>curl -I http://host/</code></td><td>HEAD request, response headers only</td></tr>
+    <tr><td><code>curl -i http://host/</code></td><td>Headers + body (lowercase i)</td></tr>
+    <tr><td><code>curl -s -o /dev/null -D - http://host/ -X TRACK</code></td><td>Dump headers for an odd method, drop body</td></tr>
+    <tr><td><code>curl -I --http2 https://host/</code></td><td>Banner grab forcing HTTP/2</td></tr>
+    <tr><td><code>openssl s_client -connect host:443</code></td><td>Talk to a TLS server directly, then type a request</td></tr>
+    <tr><td><code>whatweb http://host/</code></td><td>Server + tech stack from headers and markers</td></tr>
+    <tr><td><code>whatweb -a 3 http://host/</code></td><td>Aggression 3 = more probes, more certainty</td></tr>
+    <tr><td><code>httpx -u http://host/ -tech-detect -server</code></td><td>Server + tech, scales to a host list with <code>-l hosts.txt</code></td></tr>
+    <tr><td><code>nmap -sV -p 80,443,3000 host</code></td><td>Service/version detection on chosen ports</td></tr>
+    <tr><td><code>nmap -sV --script http-server-header host</code></td><td>Grab the server header via NSE</td></tr>
+    <tr><td><code>nikto -h http://host/</code></td><td>Server scan, flags version + known issues</td></tr>
+    <tr><td><code>searchsploit apache 2.4.49</code></td><td>Local Exploit-DB lookup by product + version</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">C</span>Headers worth reading</h2>
+<table>
+  <thead><tr><th>Header</th><th>Tells you</th></tr></thead>
+  <tbody>
+    <tr><td><code>Server</code></td><td>Server type + version — the main prize (can be stripped/faked)</td></tr>
+    <tr><td><code>X-Powered-By</code></td><td>Language/framework, e.g. <code>PHP/8.2.1</code>, <code>Express</code></td></tr>
+    <tr><td><code>X-AspNet-Version</code> / <code>X-AspNetMvc-Version</code></td><td>.NET stack and version</td></tr>
+    <tr><td><code>Set-Cookie</code> name</td><td>Framework hints: <code>PHPSESSID</code>, <code>JSESSIONID</code>, <code>ASP.NET_SessionId</code>, <code>connect.sid</code> (Express)</td></tr>
+    <tr><td><code>Via</code>, <code>X-Cache</code>, <code>CF-RAY</code></td><td>A proxy/CDN sits in front (so the banner may be the proxy's, not the origin's)</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">D</span>Reading the signal</h2>
+<ul>
+  <li><b>Honest banner:</b> <code>Server: Apache/2.4.58 (Ubuntu)</code> → record it, go to CVE lookup.</li>
+  <li><b>No banner:</b> Node/Express and many hardened setups send none → malformed request + error page.</li>
+  <li><b>Proxy/CDN headers present:</b> you may be fingerprinting the edge, not the origin. Note it.</li>
+  <li><b>Error pages:</b> Apache, nginx and lighttpd each return a visibly different <code>400 Bad Request</code> body. When even that's stripped, the <a href="https://0xdf.gitlab.io/cheatsheets/404">404 cheat sheet</a> helps match it.</li>
+</ul>
+
+<h2><span class="num">E</span>Remediation (for the report)</h2>
+<ul>
+  <li>Obscure server info in headers (e.g. Apache <code>mod_headers</code>, <code>ServerTokens Prod</code>; nginx <code>server_tokens off</code>).</li>
+  <li>Put a hardened reverse proxy in front of the origin.</li>
+  <li>Keep the server patched and up to date — the real fix; hiding the banner only slows an attacker.</li>
+</ul>
+<p class="muted">Exposed server info isn't a vulnerability by itself, but it helps an attacker find and exploit version-specific ones, so it's a valid hardening recommendation.</p>
+</main>
+</body>
+</html>

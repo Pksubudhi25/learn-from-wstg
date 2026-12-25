@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.1 · WSTG-SESS-01/02 · Session schema &amp; cookie attributes</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 6 · Session Management</a>
+  <span>›</span><span>Lesson 6.1</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 6 · Session Management · Lesson 6.1 · WSTG-SESS-01 + 02</p>
+<h1>Session schema &amp; cookie attributes</h1>
+<p class="subtitle">Once a user logs in, the session token <em>is</em> their identity. Learn how it's built, and how it's protected.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> analyse a session token for weak randomness or leaked data, and audit every cookie flag that keeps it from being stolen or forged</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/10-Session_Management/01-Session_Management_Schema/">WSTG 10.1</a> + <a href="https://wstg.owasp.org/latest/10-Session_Management/02-Cookies_Attributes/">10.2</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> this is the chapter where a tiny config gap becomes account takeover. A session cookie served without <code>HttpOnly</code> turns any XSS into session theft; one without <code>Secure</code> leaks over the first <code>http://</code> link; a token that encodes <code>user:role</code> in clear text (or a predictable counter) can be forged outright. All of these are concrete, demonstrable findings for the TCS template.
+  <strong>Interviews:</strong> "Walk me through the attributes on a session cookie and what each one defends against" is a near-guaranteed question. The crisp answer — <em>Secure, HttpOnly, SameSite, Domain, Path, Expires, and the <code>__Host-</code> prefix</em> — marks you out immediately.
+  <strong>OSCP / engagements:</strong> a predictable or clear-text token lets you ride another user's session without ever cracking a password — the quietest foothold there is.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.7 &amp; 4.3)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.7 you fingerprinted Juice Shop as Node/Express issuing a JWT. Where did the app keep that token — a cookie, a header, or both?</li>
+    <li>HTTP is stateless. So how does the server know a second request comes from the same logged-in user?</li>
+    <li>From 4.3 (remember-me): why is a long-lived token stored on the client a bigger risk than a short session one?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Both — Juice Shop sets a <code>token</code> cookie and also accepts the JWT in an <code>Authorization: Bearer</code> header. 2. It hands the client a session token (cookie / token) on login, and the browser replays it on every later request — that token is the identity. 3. The longer a token is valid and the longer it sits on disk, the bigger the window to steal, replay or brute-force it; critical tokens should be short-lived and memory-only.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the token is the identity — analyse it, then protect it</h2>
+<p>Session management is how a stateless protocol remembers who you are. On login the server issues a <strong>session token</strong> — usually a cookie, sometimes a JWT or a hidden field — and the browser replays it on every request. Whoever holds that token <em>is</em> that user, so two questions decide the whole chapter. First (10.1, <strong>session schema</strong>): is the token itself sound — unpredictable, tamper-resistant, and free of secrets baked into its value? A token like <code>192.168.100.1:owaspuser:password:15:58</code>, or a counter that ticks up by one, can be read or forged without stealing anything. Second (10.2, <strong>cookie attributes</strong>): is the cookie that carries the token locked down — <code>Secure</code>, <code>HttpOnly</code>, <code>SameSite</code>, scoped tightly by <code>Domain</code>/<code>Path</code>, and expiring sensibly? A perfect random token still falls if the cookie leaks over HTTP or is readable from JavaScript. You test both halves: the <em>value</em> and the <em>wrapper</em>.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Analyse the session token &amp; audit its cookie attributes — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Gather session tokens for the same and different users, confirm they carry enough randomness to resist forging, check that no token holds data an attacker can read or tamper with, and verify every cookie is configured with the right security attributes.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The <code>Set-Cookie</code> header on login and across the app, the cookie jar in the browser or proxy, and any token in a header (<code>Authorization: Bearer</code>) or hidden field. Tells to hunt: clear-text or structured values (<code>IsAdmin=No</code>, <code>id:5a0:CR=1:TM=…</code>), a signed-but-readable blob (a Flask <code>session=</code> or a JWT), a sequential or time-seeded value, and missing flags on the <code>Set-Cookie</code> line.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Log in while intercepting, and read the <code>Set-Cookie</code> line in full. Note the token's name, length, character set and every attribute, then decode the value — is it random, base64/hex of something, or a readable structure? That one line tells you which way to push.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Collect a batch of tokens (same login, then varying user and IP) and look for static sections, incrementing counters or time seeds; run them through <em>Burp Sequencer</em> for an entropy estimate. Try tampering an unsigned structured token (flip <code>role</code>/<code>IsAdmin</code>). For the wrapper, force the cookie over <code>http://</code>, read it from <code>document.cookie</code> to test <code>HttpOnly</code>, and check <code>Domain</code>/<code>Path</code> scope and <code>Expires</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Weak randomness is confirmed when a forged or replayed token actually loads another user's authenticated page. A missing flag is confirmed by demonstrating the consequence — the cookie travelling in a captured <code>http://</code> request, or <code>document.cookie</code> returning the token in the console — not merely by its absence on the header.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A token that <em>looks</em> readable but is signed server-side (a JWT or Flask cookie) — you can read it, not forge it, so that is an info-leak, not a bypass. A non-sensitive preference cookie that needs no flags. A <code>Secure</code> cookie seen only on an HTTPS test, where the finding is really that HTTP is reachable at all. <code>Expires</code>/<code>Max-Age</code> say nothing about server-side validity.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The token is provably random (Sequencer entropy is high, no static/sequential structure, no clear-text data), tampering an unsigned field is rejected, and every session cookie carries <code>Secure</code> + <code>HttpOnly</code>, a sensible <code>SameSite</code>, a tight <code>Domain</code>/<code>Path</code> and a reasonable lifetime. Then the schema and attributes are sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A predictable or forgeable token is account takeover with no password needed; a clear-text token leaks credentials and PII directly. A cookie missing <code>HttpOnly</code> upgrades every XSS to full session theft, and one missing <code>Secure</code> leaks the session over the first plaintext request — each a straight path to impersonating any user, including an administrator.</div></div>
+</div>
+
+<h2><span class="num">03</span>The two halves: the value, and the wrapper</h2>
+<p>Split every session cookie you meet into its <strong>value</strong> (the token) and its <strong>wrapper</strong> (the attributes). The value is tested for randomness and leakage; the wrapper is tested against this checklist:</p>
+<table>
+  <thead><tr><th>Attribute</th><th>What it does</th><th>What goes wrong without it</th></tr></thead>
+  <tbody>
+    <tr><td><b>Secure</b></td><td>Cookie is sent only over HTTPS</td><td>Session leaks over the first <code>http://</code> request an attacker can force</td></tr>
+    <tr><td><b>HttpOnly</b></td><td>Cookie is hidden from JavaScript (<code>document.cookie</code>)</td><td>Any XSS can read and exfiltrate the session token</td></tr>
+    <tr><td><b>SameSite</b></td><td><code>Strict</code>/<code>Lax</code>/<code>None</code> — controls sending on cross-site requests</td><td><code>None</code> (or absent, pre-Lax) leaves the session usable for CSRF (lesson 6.3)</td></tr>
+    <tr><td><b>Domain</b></td><td>Which hosts receive the cookie</td><td>Too loose (<code>mydomain.com</code>) shares the session with a vulnerable subdomain</td></tr>
+    <tr><td><b>Path</b></td><td>Which URL paths receive the cookie</td><td>Over-broad scope; RFC 6265 says <code>Path</code> "cannot be relied upon for security"</td></tr>
+    <tr><td><b>Expires / Max-Age</b></td><td>When the browser deletes a persistent cookie</td><td>A long-lived token sits on disk, widening the replay window</td></tr>
+    <tr><td><b>__Host- / __Secure-</b></td><td>Name prefixes the browser enforces (Secure, host-bound)</td><td>Without the prefix, a network attacker can overwrite the cookie (fixation, lesson 6.2)</td></tr>
+  </tbody>
+</table>
+<p class="muted">For the value, WSTG lists the tells of a weak token: clear-text data (<code>192.168.100.1:owaspuser:password:15:58</code>), an obvious structure (<code>ID=5a0a…:CR=1:TM=1120514521:LM=1120514521:S=…</code>), or a signed-but-readable blob (Flask <code>session=</code>, a JWT) whose payload decodes to <code>{"role":"user","user":"owaspuser"}</code>. Signing stops forging, not reading — so secrets in the payload still leak.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 310" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Anatomy of a Set-Cookie header, split into the token value and the protective attributes">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Anatomy of a session cookie — value vs wrapper</text>
+
+  <text x="24" y="52" font-family="var(--mono)" font-size="11" fill="var(--muted)">Set-Cookie:</text>
+  <g>
+    <rect x="110" y="40" width="150" height="26" rx="5" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="185" y="57" text-anchor="middle" font-family="var(--mono)" font-size="11" font-weight="700">token=eyJ…9fQ</text>
+  </g>
+  <g font-family="var(--mono)" font-size="10.5">
+    <rect x="266" y="40" width="70" height="26" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="301" y="57" text-anchor="middle">Secure</text>
+    <rect x="342" y="40" width="84" height="26" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="384" y="57" text-anchor="middle">HttpOnly</text>
+    <rect x="432" y="40" width="110" height="26" rx="5" fill="none" stroke="var(--rule)"/>
+    <text x="487" y="57" text-anchor="middle">SameSite=Lax</text>
+  </g>
+
+  <text x="185" y="86" text-anchor="middle" fill="var(--muted)" font-size="18">↓</text>
+  <text x="404" y="86" text-anchor="middle" fill="var(--muted)" font-size="18">↓</text>
+
+  <g>
+    <rect x="30" y="96" width="300" height="118" rx="7" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="180" y="116" text-anchor="middle" font-weight="700">The VALUE (10.1)</text>
+    <text x="180" y="136" text-anchor="middle" fill="var(--muted)" font-size="11">Is the token sound in itself?</text>
+    <text x="48" y="158" fill="var(--ink)" font-size="11">• random &amp; unpredictable?</text>
+    <text x="48" y="176" fill="var(--ink)" font-size="11">• no clear-text user / role / IP?</text>
+    <text x="48" y="194" fill="var(--ink)" font-size="11">• unsigned structure you can tamper?</text>
+  </g>
+  <g>
+    <rect x="344" y="96" width="266" height="118" rx="7" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="477" y="116" text-anchor="middle" font-weight="700">The WRAPPER (10.2)</text>
+    <text x="477" y="136" text-anchor="middle" fill="var(--muted)" font-size="11">Is the cookie locked down?</text>
+    <text x="362" y="158" fill="var(--ink)" font-size="11">• Secure → HTTPS only</text>
+    <text x="362" y="176" fill="var(--ink)" font-size="11">• HttpOnly → no JS access</text>
+    <text x="362" y="194" fill="var(--ink)" font-size="11">• SameSite / Domain / Path / Expires</text>
+  </g>
+
+  <rect x="30" y="236" width="580" height="56" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="258" text-anchor="middle" font-weight="700">A sound token still falls if the wrapper leaks it</text>
+  <text x="320" y="278" text-anchor="middle" fill="var(--muted)" font-size="11">forge the value, OR steal it via missing HttpOnly / Secure — either way you become the user. Test both.</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — read and judge Juice Shop's session token</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Open <code>wsl</code> and start the lab in Docker: <code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code> (Docker Desktop is the native alternative). <code>curl.exe</code> runs from PowerShell with nothing to install; the base64 decode is easiest inside <code>wsl</code>. Watch the same exchange in Burp if you prefer a GUI — and keep Burp Sequencer in mind for the randomness step.</p></div>
+
+<ol class="steps">
+  <li><b>Log in and capture the full Set-Cookie line</b>
+<pre><code><span class="c"># -i prints response headers so you SEE Set-Cookie; POST JSON creds to the REST login</span>
+curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"admin@juice-sh.op\",\"password\":\"admin123\"}"</code></pre>
+<p class="explain">This is beat 3 — get the token in your hands. Read the <code>Set-Cookie: token=…</code> line <em>and</em> the JSON body (Juice Shop also returns the JWT there). Note which attributes are present: on this lab the <code>token</code> cookie ships without <code>HttpOnly</code> and without <code>Secure</code> — two findings before you've decoded anything.</p></li>
+
+  <li><b>Decode the token's payload — what does it leak?</b>
+<pre><code><span class="c"># a JWT is three base64url parts split by dots; cut the middle (payload) and decode it</span>
+echo 'PASTE_THE_JWT_HERE' | cut -d. -f2 | base64 -d 2>/dev/null; echo</code></pre>
+<p class="explain">Run this in <code>wsl</code>. The payload decodes to clear-text JSON — Juice Shop's carries the user's <code>email</code>, <code>role</code> and even a <code>password</code> hash. The signature stops you <em>forging</em> it, but the payload is readable by anyone holding the token: that's exactly 10.1's "information leakage" (treat every value in it as public).</p></li>
+
+  <li><b>Prove HttpOnly is missing — read the cookie from JavaScript</b>
+<pre><code><span class="c"># in the browser DevTools console on http://localhost:3000, ask for the cookie</span>
+document.cookie</code></pre>
+<p class="explain">Beat 5 — confirm the consequence, don't just note the missing flag. If <code>document.cookie</code> returns the <code>token=…</code> value, the cookie is script-readable, so any XSS on the app can steal the session. A cookie with <code>HttpOnly</code> set would be absent from this output.</p></li>
+
+  <li><b>Judge the token's randomness with Burp Sequencer</b>
+<pre><code><span class="c"># conceptual: in Burp, right-click the login response -> "Send to Sequencer",</span>
+<span class="c"># pick the token, then "Start live capture" to collect ~2000 samples and estimate entropy</span>
+Proxy history -&gt; login response -&gt; Send to Sequencer -&gt; Start live capture</code></pre>
+<p class="explain">This is beat 4 for the <em>value</em>. Sequencer gathers a batch of tokens and reports the effective bits of entropy. Juice Shop's JWT is high-entropy (good), but the drill is the skill: on a custom app a low score, or a visibly incrementing/time-seeded token, is a forgeability finding.</p></li>
+
+  <li><b>Diff two tokens for static structure</b>
+<pre><code><span class="c"># log in twice, save each JWT, then show only the lines that differ between them</span>
+diff &lt;(echo "$TOK1") &lt;(echo "$TOK2")</code></pre>
+<p class="explain">Manual confirmation of the Sequencer result. The header is identical and only the payload/signature change — expected for a JWT. On a home-grown token, a large static prefix with a small changing tail is the tell of a predictable scheme worth attacking.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You read the full <code>Set-Cookie</code>, decoded the value, tested <code>HttpOnly</code> live, and judged randomness. Here the schema is sound (signed, high-entropy) but the <em>wrapper</em> is not — missing <code>HttpOnly</code> and <code>Secure</code>, plus a payload that leaks a role and a password hash. Write those up in the TCS template; if every flag had been present and the token provably random, you'd record "session schema and cookie attributes sound" and move to 6.2.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{email:admin@juice-sh.op,password:admin123}"'>
+    <p class="task-text"><b>1.</b> Log in to Juice Shop and print the response headers so you can read the <code>Set-Cookie</code> line.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-i|--include|-v", "ok":"Shows response headers", "miss":"Add -i so Set-Cookie is printed"},
+        {"re":"/rest/user/login", "ok":"Hits the login endpoint", "miss":"Target /rest/user/login"},
+        {"re":"--data|-d |application/json", "ok":"Sends JSON creds", "miss":"POST a JSON body with Content-Type: application/json"} ]
+    </script>
+    <p class="model-note">In Git Bash drop the <code>.exe</code> and single-quote the JSON.</p>
+  </div>
+  <div class="task" data-model="echo $JWT | cut -d. -f2 | base64 -d">
+    <p class="task-text"><b>2.</b> Decode the middle (payload) section of a captured JWT to read what it leaks.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"cut|-f2|\\.", "ok":"Isolates the payload section", "miss":"Split on dots and take the 2nd field (the payload)"},
+        {"re":"base64", "ok":"Base64-decodes it", "miss":"Pipe it to base64 -d"} ]
+    </script>
+    <p class="model-note">JWT uses base64url; if decode fails, swap <code>-_</code> for <code>+/</code> and re-pad before decoding.</p>
+  </div>
+  <div class="task" data-model="document.cookie">
+    <p class="task-text"><b>3.</b> In the browser console, write the one expression that proves whether the session cookie is readable by JavaScript (i.e. lacks <code>HttpOnly</code>).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"document\\.cookie", "ok":"Reads the cookie jar from JS", "miss":"Use document.cookie"} ]
+    </script>
+    <p class="model-note">If the <code>token</code> value shows up here, <code>HttpOnly</code> is missing — any XSS can steal it.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Why is the session token described as "the identity"?</p>
+    <ol class="q-options">
+      <li>Because it stores the user's password in encrypted form</li>
+      <li>Because it is the only value the TLS layer will accept</li>
+      <li>Because whoever presents it is treated by the server as that user</li>
+      <li>Because it is required by the HTTP specification on every request</li>
+    </ol>
+    <div class="q-explain">HTTP is stateless; the server trusts the token to recognise a logged-in user. Hold the token and you are that user — which is why forging or stealing it equals account takeover.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Which attribute stops a session cookie being read by JavaScript?</p>
+    <ol class="q-options">
+      <li><code>Secure</code></li>
+      <li><code>HttpOnly</code></li>
+      <li><code>SameSite=Strict</code></li>
+      <li><code>Max-Age=0</code></li>
+    </ol>
+    <div class="q-explain"><code>HttpOnly</code> hides the cookie from <code>document.cookie</code>, so an XSS can't exfiltrate it. <code>Secure</code> is about transport, <code>SameSite</code> about cross-site sending, <code>Max-Age</code> about lifetime.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. A token decodes to <code>192.168.100.1:owaspuser:password:15:58</code>. What's the finding?</p>
+    <ol class="q-options">
+      <li>Nothing — any token that decodes is fine</li>
+      <li>The server is running an outdated TLS version</li>
+      <li>The cookie's <code>Path</code> is set too narrowly</li>
+      <li>The token stores clear-text identity data and can be read or forged</li>
+    </ol>
+    <div class="q-explain">WSTG's own example: a clear-text, structured token leaks the username, password and IP, and (being unsigned) can be edited to impersonate another user. Issue a random reference instead and keep the data server-side.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. You decode a JWT and see the user's role in the payload. Is the payload secret?</p>
+    <ol class="q-options">
+      <li>No — a JWT payload is only base64url-encoded, so it's readable by anyone holding the token</li>
+      <li>Yes — the signature encrypts the payload</li>
+      <li>Yes — only the server's private key can read it</li>
+      <li>No — but only if the algorithm is <code>none</code></li>
+    </ol>
+    <div class="q-explain">Signing proves integrity, not confidentiality. The payload is encoded, not encrypted — treat every value in it as public, and never put secrets there.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. The <code>Domain</code> attribute is set to <code>mydomain.com</code> instead of <code>app.mydomain.com</code>. Why does that matter?</p>
+    <ol class="q-options">
+      <li>The cookie will stop working in modern browsers</li>
+      <li>The session is now shared with every subdomain, including a vulnerable one</li>
+      <li>The cookie's lifetime is automatically extended</li>
+      <li>The cookie can no longer be marked <code>Secure</code></li>
+    </ol>
+    <div class="q-explain">A loose <code>Domain</code> broadens the cookie's scope: a flaw on <code>otherapp.mydomain.com</code> could harvest the session token across the whole domain. Scope cookies as tightly as the app allows.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.7)</span> Your fingerprint showed a Node/Express app issuing a JWT. How does that shape this test?</p>
+    <ol class="q-options">
+      <li>It means the token is automatically unforgeable</li>
+      <li>It proves the cookie already has every security flag</li>
+      <li>It tells you to decode the JWT for leaked claims and test the signature handling later</li>
+      <li>It means session management is handled entirely by TLS</li>
+    </ol>
+    <div class="q-explain">Knowing the token type from recon directs the work: a JWT means check the payload for leaked data now (10.1) and probe signature/alg handling in lesson 6.6 (10.10). The stack decides the test.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 4.3)</span> Why should a critical session cookie <em>not</em> be persistent on disk if it can be avoided?</p>
+    <ol class="q-options">
+      <li>Persistent cookies are rejected by HTTPS</li>
+      <li>The browser cannot send persistent cookies cross-site</li>
+      <li>Disk cookies are always larger and slow the app</li>
+      <li>A disk-stored token widens the window to steal or replay it, like an over-long remember-me token</li>
+    </ol>
+    <div class="q-explain">The same logic as remember-me (4.3): the longer a token lives and the more places it rests, the bigger the theft-and-replay window. Critical tokens should be short-lived and ideally memory-only.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a session token, and why does its security matter so much?</p>
+  <p class="ivsay">"It's the value the server issues on login so a stateless protocol can recognise a returning user — a cookie, a JWT, sometimes a hidden field. Because the server treats whoever presents it as that user, the token effectively <em>is</em> the identity. So if it's predictable, forgeable, or leaks because the cookie isn't locked down, that's account takeover without ever touching a password. I test both the token's value and the cookie attributes that carry it."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">Walk me through auditing a session cookie.</p>
+  <p class="ivsay">"I log in through a proxy and read the whole <code>Set-Cookie</code> line. On the value I check randomness — collect a batch and run Burp Sequencer, look for static, sequential or time-seeded structure, and decode it for clear-text identity data or a readable JWT payload. On the wrapper I check <code>Secure</code>, <code>HttpOnly</code>, <code>SameSite</code>, the <code>Domain</code>/<code>Path</code> scope, the lifetime, and whether a <code>__Host-</code> prefix is used. Then I confirm each issue by its consequence — a forged token loading a page, or <code>document.cookie</code> returning the value."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You decode a token and can read the username and role inside. Is that automatically a forgeability finding?</p>
+  <p class="ivsay">"Not on its own. If it's signed — a JWT or a Flask cookie — I can read the payload but not change it without breaking the signature, so that's an information-leak finding, not a bypass. It becomes a forgeability finding only if the token is unsigned, or the signature isn't actually verified. I prove the difference by tampering a field and resending: if the altered token is accepted and loads another user's session, it's forgeable; if it's rejected, I report the leak and move on."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should session cookies and tokens be built so these problems don't arise?</p>
+  <p class="ivsay">"Issue a long, cryptographically random opaque token and keep all real data server-side — never encode identity or roles in the value. Set <code>Secure</code>, <code>HttpOnly</code> and an appropriate <code>SameSite</code>, scope <code>Domain</code>/<code>Path</code> as tightly as possible, keep the lifetime short, and use the <code>__Host-</code> prefix for session cookies. If you must use a JWT, verify the signature strictly and put no secrets in the payload. The principle is: the token references state, it doesn't carry it."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A login response sets <code>session=</code> with no flags at all, over HTTP. What's your next move?</p>
+  <p class="ivsay">"First I decode the value — if it's clear-text or unsigned structure I try to forge it. Separately, the missing flags are findings I confirm by consequence: I show the cookie travelling in a captured <code>http://</code> request (no <code>Secure</code>), and <code>document.cookie</code> returning it in the console (no <code>HttpOnly</code>). I'd also check whether forcing HTTP is even possible and whether the token refreshes on login (that's fixation, next lesson). I capture the request/response for each and rate on the data at risk."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#session">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–3 against your Juice Shop and paste the <code>Set-Cookie</code> line and the decoded JWT payload — we'll write up the missing-flags and info-leak findings together in the TCS template, decide severity, and talk through exactly how a missing <code>HttpOnly</code> turns a stored XSS into full session theft.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/10-Session_Management/01-Session_Management_Schema/">WSTG 10.1 — Testing for Session Management Schema</a> and <a href="https://wstg.owasp.org/latest/10-Session_Management/02-Cookies_Attributes/">10.2 — Testing for Cookies Attributes</a>. ~12 minutes. The 10.1 "Session Analysis" section (structure, information leakage, predictability) and the 10.2 cookie-prefix notes (<code>__Host-</code>, <code>__Secure-</code>) are the parts worth reading slowly.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/sessionmanagement">Session Management</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">No PortSwigger lab maps to cookie-attribute auditing specifically — practise the hands-on against your local Juice Shop (and Burp Sequencer) instead. TryHackMe rooms are marked Free / Premium; you have Premium.</p>
+</div>
+
+<div class="next">
+  <a href="index.html">← Chapter overview</a>
+  <a href="0002-session-fixation-exposed-variables.html">Next: 6.2 · Session fixation &amp; exposed session variables →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

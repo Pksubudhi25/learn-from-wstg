@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.6 · WSTG-APIT-99 · GraphQL</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 12 · API Testing</a>
+  <span>›</span><span>Lesson 12.6</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 12 · API Testing · Lesson 12.6 · WSTG-APIT-99 (GraphQL)</p>
+<h1>GraphQL</h1>
+<p class="subtitle">One endpoint, a typed query language, the whole data graph behind it — and a schema that often tells you exactly how to break it.</p>
+<div class="meta">
+  <span><b>Time</b> ~50 min</span>
+  <span><b>You'll be able to</b> introspect a schema, enumerate it even when introspection is off, and test GraphQL for broken authorization, injection, DoS and batching abuse</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/16-API_Testing/08-GraphQL/">WSTG 16 · GraphQL</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> GraphQL puts the entire data graph behind a single <code>/graphql</code> endpoint, and the schema itself is a map of everything the API can do. When introspection is on, the client hands you that map; when it's off, "Did you mean…?" field suggestions leak it anyway. GraphQL doesn't enforce authorization on its own, so every query and mutation must be checked at the resolver — and when they're not, one request reads tokens, dumps the graph, or runs an admin mutation. It also changes the shape of old bugs: SQLi and XSS just enter through a query argument instead of a URL parameter.
+  <strong>Interviews:</strong> "How do you test a GraphQL endpoint?" and "introspection is disabled — now what?" are the two you'll get. The suggestion-leak and alias-bypass answers mark you out.
+  <strong>OSCP / engagements:</strong> an aliased batch query brute-forces logins without tripping a rate limiter, and a deep nested query can take the server down — both are real footholds and real impact.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (12.2 &amp; 12.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 12.2, BOLA was swapping an ID to reach another object. How does that same test run against a GraphQL query?</li>
+    <li>In 12.4 you tested query-complexity and batching caps for rate limiting. Why is GraphQL especially exposed to those?</li>
+    <li>GraphQL lets you alias any field. Why is that language feature a security problem for a naive denylist?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Change the <code>id</code> argument in a query — <code>user(id:"124")</code> — and see whether you get another user's object back; same BOLA, GraphQL syntax. 2. Nested and circular types let one query fan out enormously, and batching/aliases multiply field resolution in a single request — so without depth/cost/batch limits it's a DoS and brute-force engine. 3. An alias renames the field in the <em>response</em> but the underlying field resolver still runs, so a denylist matching the literal field name is bypassed by <code>s: adminUsers</code>.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the schema is the map, the resolver is the guard</h2>
+<p><a href="https://wstg.owasp.org/latest/16-API_Testing/08-GraphQL/">GraphQL exposes one endpoint and a typed query language where the client asks for exactly the fields it wants</a>, including deeply nested objects. That flexibility is also the attack surface. Testing it is "not very different" from testing any API — you still hunt broken authorization, injection and resource abuse — but GraphQL adds vectors of its own. <strong>Introspection</strong> lets anyone ask the schema what queries, mutations and types exist; even with introspection off, <strong>field suggestions</strong> ("Did you mean <code>users</code>?") leak names one at a time. Crucially, <strong>GraphQL doesn't enforce permissions by default</strong> — the application must authorize at each resolver — so a sensitive query or mutation called without the right privileges often just works. On top of that: <strong>injection</strong> rides in through arguments and custom scalars, <strong>deeply nested queries</strong> cause denial of service, <strong>batching and aliases</strong> multiply requests and dodge rate limiters and denylists, and because GraphQL usually fronts back-end APIs, a missed check there escalates straight through.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test a GraphQL deployment — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Assess whether the deployment is configured securely (introspection and field suggestions restricted in production), enforces authorization at the resolver for every field, object and mutation, validates input against injection, and bounds abusive queries by depth, complexity, batching and aliases.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The single <code>/graphql</code> endpoint (and hidden variants found by fuzzing), the introspection query (<code>__schema</code>), the "Did you mean?" suggestion in error responses, exposed <code>GraphiQL</code> or <code>Playground</code> consoles, batched request arrays, field <em>aliases</em>, custom scalars, mutations, and verbose error messages.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Send the introspection query to recover the whole schema. If introspection is disabled, send a slightly misspelled field name and read the "Did you mean…?" suggestion — the server leaks the real field name without an introspection query.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Fingerprint the engine with <code>graphw00f</code>; enumerate the schema from suggestions with <code>Clairvoyance</code>; test authorization by calling sensitive queries and mutations with no or low privilege and by swapping object IDs (BOLA); run injection (SQLi, XSS, command) through arguments and custom scalars; DoS with deeply nested or circular queries; run batching and aliased queries to brute-force or bypass a denylist; test CSRF via <code>GET</code>, form-encoded and <code>text/plain</code> bodies; read verbose errors; and probe the underlying REST API the GraphQL layer fronts.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The sensitive query or mutation must genuinely return or change data you shouldn't reach; the injection must genuinely yield database content or execute script; the deep or batched query must measurably exhaust server resources; and the aliased query must bypass the denylist <em>and</em> have its resolver actually run and return data.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Introspection disabled while field suggestions still leak the schema (not "secure"); a type or validation error treated as a result (only a returned/changed value counts); a mutation rejected because the field isn't in the input type (not a finding); a field that exists but is correctly authorized; and errors that merely reflect your input without executing it.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "secure"</b>Introspection and field suggestions are restricted in production; authorization is enforced at the resolver for every field, object and mutation; input is validated and injection-safe; query depth, complexity, batching and alias count are capped; errors are generic; CSRF is defended; and the underlying API it fronts is itself authorized. Then the GraphQL deployment is sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>GraphQL concentrates the whole data graph behind one endpoint, so a single missed resolver check or an aliased batch can dump the graph or brute-force tokens, and a deep query can take the service down. Introspection and suggestions hand attackers the schema, and because GraphQL usually bridges to back-end APIs, a missed authorization check escalates straight through to them.</div></div>
+</div>
+
+<h2><span class="num">03</span>The GraphQL-specific vectors</h2>
+<table>
+  <thead><tr><th>Vector</th><th>What you send</th><th>The finding</th></tr></thead>
+  <tbody>
+    <tr><td><b>Introspection</b></td><td>The <code>__schema</code> query</td><td>Full schema returned → whole API mapped for free</td></tr>
+    <tr><td><b>Field suggestions</b></td><td>A misspelled field (<code>userss</code>)</td><td>"Did you mean <code>users</code>?" leaks names even with introspection off</td></tr>
+    <tr><td><b>Broken authorization</b></td><td>A sensitive query/mutation, or a swapped <code>id</code></td><td>Returns/changes data your role or ownership shouldn't allow</td></tr>
+    <tr><td><b>Injection</b></td><td>SQLi/XSS payload in an argument or custom scalar</td><td>DB data returned, or script reflected into a client</td></tr>
+    <tr><td><b>DoS</b></td><td>Deeply nested / circular query (<code>dogs→vet→dogs…</code>)</td><td>CPU/memory exhaustion, no depth limit</td></tr>
+    <tr><td><b>Batching</b></td><td>Many aliased queries in one request</td><td>Brute force / enumeration under one request, past a rate limiter</td></tr>
+    <tr><td><b>Alias denylist bypass</b></td><td><code>s: adminUsers { … }</code></td><td>Naive field-name denylist bypassed; resolver still runs</td></tr>
+    <tr><td><b>CSRF</b></td><td>Mutation via <code>GET</code> / form / <code>text/plain</code></td><td>Cookie-auth API runs a state change cross-site</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's sharpest configuration point: disabling introspection is <em>not</em> enough — field suggestions independently allow schema enumeration, so both must be off in production.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A single GraphQL endpoint fronts many resolvers and back-end data; the attacker's levers are introspection, aliased batching and deep nesting, and the per-resolver authorization check is the guard that must stand">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">GraphQL — one endpoint, one guard per resolver</text>
+
+  <g>
+    <rect x="22" y="60" width="130" height="150" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="87" y="80" text-anchor="middle" font-weight="700">Attacker levers</text>
+    <text x="87" y="104" text-anchor="middle" fill="var(--muted)" font-size="11">introspection</text>
+    <text x="87" y="124" text-anchor="middle" fill="var(--muted)" font-size="11">"did you mean?"</text>
+    <text x="87" y="144" text-anchor="middle" fill="var(--muted)" font-size="11">aliased batch</text>
+    <text x="87" y="164" text-anchor="middle" fill="var(--muted)" font-size="11">deep nesting</text>
+    <text x="87" y="184" text-anchor="middle" fill="var(--muted)" font-size="11">arg injection</text>
+  </g>
+
+  <path d="M152 135 L 210 135" stroke="var(--muted)" stroke-width="1.2" marker-end="url(#g1)"/>
+
+  <g>
+    <rect x="212" y="110" width="120" height="50" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="272" y="132" text-anchor="middle" font-weight="700">/graphql</text>
+    <text x="272" y="148" text-anchor="middle" fill="var(--muted)" font-size="11">single endpoint</text>
+  </g>
+
+  <path d="M332 135 L 388 100" stroke="var(--muted)" stroke-width="1" marker-end="url(#g1)"/>
+  <path d="M332 135 L 388 135" stroke="var(--muted)" stroke-width="1" marker-end="url(#g1)"/>
+  <path d="M332 135 L 388 170" stroke="var(--muted)" stroke-width="1" marker-end="url(#g1)"/>
+
+  <g font-size="11">
+    <rect x="390" y="82" width="110" height="34" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="445" y="103" text-anchor="middle">resolver: user</text>
+    <rect x="390" y="120" width="110" height="34" rx="5" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="445" y="141" text-anchor="middle">resolver: auth</text>
+    <rect x="390" y="158" width="110" height="34" rx="5" fill="none" stroke="var(--bad)"/>
+    <text x="445" y="179" text-anchor="middle" fill="var(--bad)">adminUsers</text>
+  </g>
+
+  <text x="545" y="100" text-anchor="middle" fill="var(--ok)" font-size="11" font-weight="700">authz check?</text>
+  <path d="M500 99 L 540 112" stroke="var(--muted)" stroke-width="1"/>
+  <path d="M500 137 L 540 123" stroke="var(--muted)" stroke-width="1"/>
+  <g>
+    <rect x="512" y="148" width="112" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="568" y="170" text-anchor="middle" font-weight="700">Back-end data</text>
+    <text x="568" y="186" text-anchor="middle" fill="var(--muted)" font-size="10">DB · APIs it fronts</text>
+  </g>
+  <path d="M500 175 L 512 176" stroke="var(--bad)" stroke-width="1.2" marker-end="url(#gbad)"/>
+
+  <text x="320" y="240" text-anchor="middle" fill="var(--muted)" font-size="11">GraphQL enforces no permissions by default — each resolver must authorize. Miss one (e.g. adminUsers) and the graph leaks.</text>
+  <text x="320" y="260" text-anchor="middle" fill="var(--muted)" font-size="11">Aliasing (<tspan font-family="var(--mono)">s: adminUsers</tspan>) renames the result, not the resolver — a field-name denylist won't stop it.</text>
+
+  <defs>
+    <marker id="g1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--muted)"/></marker>
+    <marker id="gbad" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--bad)"/></marker>
+  </defs>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — introspect and attack a GraphQL target</h2>
+<div class="callout ask"><span class="label">Where to run this (WSL)</span><p>Juice Shop has no GraphQL endpoint, so use the canonical practice target: <a href="https://github.com/dolevf/Damn-Vulnerable-GraphQL-Application">Damn Vulnerable GraphQL Application (DVGA)</a> in Docker — <code>docker run -p 5013:5013 dolevf/dvga</code> exposes <code>http://localhost:5013/graphql</code>. Run these in <code>wsl</code> with plain <code>curl</code> and single-quoted JSON (it avoids PowerShell's quote-escaping pain). For a GUI, point <a href="https://altairgraphql.dev/">Altair</a> or Burp's GraphQL tooling at the same endpoint.</p></div>
+
+<ol class="steps">
+  <li><b>Dump the schema with introspection</b>
+<pre><code><span class="c"># ask the endpoint to describe itself — queryType, mutationType and every type</span>
+curl -s http://localhost:5013/graphql -H 'Content-Type: application/json' \
+  -d '{"query":"{ __schema { queryType { name } mutationType { name } types { name } } }"}'</code></pre>
+<p class="explain">Beat 3: if this returns the schema, introspection is on and you have the whole API — every query, mutation and type. Feed it to GraphQL Voyager for an ERD, or keep the raw list to pick sensitive fields to query next.</p></li>
+
+  <li><b>If introspection is off, leak names via suggestions</b>
+<pre><code><span class="c"># send a misspelled field; a vulnerable server replies "Did you mean ...?"</span>
+curl -s http://localhost:5013/graphql -H 'Content-Type: application/json' \
+  -d '{"query":"{ userss { id } }"}'</code></pre>
+<p class="explain">Beat 6 made actionable: disabling introspection isn't enough. The error <code>Cannot query field "userss" … Did you mean "users"?</code> leaks the real field name. <code>Clairvoyance</code> automates this with a wordlist to rebuild most of the schema without introspection.</p></li>
+
+  <li><b>Test authorization — call a sensitive field</b>
+<pre><code><span class="c"># GraphQL authorizes nothing by default — ask for data you shouldn't get</span>
+curl -s http://localhost:5013/graphql -H 'Content-Type: application/json' \
+  -d '{"query":"{ users { username password } }"}'</code></pre>
+<p class="explain">Beat 4: query a sensitive field or a privileged mutation with no (or low) privilege, and swap an <code>id</code> argument to reach another object — the GraphQL form of BOLA from 12.2. If credentials or another user's data come back, a resolver skipped its authorization check.</p></li>
+
+  <li><b>Bypass a denylist with an alias (and batch it)</b>
+<pre><code><span class="c"># if "adminUsers" is blocked, rename it with an alias — the resolver still runs</span>
+curl -s http://localhost:5013/graphql -H 'Content-Type: application/json' \
+  -d '{"query":"{ s: users { username } second: users { username } }"}'</code></pre>
+<p class="explain">Beat 4: an alias (<code>s:</code>) changes the field's name in the response, not the resolver that runs — so a naive field-name denylist is bypassed. The same feature lets you batch many aliased calls in one request to brute-force or enumerate past a rate limiter (tie to 12.4).</p></li>
+
+  <li><b>Push an injection through an argument</b>
+<pre><code><span class="c"># GraphQL just changes the entry point — a SQLi payload rides in via an argument</span>
+curl -s http://localhost:5013/graphql -H 'Content-Type: application/json' \
+  -d '{"query":"{ pastes(filter: \"abc\u0027 OR 1=1-- \") { content } }"}'</code></pre>
+<p class="explain">Beat 4/5: the GraphQL layer usually forwards to a database or back-end API, so SQLi, command injection and XSS still apply — they just enter through a query argument or a custom scalar. Confirm it's real by proving data came back that the injection, not the app, produced.</p></li>
+
+  <li><b>Apply the stop rule — and close the chapter</b>
+<p class="explain" style="font-family:var(--sans);">If introspection or suggestions handed you the schema, a sensitive field returned data unauthenticated, an alias bypassed a block, or an argument injected — capture the request and the response as evidence and rate each. If introspection and suggestions were off, every resolver authorized, inputs were injection-safe, and depth/batching were capped, write "GraphQL deployment secure." Either way: that's the last test in Chapter 12.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the query</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl http://localhost:5013/graphql -H "Content-Type: application/json" -d "{\"query\":\"{ __schema { types { name } } }\"}"'>
+    <p class="task-text"><b>1.</b> Send an introspection query to dump the schema's type names.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"graphql", "ok":"Targets the GraphQL endpoint", "miss":"Point it at /graphql"},
+        {"re":"__schema|__type|IntrospectionQuery", "ok":"Runs introspection", "miss":"Use the __schema introspection query"},
+        {"re":"query", "ok":"Sends a GraphQL query", "miss":"Wrap it in a GraphQL query body"} ]
+    </script>
+    <p class="model-note">If this returns the schema, introspection is on — pipe it into GraphQL Voyager for a visual ERD.</p>
+  </div>
+  <div class="task" data-model='curl http://localhost:5013/graphql -H "Content-Type: application/json" -d "{\"query\":\"{ userss { id } }\"}"'>
+    <p class="task-text"><b>2.</b> Trigger a field-suggestion leak with a deliberately misspelled field name (introspection assumed off).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"graphql", "ok":"Targets the GraphQL endpoint", "miss":"Point it at /graphql"},
+        {"re":"query", "ok":"Sends a GraphQL query", "miss":"Send a GraphQL query"},
+        {"re":"-d|--data|data", "ok":"POSTs the body", "miss":"Send the query in the POST body"} ]
+    </script>
+    <p class="model-note">A reply of "Did you mean <code>users</code>?" leaks the real name — <code>Clairvoyance</code> automates this into full schema recovery.</p>
+  </div>
+  <div class="task" data-model='curl http://localhost:5013/graphql -H "Content-Type: application/json" -d "{\"query\":\"{ x: users { username } }\"}"'>
+    <p class="task-text"><b>3.</b> Alias a field to bypass a naive field-name denylist (the resolver still runs).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"graphql", "ok":"Targets the GraphQL endpoint", "miss":"Point it at /graphql"},
+        {"re":"\\w+\\s*:\\s*[a-zA-Z_]\\w+", "ok":"Uses an alias (name: field)", "miss":"Give the field an alias like s: users"},
+        {"re":"users|adminUsers|query", "ok":"Targets a (blocked) field", "miss":"Alias the blocked field"} ]
+    </script>
+    <p class="model-note">The alias renames the result, not the resolver — so a block matching the literal field name is defeated.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What does a GraphQL introspection query give an attacker?</p>
+    <ol class="q-options">
+      <li>The server's TLS private key</li>
+      <li>The full schema — every query, mutation, type and field the API supports</li>
+      <li>A list of the current logged-in users</li>
+      <li>The database root password automatically</li>
+    </ol>
+    <div class="q-explain">Introspection is how a client asks the schema what it supports. Left on in production, it hands an attacker the entire API map in one request.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Introspection is disabled. Why might the schema still be enumerable?</p>
+    <ol class="q-options">
+      <li>Because GraphQL always returns the schema in a header</li>
+      <li>Because disabling introspection also disables authentication</li>
+      <li>Because the schema is stored in a public cookie</li>
+      <li>Because field suggestions ("Did you mean…?") leak real field names on a misspelled query</li>
+    </ol>
+    <div class="q-explain">WSTG stresses that disabling introspection isn't enough: suggestion responses independently leak field names, and tools like Clairvoyance rebuild most of the schema from them.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why must a GraphQL API authorize at each resolver rather than relying on the query language?</p>
+    <ol class="q-options">
+      <li>Because GraphQL enforces no permissions by default — authorization is the application's job</li>
+      <li>Because resolvers are the only place TLS is applied</li>
+      <li>Because the schema encrypts unauthorized fields automatically</li>
+      <li>Because GraphQL blocks all mutations unless told otherwise</li>
+    </ol>
+    <div class="q-explain">GraphQL does not enforce access control itself. If the application doesn't check authorization in each resolver, a sensitive query or mutation simply returns or changes the data.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. A denylist blocks the field <code>adminUsers</code>, but <code>s: adminUsers { … }</code> returns data. Why?</p>
+    <ol class="q-options">
+      <li>The alias encrypts the field name so the denylist can't see it</li>
+      <li>Aliases run the query on a different server</li>
+      <li>An alias renames the result but the underlying <code>adminUsers</code> resolver still executes</li>
+      <li>The denylist only applies to mutations, never queries</li>
+    </ol>
+    <div class="q-explain">An alias is a response label; the real field resolver runs regardless. A denylist matching the literal field name is bypassed, which is why access control belongs at the resolver, not in a name blocklist.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A deeply nested query like <code>dogs → veterinary → dogs → veterinary …</code> is dangerous because…</p>
+    <ol class="q-options">
+      <li>It changes the response content type</li>
+      <li>Circular, deeply nested queries can exhaust CPU and memory — a denial of service</li>
+      <li>It automatically grants admin rights</li>
+      <li>It disables introspection as a side effect</li>
+    </ol>
+    <div class="q-explain">Nested and circular types let one query fan out enormously. Without depth and complexity limits, a single crafted query overloads the server — a GraphQL-specific DoS.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 12.2)</span> How do you test a GraphQL query for BOLA?</p>
+    <ol class="q-options">
+      <li>Change the <code>id</code> argument (e.g. <code>user(id:"124")</code>) and see whether you get another user's object</li>
+      <li>Send the query over HTTP instead of HTTPS</li>
+      <li>Remove the <code>query</code> keyword from the request</li>
+      <li>Request the schema twice in a row</li>
+    </ol>
+    <div class="q-explain">BOLA is the same object-level authorization test: swap the identifier argument and check whether the resolver returns a resource you don't own. GraphQL just changes the syntax.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 12.4)</span> Why are batching and aliases a rate-limiting and brute-force concern?</p>
+    <ol class="q-options">
+      <li>They force the server to use HTTP/1.0</li>
+      <li>They make every query read-only</li>
+      <li>They always trigger a <code>429</code> response</li>
+      <li>They pack many operations into one request, multiplying work and slipping past per-request rate limiters</li>
+    </ol>
+    <div class="q-explain">Same resource-consumption concern as 12.4: aliased and batched queries run many operations in a single HTTP request, so a per-request rate limiter counts one request while the server does the work of hundreds — brute force without tripping the limiter.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What makes GraphQL's security model different from a REST API's?</p>
+  <p class="ivsay">"GraphQL puts the whole data graph behind one endpoint and a typed query language, and it enforces no authorization on its own — every field, object and mutation has to be checked in its resolver. So the schema is a complete map of the API, which introspection or field suggestions will hand an attacker, and a single missed resolver check leaks or changes data. The classic bugs still apply — BOLA by swapping an id, injection through an argument — but GraphQL adds its own: batching and aliases for brute force and denylist bypass, and deep nested queries for DoS."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a GraphQL endpoint?</p>
+  <p class="ivsay">"I start by recovering the schema — introspection if it's on, field suggestions and Clairvoyance if it's off — and fingerprint the engine with graphw00f to know its defaults. Then I test authorization by calling sensitive queries and mutations with no or low privilege and swapping id arguments for BOLA; I push injection through arguments and custom scalars; I try deeply nested and circular queries for DoS; I batch and alias queries to brute-force and to bypass a field-name denylist; I test CSRF with GET, form-encoded and text/plain bodies; and I read verbose errors. I confirm each — data actually returned or changed, resources actually exhausted — before I report it."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The client says they've secured GraphQL because introspection is disabled. Do you accept that?</p>
+  <p class="ivsay">"No — disabling introspection is one control, not security. First I check field suggestions: a misspelled field often returns 'Did you mean…?', which leaks the schema name by name, and Clairvoyance automates that into most of the schema. Even with both off, introspection being disabled says nothing about authorization — the resolvers can still be wide open, so I test sensitive queries and mutations directly. And a blocked field name is defeated by an alias, since the resolver runs regardless. So I'd treat 'introspection off' as a hardening step and still run the full authorization and abuse suite."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is a GraphQL deployment hardened against the attacks you run?</p>
+  <p class="ivsay">"Enforce authorization at the resolver for every field, object and mutation — never rely on an operation-name denylist, because aliases defeat it. Restrict introspection in production and disable field suggestions too, since they leak the schema independently. Validate input and treat arguments as untrusted to stop injection. Bound abusive queries with depth limits, cost or complexity analysis, timeouts and batch and alias caps — middleware like GraphQL Armor applies most of these. Return generic errors, defend CSRF by only accepting JSON POST bodies and rejecting mutations over GET, and make sure the back-end API the GraphQL layer fronts does its own authorization so a missed check can't escalate through."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You find a <code>/graphql</code> endpoint with introspection on and a <code>login</code> mutation. Walk me through it.</p>
+  <p class="ivsay">"I'd introspect to map the schema, then look for sensitive queries and mutations and whether they authorize. On the login mutation I'd test a batching attack — pack many aliased login attempts into one request, which brute-forces credentials while a per-request rate limiter counts a single request, exactly the 12.4 concern. I'd also check for BOLA by swapping id arguments on user queries, push a SQLi payload through a query argument since the layer likely fronts a database, and try deeply nested queries for DoS against my own test instance. I'd use test accounts within scope, capture the schema and the batched request plus its results as evidence, and recommend resolver-level authz, batch and alias caps, and restricting introspection and suggestions."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#api">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run DVGA and paste your introspection dump (or the "Did you mean?" leak if you turn introspection off). We'll pick a sensitive query to test for broken authorization and build an aliased batching request together — then review how to write a GraphQL finding for the TCS report.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/16-API_Testing/08-GraphQL/">WSTG — GraphQL</a>. ~15 minutes. The "Introspection", "Batching Attacks" and "Query Denylist Bypass via Aliases" sections are the heart of it. <span class="muted">Note: this course numbers GraphQL <b>16.99</b> (WSTG-APIT-99) to keep it last; OWASP's current guide numbers the same page <b>WSTG-APIT-08</b> — the link above is the live page.</span></p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/graphql/lab-graphql-reading-private-posts">Accessing private GraphQL posts</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/graphql/lab-graphql-find-the-endpoint">Finding a hidden GraphQL endpoint</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/introtographqlhacking">Intro to GraphQL Hacking</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The first PortSwigger lab is resolver-level authorization via introspection; the second is finding the hidden endpoint and using suggestions. The THM room (Premium — on your subscription) walks the full GraphQL attack chain hands-on.</p>
+</div>
+
+<div class="next">
+  <a href="0005-webhooks-grpc.html">← 12.5 · Webhooks &amp; gRPC</a>
+  <span class="muted">Next: Chapter 13 · Reporting</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 12 complete</span>
+  <p>That's all six API Testing lessons. You can now map an API's full attack surface (12.1), swap identifiers for BOLA and spot excessive data exposure (12.2), reach privileged functions and break API authentication (12.3), bypass rate limits and mass-assign privileged fields (12.4), forge webhooks and enumerate gRPC (12.5), and take apart a GraphQL deployment (12.6) — the whole OWASP API Security Top 10, grounded in Juice Shop, DVGA and the PortSwigger and TryHackMe labs. Next up is <strong>Chapter 13 · Reporting</strong>: turning all of this into the client-facing VAPT report in the TCS template. Want a short interleaved review of Chapter 12 first?</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

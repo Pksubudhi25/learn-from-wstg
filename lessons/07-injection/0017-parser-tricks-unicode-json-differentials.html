@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.17 · WSTG-INPV-24/25 · Parser tricks: Unicode &amp; JSON differentials</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.17</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.17 · WSTG-INPV-24 + 25</p>
+<h1>Parser tricks: Unicode &amp; JSON differentials</h1>
+<p class="subtitle">Two components read the same bytes differently — so a value passes one check and bites in another.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> bypass filters with Unicode normalization/case-mapping and exploit JSON parser disagreements between a gateway and a service</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/11-Injection/17-Unicode_Normalization_and_Case_Mapping/">WSTG Unicode Normalization</a> + <a href="https://wstg.owasp.org/latest/11-Injection/11-JSON_Parser_Differentials/">JSON Parser Differentials</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> both are "the filter said yes, the sink said ouch" bugs. A WAF or validator sees a harmless value; a different layer canonicalises or re-parses it into something dangerous. Unicode tricks defeat character blocklists for XSS, SQLi and path traversal; JSON differentials slip a privileged value past a gateway into a back-end that reads it differently. These are the bypasses that get you past defences other testers give up on.
+  <strong>Interviews:</strong> "Validate before or after you canonicalise?" (CWE-180) is a question that shows real depth; the right answer is "validate the exact value the sink uses".
+  <strong>OSCP / modern stacks:</strong> microservice architectures with a gateway and multiple JSON parsers are exactly where differentials live.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (7.11 &amp; 7.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In HPP (7.11) a validator and the business logic read different copies of a parameter. How is a JSON parser differential the same idea at a deeper layer?</li>
+    <li>In XSS (7.1) you bypassed filters. Why would a look-alike character slip past a blocklist that blocks <code>&lt;</code>?</li>
+    <li>Why is the <em>order</em> of validation and canonicalisation the whole ballgame here?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Two components disagree on the same input — HPP on which duplicate wins, JSON differentials on how the same document decodes — and the gap between the checker and the actor is the bug. 2. A full-width <code>＜</code> passes a filter looking for ASCII <code>&lt;</code>, then normalization turns it back into <code>&lt;</code> at the sink. 3. If you validate <em>before</em> canonicalising, the check sees the safe form and the sink sees the dangerous one (CWE-180) — validate the exact value the sink will use.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the checker and the sink disagree</h2>
+<p>Both tests exploit two components reading the same bytes differently. <strong>Unicode normalization &amp; case mapping</strong> (11.24) abuses the fact that apps often convert input to a canonical form — normalising (NFC/NFKC) or changing case — <em>after</em> they validate it. A look-alike character (full-width <code>＜</code>, the long-s <code>ſ</code>, the Kelvin sign <code>K</code>) passes a blocklist, then the later normalization or case fold turns it into the blocked character, landing an XSS, SQLi, or path-traversal payload. It can also make a value longer after a length check, breaking quoting. This is CWE-180: validate before canonicalising and you validated the wrong string. <strong>JSON parser differentials</strong> (11.25) abuses the fact that a request often passes through several JSON parsers — a gateway/WAF, a schema check, a back-end service — and they disagree on duplicate keys, comments, trailing data, number precision, or invalid characters. A document can satisfy the check with one value and be acted on with another. The habit for both: find where one layer decides and another acts, and craft input that means different things to each.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test Unicode &amp; JSON parser differentials — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether the app normalises or case-maps input after validating it, so a look-alike character bypasses a filter or length check; and whether two components parse the same JSON differently, so a request passes a check with one value and is acted on with another.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Unicode issues live wherever input is filtered then transformed — search, usernames, filenames, anything compared case-insensitively or against an allow/block-list, especially with a WAF in front. JSON differentials live wherever one JSON document is parsed more than once — a gateway/WAF, a signature or schema check, then a downstream service or queue. Fingerprint the stack and look for a gateway (headers, timing) and differing error formats between layers.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Unicode: send a probe look-alike where input is reflected or looked up and see what it becomes — <code>ﬁ</code> (<code>%EF%AC%81</code>) returning <code>fi</code> means NFKC/NFKD; <code>ß</code> returning <code>SS</code> means uppercasing; the Kelvin <code>K</code> returning <code>k</code> means lowercasing. JSON: send a duplicate key in both orders — <code>{"role":"user","role":"admin"}</code> and the reverse — on a security-relevant field and compare outcomes.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Unicode: send the full-width or look-alike form of a blocked character and see if it reaches the sink decoded — <code>＜img src=x onerror=alert(1)＞</code> normalising to real <code>&lt;img…&gt;</code>; try the long-s <code>&lt;ſcript&gt;</code> for case-fold bypass, <code>‥／</code> for traversal, and values that grow after normalization to break length checks. JSON: try case-variant keys, <code>\u0072ole</code> escapes, unpaired surrogates, comments, trailing commas, trailing data (two objects), huge/precision-losing numbers, and <code>NaN</code>; identify which layer is strict first.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Unicode: show the decoded dangerous character actually reaching the sink (the response contains the real <code>&lt;img…&gt;</code>, a path traversal reads a file, a length truncation breaks a quote). JSON: show the checking parser accepted the document while the acting parser derived the dangerous value — the stored/returned object holds the rejected value, or the charged amount/role differs from what was validated. Capture both the request and the downstream effect.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A look-alike that is rejected or normalised <em>before</em> validation (so the check sees the real character and blocks it — correct behaviour). A JSON probe a strict front layer rejects outright (it never reaches the second parser). A duplicate-key result that both parsers handle identically. And a response that echoes your value without any sink actually acting on it.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The app normalises and case-maps <em>before</em> validating, validates the exact value the sink uses, and uses one normalization form and case policy everywhere; and every component parses JSON strictly and identically, rejecting duplicates, comments and trailing data. You tried the look-alike and parser-disagreement probes with no bypass. Then record both vectors as tested and sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Unicode bypass re-opens whatever the blocked character enabled — XSS, SQLi, path traversal, or a length-check break that corrupts a query. JSON differentials let a request bypass authorization, change a price or quantity, or escalate a role past a gateway that believed it was safe — fraud and access-control impact that is hard to spot precisely because every layer looks like it did its job.</div></div>
+</div>
+
+<h2><span class="num">03</span>The probes</h2>
+<p>For Unicode, a short set of probe characters tells you which transformation the app applies; for JSON, a set of malformed-but-sometimes-accepted documents reveals a disagreement.</p>
+<table>
+  <thead><tr><th>Unicode probe (UTF-8 %-encoded)</th><th>Becomes → tells you</th></tr></thead>
+  <tbody>
+    <tr><td><code>ﬁ</code> (<code>%EF%AC%81</code>)</td><td><code>fi</code> → NFKC/NFKD normalization</td></tr>
+    <tr><td><code>Ａ</code> (<code>%EF%BC%A1</code>, full-width)</td><td><code>A</code> → NFKC/NFKD normalization</td></tr>
+    <tr><td><code>ß</code> (<code>%C3%9F</code>)</td><td><code>SS</code> → uppercasing (and grows in length)</td></tr>
+    <tr><td><code>ı</code> (<code>%C4%B1</code>)</td><td><code>I</code> → uppercasing</td></tr>
+    <tr><td>Kelvin <code>K</code> (<code>%E2%84%AA</code>)</td><td><code>k</code> → lowercasing</td></tr>
+  </tbody>
+</table>
+<p class="muted">Bypass example: if <code>&lt;</code> is blocked, <code>＜img src=x onerror=alert(1)＞</code> (full-width <code>U+FF1C</code>/<code>U+FF1E</code>) may pass the filter and normalise to real <code>&lt;img…&gt;</code> at the sink. The long-s <code>&lt;ſcript&gt;</code> can pass a lowercase match for <code>script</code> yet NFKC-fold to <code>&lt;script&gt;</code>. Traversal: <code>‥／secret.txt</code> (<code>%E2%80%A5%EF%BC%8F</code>) can normalise to <code>../secret.txt</code>. REcollapse helps generate these.</p>
+<table>
+  <thead><tr><th>JSON differential probe</th><th>What disagreement it finds</th></tr></thead>
+  <tbody>
+    <tr><td><code>{"role":"user","role":"admin"}</code> (and reversed)</td><td>duplicate-key handling — first vs last wins</td></tr>
+    <tr><td><code>{"role":"user","Role":"admin"}</code></td><td>case-insensitive key matching</td></tr>
+    <tr><td><code>{"role":"user","\u0072ole":"admin"}</code></td><td>escaped key that decodes to <code>role</code></td></tr>
+    <tr><td><code>{"role":"user"} {"role":"admin"}</code></td><td>trailing data — streaming decoders read the second</td></tr>
+    <tr><td><code>{"amount":1e400}</code> / <code>{"amount":NaN}</code></td><td>out-of-range / non-standard number handling</td></tr>
+  </tbody>
+</table>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Validate-before-canonicalise lets a look-alike pass; two JSON parsers disagree on the same document">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The checker sees one value, the sink sees another</text>
+
+  <text x="320" y="44" text-anchor="middle" fill="var(--accent)" font-weight="700" font-size="11.5">Unicode — validate BEFORE canonicalise (CWE-180)</text>
+  <g font-size="10.5">
+    <rect x="20" y="54" width="130" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="85" y="72" text-anchor="middle" font-family="var(--mono)" font-size="10">＜img onerror…</text>
+    <text x="85" y="87" text-anchor="middle" fill="var(--muted)">full-width &lt;</text>
+  </g>
+  <text x="160" y="78" text-anchor="middle" fill="var(--muted)">→</text>
+  <g font-size="10.5">
+    <rect x="172" y="54" width="140" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="242" y="72" text-anchor="middle" font-weight="700">Filter: block "&lt;"</text>
+    <text x="242" y="87" text-anchor="middle" fill="var(--muted)">sees ＜, not &lt; ✓ pass</text>
+  </g>
+  <text x="322" y="78" text-anchor="middle" fill="var(--muted)">→</text>
+  <g font-size="10.5">
+    <rect x="334" y="54" width="130" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="399" y="72" text-anchor="middle" font-weight="700">Normalize NFKC</text>
+    <text x="399" y="87" text-anchor="middle" fill="var(--muted)">＜ → real &lt;</text>
+  </g>
+  <text x="474" y="78" text-anchor="middle" fill="var(--muted)">→</text>
+  <g font-size="10.5">
+    <rect x="486" y="54" width="135" height="40" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="553" y="72" text-anchor="middle" font-weight="700" fill="var(--bad)">Sink</text>
+    <text x="553" y="87" text-anchor="middle" fill="var(--muted)">&lt;img…&gt; = XSS</text>
+  </g>
+
+  <text x="320" y="128" text-anchor="middle" fill="var(--accent)" font-weight="700" font-size="11.5">JSON differential — gateway vs service</text>
+  <g>
+    <rect x="30" y="140" width="180" height="44" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="120" y="158" text-anchor="middle" font-weight="700">One document</text>
+    <text x="120" y="174" text-anchor="middle" font-family="var(--mono)" font-size="9">{"role":"user","role":"admin"}</text>
+  </g>
+  <line x1="210" y1="162" x2="250" y2="140" stroke="var(--rule)"/>
+  <line x1="210" y1="162" x2="250" y2="200" stroke="var(--rule)"/>
+  <g>
+    <rect x="255" y="120" width="160" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="335" y="138" text-anchor="middle" font-weight="700">Gateway parser</text>
+    <text x="335" y="153" text-anchor="middle" fill="var(--muted)" font-size="10">reads 1st: role=user ✓</text>
+  </g>
+  <g>
+    <rect x="255" y="182" width="160" height="40" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="335" y="200" text-anchor="middle" font-weight="700">Service parser</text>
+    <text x="335" y="215" text-anchor="middle" fill="var(--muted)" font-size="10">reads last: role=admin</text>
+  </g>
+  <text x="425" y="175" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="440" y="150" width="180" height="44" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="530" y="168" text-anchor="middle" font-weight="700" fill="var(--bad)">admin acted on</text>
+    <text x="530" y="184" text-anchor="middle" fill="var(--muted)" font-size="10">authorization bypassed</text>
+  </g>
+
+  <rect x="30" y="238" width="590" height="50" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="325" y="259" text-anchor="middle" font-weight="700">Fix the order and the agreement</text>
+  <text x="325" y="277" text-anchor="middle" fill="var(--muted)" font-size="11">normalize then validate the exact value the sink uses; make every parser read JSON the same, strict way</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — probe normalization and parser disagreement</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>No PortSwigger/THM lab targets these directly, so practise against a small app you control. Stand up a filter + normalise endpoint and a tiny gateway-plus-service pair in <code>wsl</code> (a few lines of Python/Node), or probe any app that has a WAF or a validation layer. Drive requests with <code>curl.exe</code>. Payloads are shown as text/percent-encoding; run them only against your own lab or an authorised target.</p></div>
+
+<ol class="steps">
+  <li><b>Unicode — detect the transformation (beat 3)</b>
+<pre><code><span class="c"># send a look-alike and see what it becomes in the reflected response</span>
+curl.exe -s "http://localhost:3000/greet?name=%EF%AC%81"</code></pre>
+<p class="explain"><code>%EF%AC%81</code> is the ligature <code>ﬁ</code>. If the response shows <code>fi</code>, the app applies NFKC/NFKD normalization — the precondition for a bypass. Repeat with <code>%C3%9F</code> (<code>ß</code>→<code>SS</code>) and the Kelvin <code>%E2%84%AA</code> (→<code>k</code>) to learn whether it also upper/lowercases.</p></li>
+
+  <li><b>Unicode — bypass a blocklist with a full-width character</b>
+<pre><code><span class="c"># if "&lt;" is blocked, full-width ＜ (%EF%BC%9C) may pass then normalise to real &lt;</span>
+curl.exe -s "http://localhost:3000/greet?name=%EF%BC%9Cimg%20src%3Dx%20onerror%3Dalert(1)%EF%BC%9E"</code></pre>
+<p class="explain">The filter looking for ASCII <code>&lt;</code> never sees it — you sent <code>＜</code>. After NFKC the value becomes real <code>&lt;img src=x onerror=alert(1)&gt;</code> at the sink. If the response contains the decoded tag, you've bypassed the blocklist via validate-before-canonicalise (CWE-180).</p></li>
+
+  <li><b>Unicode — try a case-fold and a length-growth bypass</b>
+<pre><code><span class="c"># long-s ſ (%C5%BF) can pass a lowercase "script" match yet fold to s → &lt;script&gt;</span>
+<span class="c"># ß grows to SS after uppercasing — can break a length check or a quote</span>
+curl.exe -s "http://localhost:3000/search?q=%3C%C5%BFcript%3E"</code></pre>
+<p class="explain">A keyword filter that lowercases and matches <code>script</code> may miss <code>ſcript</code>, which NFKC folds to <code>script</code>. Separately, submitting many <code>ß</code>/ligature characters near a length boundary can make the value grow after the check and truncate mid-quote — a different normalization bug worth probing.</p></li>
+
+  <li><b>JSON — find a duplicate-key disagreement (beat 3)</b>
+<pre><code><span class="c"># send the privileged value both ways and compare what gets acted on</span>
+curl.exe -s http://localhost:3000/api/update -H "Content-Type: application/json" --data "{\"role\":\"user\",\"role\":\"admin\"}"
+curl.exe -s http://localhost:3000/api/update -H "Content-Type: application/json" --data "{\"role\":\"admin\",\"role\":\"user\"}"</code></pre>
+<p class="explain">If the two orders produce different results, two parsers disagree on which duplicate wins — the gateway validating one copy, the service acting on the other. That difference is the bypass; the order that leaves you as <code>admin</code> is your payload.</p></li>
+
+  <li><b>JSON — try the sharper disagreements</b>
+<pre><code><span class="c"># escaped key, trailing data, and a non-standard number — each probes a different parser quirk</span>
+curl.exe -s http://localhost:3000/api/update -H "Content-Type: application/json" --data "{\"role\":\"user\",\"\u0072ole\":\"admin\"}"
+curl.exe -s http://localhost:3000/api/pay -H "Content-Type: application/json" --data "{\"amount\":1e400}"</code></pre>
+<p class="explain">An escaped key <code>\u0072ole</code> decodes to <code>role</code> in some parsers but not others; trailing data (two objects back-to-back) is read differently by streaming decoders; and <code>1e400</code>/<code>NaN</code> expose number handling. A bypass needs the checker to accept the document and the actor to derive the dangerous value — confirm by comparing the stored/returned object to a baseline request.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You learned which transformation the app applies, bypassed a blocklist with a full-width character and a case-fold, and found (or ruled out) a JSON duplicate-key disagreement. If the app had normalised <em>before</em> validating, checked the exact value the sink uses, and parsed JSON strictly and identically across layers, you'd write "tested, not vulnerable". Where it didn't, document the probe, the decoded sink value / the differing JSON outcome, and the impact in the TCS template.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the probe</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="%EF%BC%9Cimg src=x onerror=alert(1)%EF%BC%9E">
+    <p class="task-text"><b>1.</b> Write a Unicode XSS-filter bypass using full-width angle brackets that normalise to <code>&lt;</code> and <code>&gt;</code>.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"%EF%BC%9C|%EF%BC%9E|＜|＞|U\\+FF1", "ok":"Uses a full-width angle bracket", "miss":"Use a full-width < or > (U+FF1C / U+FF1E, e.g. %EF%BC%9C)"},
+        {"re":"img|script|svg", "ok":"Carries an HTML payload", "miss":"Include an HTML element like img or script"},
+        {"re":"onerror|alert|onload", "ok":"Includes the JS trigger", "miss":"Add a JS trigger such as onerror=alert(1)"} ]
+    </script>
+    <p class="model-note">The filter sees <code>＜</code>, the sink sees <code>&lt;</code> after NFKC — CWE-180.</p>
+  </div>
+  <div class="task" data-model='{"role":"user","role":"admin"}'>
+    <p class="task-text"><b>2.</b> Write a JSON body that probes a duplicate-key parser differential on a <code>role</code> field.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"\\{.*\\}", "ok":"Is a JSON object", "miss":"Write a JSON object"},
+        {"re":"\"role\".*\"role\"", "ok":"Repeats the role key", "miss":"Include the role key twice"},
+        {"re":"user.*admin|admin.*user", "ok":"Uses a safe and a privileged value", "miss":"Give one safe value and one privileged (user / admin)"} ]
+    </script>
+    <p class="model-note">Send the reversed order too — the one that lands you as admin is your payload.</p>
+  </div>
+  <div class="task" data-model="curl.exe http://localhost:3000/greet?name=%EF%AC%81">
+    <p class="task-text"><b>3.</b> Write a curl probe that sends the ligature <code>ﬁ</code> (<code>%EF%AC%81</code>) to detect NFKC normalization.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"%EF%AC%81|ﬁ", "ok":"Sends the ligature probe", "miss":"Send the ﬁ ligature (%EF%AC%81)"},
+        {"re":"name=|q=|=", "ok":"Puts it in a reflected parameter", "miss":"Place it in an input the app reflects or looks up"} ]
+    </script>
+    <p class="model-note">If the response shows <code>fi</code>, the app normalises with NFKC/NFKD.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What is CWE-180, the root of Unicode normalization bypass?</p>
+    <ol class="q-options">
+      <li>Using HTTP instead of HTTPS</li>
+      <li>Storing passwords in plaintext</li>
+      <li>Validating input before canonicalising it, so the check sees a different value from the sink</li>
+      <li>Allowing duplicate HTTP parameters</li>
+    </ol>
+    <div class="q-explain">If you validate first and normalise/case-map afterwards, the filter judged the safe form while the sink receives the canonical, dangerous form.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. You send full-width <code>＜img onerror=…＞</code> and the response contains real <code>&lt;img onerror=…&gt;</code>. What happened?</p>
+    <ol class="q-options">
+      <li>The filter passed the look-alike, then normalization turned it into the blocked characters at the sink</li>
+      <li>The server crashed and echoed raw memory</li>
+      <li>The browser auto-corrected your spelling</li>
+      <li>Nothing — this is expected safe behaviour</li>
+    </ol>
+    <div class="q-explain">Classic validate-before-canonicalise bypass: the blocklist never saw ASCII <code>&lt;</code>, but NFKC produced it afterwards — an XSS.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. What underlies a JSON parser differential?</p>
+    <ol class="q-options">
+      <li>JSON cannot represent numbers accurately</li>
+      <li>The server runs out of memory parsing JSON</li>
+      <li>JSON is always parsed exactly once</li>
+      <li>Several components parse the same document and disagree on duplicates, comments, numbers, or trailing data</li>
+    </ol>
+    <div class="q-explain">When a gateway, a schema check, and a back-end each parse the document, differences in how they handle edge cases let a request mean different things to each.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. <code>ß</code> uppercases to <code>SS</code>. Besides character substitution, what other bypass does that enable?</p>
+    <ol class="q-options">
+      <li>It changes the TLS cipher</li>
+      <li>A length-check bypass — the value grows after the check and can break quoting or truncate</li>
+      <li>It disables the WAF</li>
+      <li>It converts the request to XML</li>
+    </ol>
+    <div class="q-explain">Normalization and case mapping can lengthen a string after a length validation, breaking an escape sequence or quote downstream — a second class of Unicode bug.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">5. For a JSON differential to be exploitable, what must be true?</p>
+    <ol class="q-options">
+      <li>The checking parser accepts the document and the acting parser derives the dangerous value</li>
+      <li>Both parsers must reject the document</li>
+      <li>The document must be invalid to every parser</li>
+      <li>The server must have no gateway at all</li>
+    </ol>
+    <div class="q-explain">You need the validation layer to say "fine" while the layer that acts reads the privileged value — if the strict layer rejects it outright, it never reaches the second parser.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 7.11)</span> How is a JSON duplicate-key differential like HTTP parameter pollution?</p>
+    <ol class="q-options">
+      <li>Both only affect PHP</li>
+      <li>Both require admin access first</li>
+      <li>Both exploit two components disagreeing on which copy of a repeated name wins</li>
+      <li>Both are fixed by enabling HTTPS</li>
+    </ol>
+    <div class="q-explain">HPP is the query-string version; JSON duplicate keys are the body version. Same idea: a checker and an actor read different copies.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 7.1)</span> Why does a Unicode look-alike beat an XSS blocklist?</p>
+    <ol class="q-options">
+      <li>Because blocklists only work on HTTPS</li>
+      <li>Because the blocklist matches specific ASCII characters, and the look-alike only becomes those characters after normalization — past the filter</li>
+      <li>Because look-alikes are always allowed by the HTML spec</li>
+      <li>Because the browser ignores all filters</li>
+    </ol>
+    <div class="q-explain">Blocklists are brittle: they match exact characters, so a canonical-equivalent that decodes to the blocked character after the check slips straight through — another reason to prefer encoding over blocklists.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a Unicode normalization bypass?</p>
+  <p class="ivsay">"It's abusing the order of validation and canonicalisation. Apps often normalise input — NFKC — or change its case <em>after</em> validating it. So I send a look-alike: a full-width <code>＜</code>, a long-s <code>ſ</code>, the Kelvin sign. The filter sees a harmless character and passes it, then normalization turns it into the blocked one — a real <code>&lt;</code>, a real <code>script</code> — at the sink. That's CWE-180: they validated a different string from the one the sink uses."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for these two?</p>
+  <p class="ivsay">"For Unicode I first detect the transformation — send <code>ﬁ</code> and see if it becomes <code>fi</code> (NFKC), <code>ß</code> for uppercasing, Kelvin for lowercasing — then craft a bypass with the full-width or case-fold form of a blocked character and check it reaches the sink decoded. For JSON differentials I map where a document is parsed twice — a gateway and a service — then send duplicate keys in both orders, case-variant and escaped keys, trailing data, and odd numbers, and compare what each layer did. The bypass is where the checker and the actor disagree."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your look-alike was blocked. Does that rule out the bug?</p>
+  <p class="ivsay">"It tells me the app normalised <em>before</em> validating — the correct order — so the filter saw the real character and blocked it. That's a negative for the bypass, and good design. The discriminator for a positive is proving the dangerous form reaches the sink decoded: the response contains the real <code>&lt;img&gt;</code>, or a traversal reads a file. For JSON, a probe my front layer rejects outright isn't exploitable because it never reaches the second parser — I have to find one the gateway accepts but the service reads differently."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are these fixed?</p>
+  <p class="ivsay">"For Unicode: normalise and case-map <em>before</em> you validate, and validate the exact value the sink will use; use one normalization form and one case policy across every component, use locale-independent case conversion, and check length after transformation in both characters and bytes. And prefer context-aware output encoding and parameterised queries over character blocklists. For JSON: make every component parse strictly and identically — reject duplicate keys, comments and trailing data — and if you sign a document, sign the canonical form the consumers actually use."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A gateway validates <code>role</code> but privileged actions still slip through. What do you suspect and test?</p>
+  <p class="ivsay">"A JSON parser differential between the gateway and the service. I'd send <code>{\"role\":\"user\",\"role\":\"admin\"}</code> and the reverse, then case-variant and <code>\\u0072ole</code> escaped keys, and trailing-data variants, each time comparing the stored or returned object to a baseline to see which value was acted on. If the gateway validates the first copy and the service uses the last, I've got an authorization bypass. I'd report it with both requests and the differing outcomes, and recommend one strict parser policy and rejecting duplicate keys at the edge."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Pick an app with a WAF or input filter, run the <code>ﬁ</code> / full-width <code>＜</code> probes, and paste what the sink decoded them to. If you build a tiny gateway+service pair, send me the duplicate-key results — we'll decide whether it's a real differential and write it up.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/11-Injection/17-Unicode_Normalization_and_Case_Mapping/">WSTG Unicode Normalization and Case Mapping</a> and <a href="https://wstg.owasp.org/latest/11-Injection/11-JSON_Parser_Differentials/">JSON Parser Differentials</a>. ~12 minutes. The Unicode probe-character table (which form each look-alike reveals) and the JSON page's list of parser disagreements are the two cheat sheets you'll keep open while testing.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="muted" style="margin:.25rem 0;">Neither PortSwigger Academy nor TryHackMe has a dedicated room for Unicode normalization or JSON parser differentials. Practise locally: put a filter-then-normalise endpoint behind a tiny app and try the full-width / long-s bypasses, and stand up a gateway-plus-service pair in WSL to reproduce a duplicate-key differential. REcollapse is a handy generator for normalization variants.</p>
+</div>
+
+<div class="next">
+  <a href="0016-csv-document-rendering-injection.html">← 7.16 · CSV &amp; document rendering injection</a>
+  <a href="0018-format-strings-incubated-redos.html">Next: 7.18 · Format strings, incubated bugs &amp; ReDoS →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.8 · WSTG-CONF-11/14 · Path confusion &amp; web cache poisoning</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Lesson 2.8</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · Lesson 2.8 · WSTG-CONF-11 + WSTG-CONF-14</p>
+<h1>Path confusion &amp; web cache poisoning</h1>
+<p class="subtitle">When the cache, the proxy and the app disagree about what a URL means — or about what's safe to store — one attacker's request becomes everyone's response.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> probe path-normalization differentials, establish a cache oracle, discover the cache key, and confirm an unkeyed input poisons a shared response</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/11-Path_Confusion/">WSTG 6.11</a> + <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/14-Web_Cache_Poisoning/">6.14</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> these are the "scales to every user" findings. A poisoned cache serves <em>your</em> malicious response to everyone who requests that URL — stored XSS at internet scale. Web cache deception leaks one logged-in user's private page to the next visitor. They're subtle, mostly invisible to scanners, and senior-level to find — exactly the work that justifies a manual test.
+  <strong>Interviews:</strong> "What's an unkeyed input, and how do you find one?" and "difference between cache poisoning and cache deception?" are strong signals you understand caching architecture, not just payloads.
+  <strong>OSCP:</strong> less central, but the normalization and path-confusion mindset transfers straight into access-control bypasses you'll meet in Chapter 5.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (2.4, 2.5 &amp; 2.7)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 2.4 you saw method-override headers smuggle a verb past the edge. Why are headers like that candidate <em>unkeyed inputs</em> for a cache?</li>
+    <li>In 2.5 you read <code>Cache-Control</code> and <code>Vary</code>. How do those headers decide whether a response is poisonable?</li>
+    <li>In 2.7 you saw the edge and origin can disagree. How is "the cache and origin normalize a path differently" the same class of problem?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. If a header changes the origin's response but isn't part of the cache key, it's unkeyed — so a poisoned response gets stored and served to users who never sent the header. 2. <code>Cache-Control</code> decides if a response is stored at all; <code>Vary</code> lists headers that <em>should</em> be in the key — a missing <code>Vary</code> for a response-changing header is the poisoning gap. 3. Both are "two components disagree about the request" — in 2.7 about trust, here about what a path identifies or whether it's safe to cache.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: disagreements the attacker exploits</h2>
+<p>Both tests exploit a <em>disagreement</em> between components in the request path. <strong>Path confusion</strong> (6.11) is when routers, proxies, caches, WAFs and the app don't agree on what a URL identifies — because of trailing slashes, case, encoding, or duplicate separators — so one layer applies a security decision the other skips. (Note the scope: this is identity confusion over a syntactically valid path, <em>not</em> <code>../</code> directory traversal, which lives in injection testing.) Its headline exploit is <strong>web cache deception</strong>: request <code>/user/dashboard/nonexistent.js</code>, and if the app still renders your private dashboard while a CDN caches it as a static <code>.js</code> file, your authenticated content lands in a shared cache for the next visitor. <strong>Web cache poisoning</strong> (6.14) is the deeper study of the <strong>cache key</strong> — the subset of the request (method, host, path, query, maybe some headers) that the cache stores a response under. Anything that changes the origin's response but <em>isn't</em> in that key is an <strong>unkeyed input</strong>; supply a malicious one, get the origin to emit a bad response, and the cache serves it to everyone who later requests the same key. The whole test is: find what's cacheable, discover the key, find an unkeyed input that matters, and prove a clean request gets the poison.</p>
+
+<div class="callout ask" style="border-left:3px solid #c0392b;"><span class="label">Safety first — read before you probe</span><p>WSTG is emphatic: test only assets you own or have written authorization to test, prefer dedicated staging or uniquely-named disposable URLs, and <strong>never prime a shared production asset with a harmful payload</strong> — you could serve malware or a denial-of-service to real users. The detection steps (cache oracle, header reflection) are read-only; the poisoning steps are destructive and belong in a lab or an explicitly in-scope staging target.</p></div>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test path confusion &amp; cache poisoning — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm every component that makes a path decision (app, proxy, cache, CDN, WAF) normalizes paths to the same canonical form (6.11); and identify which responses are cacheable, which inputs form the cache key, and whether any unkeyed header, cookie, parameter or method-override changes the response so a clean request later receives the poisoned one (6.14).</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any protected or routed path, tested as variants (trailing slash, case, encoded separators <code>%2F</code>, dot-segments, duplicate slashes). The cache key (method/scheme/host/path/query plus selected headers), visible through <code>Age</code>, <code>X-Cache</code>, <code>CF-Cache-Status</code>, <code>Cache-Control</code>, <code>Vary</code>. Unkeyed candidates: <code>X-Forwarded-Host</code>/<code>-Scheme</code>/<code>-Proto</code>, <code>X-Original-URL</code>, <code>Accept-*</code>, cookies, marketing params (<code>utm_*</code>, <code>fbclid</code>), and method-override headers.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Path confusion: request the canonical path and each variant, comparing status, body and <em>which control applied</em>. Caching: establish a cache oracle — append a unique cache-buster (<code>?wstg_cb=&lt;random&gt;</code>), request twice, and watch for a rising <code>Age</code>, a hit/miss transition, or an identical body served faster.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>For deception, try <code>/path/non.js</code> where private content still renders and a CDN caches by extension. For poisoning, <em>first verify the cache-buster is keyed</em> (two busters must both miss), then send a mutated unkeyed input first (miss → origin), a clean request with the same buster, and a baseline with a separate buster. Try forwarding/override headers one at a time; test normalization differentials (slash vs backslash, encoded separators, dot-segments).</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The clean request — with no mutation — returns the <em>mutated</em> response: that proves the input is unkeyed and the cache stored the poison. For deception, a second/anonymous session requesting the same URL receives the first user's private content. Capture both the priming request and the clean hit as evidence.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A keyed input (the clean request returns the <em>baseline</em>, not the mutation); a mutation the cache simply never stores; and the dangerous trap — a cache-buster the CDN drops from the key, so every "isolated" probe actually poisons the real URL. Verify busters are keyed before trusting any result. A path variant that errors but isn't cached under the canonical key isn't a deception finding.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>All components normalize paths to the same canonical form and apply security decisions after normalization; every input that changes the response is in the cache key or stripped before the origin; <code>Vary</code> is correct for response-affecting headers; and authenticated/personalized responses are never stored in a shared cache. Record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Cache poisoning serves one attacker's response to every user of a cached URL — stored XSS at scale, open redirects, or denial of service via cached errors/empty bodies. Web cache deception leaks one user's authenticated content to others. Path confusion bypasses access-control, routing or cache-key security that relied on paths matching.</div></div>
+</div>
+
+<h2><span class="num">03</span>The path variants, and the unkeyed suspects</h2>
+<table>
+  <thead><tr><th>Path variant (6.11)</th><th>What you're checking</th></tr></thead>
+  <tbody>
+    <tr><td><code>/user/dashboard</code> vs <code>/user/dashboard/</code></td><td>Does a rule, route or cache key apply to only one?</td></tr>
+    <tr><td><code>/user/dashboard</code> vs <code>/User/Dashboard</code></td><td>Do origin and edge normalize case the same way?</td></tr>
+    <tr><td><code>/user//dashboard</code>, <code>/user/dashboard/./</code></td><td>Duplicate slashes / dot-segments resolving to the same resource.</td></tr>
+    <tr><td><code>/user%2Fdashboard</code></td><td>Does the control decode <em>before</em> or <em>after</em> matching?</td></tr>
+    <tr><td><code>/user/dashboard/nonexistent.js</code></td><td>Web cache deception — private page cached as a static file.</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead><tr><th>Unkeyed input (6.14)</th><th>Typical poisoning payoff</th></tr></thead>
+  <tbody>
+    <tr><td><code>X-Forwarded-Host</code>, <code>X-Host</code>, <code>X-Forwarded-Scheme</code></td><td>Reflected into links/scripts → open redirect or stored XSS.</td></tr>
+    <tr><td><code>X-Original-URL</code>, <code>X-Rewrite-URL</code></td><td>Routing confusion → serve the wrong (or an error) response.</td></tr>
+    <tr><td><code>Accept-Language</code>, <code>Accept-Encoding</code>, custom version headers</td><td>Content-negotiation differentials cached under one key.</td></tr>
+    <tr><td><code>utm_source</code>, <code>fbclid</code>, duplicate/cloaked params</td><td>Parameter cloaking the cache excludes but the origin reads.</td></tr>
+    <tr><td>Oversized/duplicate header chains</td><td>Cache-poisoned denial of service (CPDoS) — cached error for all.</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's sharpest warning: before trusting a cache-buster, confirm it's actually part of the key by requesting the path with two different buster values — both should miss. If the second is a hit of the first, the CDN is dropping the query string from the key, and every "isolated" probe you run is quietly poisoning the real URL. That check is the difference between a safe test and an incident.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 250" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="An attacker sends a request with an unkeyed X-Forwarded-Host header; the origin reflects it into the response, the cache stores that poisoned response under the key without the header, and every later clean request from victims is served the poison">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Unkeyed input → poisoned response → served to everyone</text>
+  <g>
+    <rect x="30" y="40" width="200" height="58" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="130" y="60" text-anchor="middle" font-weight="700">Attacker request</text>
+    <text x="130" y="78" text-anchor="middle" fill="var(--muted)" font-size="11">GET /page  (keyed)</text>
+    <text x="130" y="92" text-anchor="middle" fill="var(--muted)" font-size="11">X-Forwarded-Host: evil (unkeyed)</text>
+  </g>
+  <text x="250" y="72" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="270" y="40" width="160" height="58" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="350" y="60" text-anchor="middle" font-weight="700">Origin</text>
+    <text x="350" y="78" text-anchor="middle" fill="var(--muted)" font-size="11">reflects evil into</text>
+    <text x="350" y="92" text-anchor="middle" fill="var(--muted)" font-size="11">a &lt;script src&gt; → payload</text>
+  </g>
+  <text x="450" y="72" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="470" y="40" width="140" height="58" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="540" y="60" text-anchor="middle" font-weight="700">Cache</text>
+    <text x="540" y="78" text-anchor="middle" fill="var(--muted)" font-size="11">stores under key</text>
+    <text x="540" y="92" text-anchor="middle" fill="var(--muted)" font-size="11">GET /page (no header)</text>
+  </g>
+  <text x="320" y="120" text-anchor="middle" fill="var(--muted)">↓ later, ordinary users ↓</text>
+  <rect x="120" y="134" width="400" height="44" rx="6" fill="none" stroke="var(--rule)"/>
+  <text x="320" y="154" text-anchor="middle" font-weight="700">Victim: GET /page  (no header at all)</text>
+  <text x="320" y="170" text-anchor="middle" fill="var(--muted)" font-size="11">cache HIT → served the attacker's poisoned response</text>
+  <text x="320" y="192" text-anchor="middle" fill="var(--muted)">↓</text>
+  <rect x="120" y="204" width="400" height="34" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="225" text-anchor="middle" font-weight="700">Confirm: the clean request returns the mutation = unkeyed</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — variants locally, oracle safely, poison in the lab</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop has no CDN/cache in front of it, so the <em>poisoning</em> payoff lives in the PortSwigger labs below. Here you practise the two safe, portable skills — path-normalization probing (runs fine on Juice Shop) and the read-only cache-oracle detection (run only against a target you're authorized to test, or your own disposable URL). Never send a poisoning payload to a shared production asset.</p></div>
+
+<ol class="steps">
+  <li><b>Probe path-normalization variants</b>
+<pre><code>curl.exe -i "http://localhost:3000/ftp%2fpackage.json.bak%2500.md"</code></pre>
+<p class="explain">You already met Juice Shop's <code>/ftp</code> filter in 2.2. Here the point is 6.11's question: does the component that enforces the allow-list decode the path the same way as the layer that serves it? Compare this encoded form against the plain path and the trailing-slash/case variants — a different outcome means two layers disagree on what the path <em>is</em>.</p></li>
+
+  <li><b>Establish a cache oracle (read-only)</b>
+<pre><code>curl.exe -si "https://&lt;authorized-target&gt;/?wstg_cb=probe1" -o NUL -D -</code></pre>
+<p class="explain">Append a unique cache-buster and read the response headers for <code>Age</code>, <code>X-Cache</code> or <code>CF-Cache-Status</code>. Request it twice: a rising <code>Age</code> or a <code>miss</code>→<code>hit</code> transition tells you a cache is participating. This is pure observation — nothing is poisoned.</p></li>
+
+  <li><b>Confirm the cache-buster is keyed (the safety check)</b>
+<pre><code>curl.exe -si "https://&lt;authorized-target&gt;/?wstg_cb=probe2" -o NUL -D -</code></pre>
+<p class="explain">Request with a <em>second</em>, different buster. It must also <code>miss</code>. If <code>probe2</code> comes back as a <code>hit</code> of <code>probe1</code>, the CDN is dropping the query string from the key — which means any mutation you test would poison the <em>real</em> URL. WSTG says stop and use a different path. This step is what keeps a test from becoming an incident.</p></li>
+
+  <li><b>Probe one unkeyed-header candidate (lab / staging only)</b>
+<pre><code>curl.exe -si "https://&lt;lab-target&gt;/?wstg_cb=probe3" -H "X-Forwarded-Host: canary.example"</code></pre>
+<p class="explain">Send a mutated header first (cache miss → origin), then a <em>clean</em> request with the same buster. If the clean request returns the reflected <code>canary.example</code>, the header is unkeyed and poisoning works. Use a harmless canary token, not a real payload — that's your proof without harming anyone. The PortSwigger lab below is the end-to-end version.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If path variants all normalize consistently, cache-busters are keyed, and no unkeyed input changes a cached response, you write "path handling and cache keying reviewed, no poisoning." If a clean request returned your canary, that priming-plus-clean-hit pair is the finding — report it with the unkeyed input named and the scaled impact (every user of that cached URL) spelled out.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -i "http://localhost:3000/ftp%2fpackage.json"'>
+    <p class="task-text"><b>1.</b> Probe a path-normalization variant using an encoded separator, and keep the status visible.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"%2f|%2F|%2e|%5c|//|/\\.", "ok":"Uses a normalization variant", "miss":"Encode a separator (%2f) or add a dot-segment/double slash"},
+        {"re":"-i|-v|--include", "ok":"Shows the status", "miss":"Add -i to compare the status against the canonical path"} ]
+    </script>
+    <p class="model-note">Compare the result against the plain path, a trailing slash, and a case change — a different outcome means two layers disagree.</p>
+  </div>
+  <div class="task" data-model='curl.exe -si "https://target.example/?wstg_cb=probe1" -D - -o NUL'>
+    <p class="task-text"><b>2.</b> Establish a cache oracle: request a URL with a unique cache-buster and read the cache headers.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"cb=|buster|\\?\\w+=", "ok":"Adds a cache-buster parameter", "miss":"Append a unique cache-buster query parameter"},
+        {"re":"-D|-i|--head|-I", "ok":"Shows the response headers", "miss":"Dump the headers so you can read Age / X-Cache"} ]
+    </script>
+    <p class="model-note">Look for <code>Age</code>, <code>X-Cache</code>, <code>CF-Cache-Status</code> or <code>Cache-Control</code>; request twice and watch for a hit/miss transition.</p>
+  </div>
+  <div class="task" data-model='curl.exe -si "https://target.example/?wstg_cb=probe3" -H "X-Forwarded-Host: canary.example"'>
+    <p class="task-text"><b>3.</b> Probe an unkeyed-header candidate by injecting <code>X-Forwarded-Host</code> on a cache-busted request.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"X-Forwarded-Host|X-Forwarded|X-Host|X-Original-URL", "ok":"Injects a candidate unkeyed header", "miss":"Add a candidate header like X-Forwarded-Host"},
+        {"re":"cb=|buster|\\?\\w+=", "ok":"Keeps a cache-buster", "miss":"Keep a fresh cache-buster so the mutation reaches the origin" } ]
+    </script>
+    <p class="model-note">Then send a clean request with the same buster — if it returns the reflected canary, the header is unkeyed.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is an "unkeyed input" in web cache poisoning?</p>
+    <ol class="q-options">
+      <li>Any input that is encrypted before it reaches the cache</li>
+      <li>An input that changes the origin's response but isn't part of the cache key</li>
+      <li>A query parameter that the application ignores entirely</li>
+      <li>A header that only the browser, never the server, can read</li>
+    </ol>
+    <div class="q-explain">WSTG: the cache keys on a subset of the request; anything that changes the response but is absent from that key is unkeyed — so a poisoned response is stored and served to users who never sent that input.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. How do you confirm an input is genuinely unkeyed (poisoning works)?</p>
+    <ol class="q-options">
+      <li>The mutated request returns a <code>500</code> error</li>
+      <li>The cache header shows <code>Age: 0</code> on the first request</li>
+      <li>The browser displays a mixed-content warning</li>
+      <li>A clean request with no mutation returns the mutated response</li>
+    </ol>
+    <div class="q-explain">The proof is that a clean request (no mutation) gets the mutated/poisoned response from the cache — that shows the input wasn't keyed and the cache stored and is serving the poison.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why must you verify your cache-buster is actually part of the cache key <em>before</em> testing?</p>
+    <ol class="q-options">
+      <li>If the CDN drops it from the key, every probe poisons the real URL</li>
+      <li>Because busters are required by the HTTP caching specification</li>
+      <li>Because an unkeyed buster speeds up the origin response</li>
+      <li>Because the buster encrypts the payload in transit</li>
+    </ol>
+    <div class="q-explain">WSTG warns that if the CDN excludes the query string from the key, a second buster hits the first — meaning your "isolated" probes are actually poisoning the live URL. Verify both busters miss first, or use a different path.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. What distinguishes web cache <em>deception</em> from web cache <em>poisoning</em>?</p>
+    <ol class="q-options">
+      <li>Deception needs no cache; poisoning needs no origin</li>
+      <li>They are two names for the exact same attack</li>
+      <li>Deception caches a user's private page as a static file; poisoning stores an attacker-controlled response</li>
+      <li>Deception only works over HTTP and poisoning only over HTTPS</li>
+    </ol>
+    <div class="q-explain">Deception (a path-confusion exploit) tricks the cache into storing authenticated content under a static-looking path so another user gets it; poisoning gets the origin to emit a malicious response the cache then serves to everyone.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">5. Path confusion testing is explicitly <em>not</em> the same as which other test?</p>
+    <ol class="q-options">
+      <li>Directory traversal with <code>../</code> sequences</li>
+      <li>Reviewing the <code>Server</code> response header</li>
+      <li>Enumerating open TCP ports</li>
+      <li>Checking the TLS certificate chain</li>
+    </ol>
+    <div class="q-explain">WSTG scopes 6.11 as identity confusion over a syntactically valid path between components that should agree — not supplying <code>../</code> to escape a directory, which is path traversal under injection testing.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">6. <span class="muted">(from 2.4)</span> Why are method-override headers worth trying as unkeyed inputs?</p>
+    <ol class="q-options">
+      <li>Because the cache always keys on the request body</li>
+      <li>They can make the origin treat a cached <code>GET</code> as another method, changing the response</li>
+      <li>Because they disable the <code>Vary</code> header automatically</li>
+      <li>Because browsers add them to every request by default</li>
+    </ol>
+    <div class="q-explain">As in 2.4, <code>X-HTTP-Method-Override</code> and friends change how the origin interprets a request. On a cached <code>GET</code>, if that header is unkeyed, the overridden behaviour can be stored and served to everyone.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 2.5)</span> A response-changing header isn't listed in <code>Vary</code>. Why does that matter here?</p>
+    <ol class="q-options">
+      <li>It forces the browser to ignore the CSP</li>
+      <li>It upgrades the connection to HTTP/2</li>
+      <li>The cache won't include it in the key, so it's a poisoning candidate</li>
+      <li>It makes the cookie <code>Secure</code> by default</li>
+    </ol>
+    <div class="q-explain"><code>Vary</code> tells the cache which headers affect the response and should be keyed. A header that changes the response but is missing from <code>Vary</code> is exactly the unkeyed input you poison — and emitting correct <code>Vary</code> is part of the fix.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is web cache poisoning, and why is it high impact?</p>
+  <p class="ivsay">"A cache stores a response under a key — a subset of the request like method, host, path and query. If some input changes the origin's response but isn't in that key, it's unkeyed: I can send a malicious value, get the origin to emit a bad response, and the cache stores it under the clean key and serves it to everyone who requests that URL afterwards. That's what makes it high impact — it's stored XSS or an open redirect delivered at the scale of every cache user, not just one victim. Web cache deception is the sibling: path confusion tricks the cache into storing one user's private page for the next visitor."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for cache poisoning safely?</p>
+  <p class="ivsay">"First I only work on owned or in-scope assets and use unique disposable URLs. I establish a cache oracle — add a cache-buster, request twice, watch <code>Age</code> and <code>X-Cache</code> to confirm a cache is in play. Critically, I verify the buster is keyed by sending two different busters that both must miss, otherwise my probes would poison the real URL. Then I discover the key: send a mutated unkeyed candidate first so it reaches the origin, then a clean request with the same buster, comparing against a baseline on a separate buster. I try forwarding and override headers one at a time, and I confirm with a harmless canary — if the clean request returns my canary, it's unkeyed and poisonable."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your mutated request got a different response. How do you know it's actually poisonable and not a false positive?</p>
+  <p class="ivsay">"A different response to the mutated request only tells me the origin reacts to the input — it doesn't tell me the cache stored it. The confirmation is the clean request: I resend with the same cache-buster but no mutation, and if it still returns the mutated response, the input is unkeyed and the poison is cached. If the clean request returns the baseline, the input was keyed — not a finding. I also rule out the case where the mutation is simply never cached, and the dangerous case where my buster wasn't keyed, which would mean I'd been poisoning the live URL all along rather than an isolated probe."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is cache poisoning fixed?</p>
+  <p class="ivsay">"Include every input that changes the response in the cache key, or strip those inputs before the request reaches the origin — so there's no unkeyed input to abuse. Emit correct <code>Vary</code> values for any header that affects the response. Never store authenticated or personalized responses in a shared cache unless the key includes the relevant credential and sharing is intended. Prefer origin-controlled <code>Cache-Control</code> over the CDN's extension-based heuristics, which is also what prevents cache deception. And reject or normalize unexpected forwarding and method-override headers at a trusted edge so they can't reach the origin as unkeyed inputs."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">On an authorized staging site, injecting <code>X-Forwarded-Host</code> gets reflected into a <code>&lt;script src&gt;</code>, and a clean request returns it. Walk me through it.</p>
+  <p class="ivsay">"That's a confirmed cache poisoning leading to stored XSS — the origin reflects my host into a script source, the cache stores it under the clean key, and ordinary users load a script from my host. I'd prove it with a harmless canary host, capturing the priming request and the clean cache hit as the evidence pair, and I would not leave a live payload on the cached URL. I'd report it as high/critical because it hits every user of that cached URL, name the unkeyed <code>X-Forwarded-Host</code> as the root cause, and recommend keying or stripping the header and emitting correct <code>Vary</code>. Then I'd purge the cache entry so no poisoned response lingers."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#misconfig">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Do the PortSwigger unkeyed-header lab and paste the priming request and the clean cache hit that proves the poison — we'll write it up together, and I'll walk you through the cache-buster safety check so you never run this against a live shared asset by accident.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/11-Path_Confusion/">WSTG 6.11 — Path Confusion</a> and <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/14-Web_Cache_Poisoning/">6.14 — Web Cache Poisoning</a>. ~15 minutes. In 6.14, the "Establish a Cache Oracle" and "Discover the Cache Key" steps are the method you'll follow exactly — and the cache-buster safety note in them is non-negotiable.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/web-cache-poisoning/exploiting-design-flaws/lab-web-cache-poisoning-with-an-unkeyed-header">Web cache poisoning with an unkeyed header</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/web-cache-deception/lab-wcd-exploiting-path-mapping">Exploiting path mapping for web cache deception</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The first is the unkeyed-header poisoning case; the second is the path-confusion→deception case. A PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0007-subdomain-takeover.html">← 2.7 · Subdomain takeover</a>
+  <a href="0009-feature-flag-bypass.html">Next: 2.9 · Feature flag security bypass →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.4 · WSTG-INPV-05 · NoSQL and ORM injection</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.4</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.4 · WSTG-INPV-05 (NoSQL · ORM)</p>
+<h1>NoSQL and ORM injection</h1>
+<p class="subtitle">No SQL string doesn't mean no injection — it means the payload is an object or a method call.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> inject query operators into a NoSQL document store, recognise when an ORM still passes raw input to the database, and bypass auth or mass-edit data with both</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/11-Injection/02-NoSQL_Injection/">WSTG NoSQL (latest 11.2)</a> + <a href="https://wstg.owasp.org/latest/11-Injection/01.6-ORM_Injection/">ORM (latest 11.1.6)</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> modern stacks you test at TCS are full of MongoDB, DynamoDB and ORMs like Sequelize, Hibernate and Entity Framework. Clients often believe "we use an ORM, so we're safe from injection" — showing that a raw or badly-built ORM query is still injectable is a high-value, myth-busting finding.
+  <strong>Interviews:</strong> "Is an app that uses MongoDB or an ORM safe from injection?" is a favourite trap. The correct answer — "the vulnerability moves, it doesn't vanish" — shows you understand injection as a class, not a single syntax.
+  <strong>OSCP / engagements:</strong> NoSQL operator-injection auth bypass is a quick foothold on Node/Mongo apps, and spotting ORM raw-query misuse finds SQLi that scanners tuned for classic patterns miss.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (7.2, 7.3 &amp; 1.7)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 7.2 the SQLi canary was a single quote. What's the equivalent "does my input reach the query engine?" probe for a document store?</li>
+    <li>From 7.3, the exploit syntax changed per engine. How different is a MongoDB query from a SQL string?</li>
+    <li>In 1.7 you fingerprinted the datastore. Why does "is it SQL, NoSQL, or an ORM in front of one?" decide your payload shape?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Injecting a query <em>operator</em> where a value is expected — <code>{"$ne":null}</code> or <code>[$ne]=1</code> — or special characters that break the query object/JS. 2. It's a JSON object of fields and operators, not a string, so you inject structure (<code>$ne</code>, <code>$gt</code>, <code>$where</code>) rather than quotes. 3. A SQL string takes a quote; a Mongo query takes an operator object; an ORM may do either, depending on whether it binds parameters or builds raw queries.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the interpreter changed, the bug didn't</h2>
+<p>Injection is a class, not a syntax. In classic SQLi your input became part of a SQL <em>string</em>; in a document store like MongoDB, queries are <strong>structured objects</strong>, so your input becomes part of a query object — and if the app lets you supply an object where it expected a value, you can inject query <strong>operators</strong> (<code>$ne</code>, <code>$gt</code>, <code>$regex</code>) or even server-side JavaScript (<code>$where</code>). The classic result is an authentication bypass: send <code>{"password": {"$ne": null}}</code> and the "password equals" check becomes "password is not null", which matches. <strong>ORM injection</strong> is the other half of this lesson: an Object-Relational Mapper (Hibernate, Sequelize, Entity Framework, Django ORM) usually parameterises queries for you — but the moment a developer drops to a raw query, builds HQL/JPQL by string concatenation, or passes user input into a method that isn't bound, classic SQLi comes straight back through the ORM. The takeaway: a fancy data layer <em>moves</em> the injection point; it doesn't remove it.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it on any input reaching a document store or an ORM.</p>
+<div class="method">
+  <div class="mhead">Test for NoSQL &amp; ORM injection — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether input reaching a NoSQL datastore or an ORM-built query can alter the query's structure or logic — injecting operators or JavaScript into a document store, or breaking out of a raw/concatenated ORM query — to bypass authentication, read, or modify data.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Login and lookup endpoints on Node/Mongo stacks (JSON bodies are the giveaway); any parameter sent as JSON where you can smuggle an object instead of a string; and ORM-backed apps where the stack (from 1.7) is Java/Hibernate, Node/Sequelize, .NET/Entity Framework or Python/Django. Tells: JSON request bodies, <code>$</code>-prefixed keys echoed in errors, and ORM or DB stack-trace fragments.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>For NoSQL, replace a value with an operator object: <code>{"username":"admin","password":{"$ne":null}}</code>, or in a URL <code>password[$ne]=x</code>. Also send syntax-breakers (<code>'</code>, <code>"</code>, <code>\</code>, <code>{</code>) to force an error. For ORM, use the same single-quote canary as SQLi — a raw query will error exactly like direct SQL.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>NoSQL: try <code>$gt</code>, <code>$regex</code> to brute values character by character, and <code>$where</code>/<code>$function</code> to run server-side JavaScript (including time delays with a JS loop or <code>sleep</code>). ORM: if a quote fires, treat it as SQLi and climb the normal ladder (UNION, boolean, time) in the underlying engine's dialect from 7.3 — the ORM is just a thin wrapper over that database.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Show impact: an authenticated session from an operator-injection login, a dataset returned via <code>$regex</code> extraction, a mass-update that changed records you didn't own, or — for ORM — extracted rows or a reproducible blind differential. Capture the JSON body, the operator you injected, and the changed state.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A framework that coerces the object back to a string before querying (so <code>$ne</code> is treated as literal text — no bug); input validation that rejects non-string types; an ORM that <em>does</em> bind parameters, so the quote is harmless; and errors from malformed JSON rather than from query manipulation. Prove logic change, not just an error.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You've sent operator objects and type-confusion payloads to every JSON input, tried <code>$where</code> JavaScript where the store allows it, run the SQLi ladder against any ORM raw-query path — and the app consistently treats input as typed, bound data with no structural change. Only then is the datastore layer sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Authentication bypass without credentials, bulk read or modification of records across other users/tenants, and — via <code>$where</code> server-side JavaScript or ORM-wrapped SQL — data exfiltration and in some cases code execution. Same severity ceiling as SQLi, reached through a different door.</div></div>
+</div>
+
+<h2><span class="num">03</span>Value vs operator — the whole trick in one table</h2>
+<p>NoSQL injection is almost always about sending an <strong>object</strong> where the app expected a <strong>string</strong>. The app trusts you to send <code>"password": "hunter2"</code>; you send a query operator instead, and the comparison changes meaning.</p>
+<table>
+  <thead><tr><th>You send</th><th>The query becomes</th><th>Effect</th></tr></thead>
+  <tbody>
+    <tr><td><code>{"password":"hunter2"}</code></td><td>password == "hunter2"</td><td>normal login</td></tr>
+    <tr><td><code>{"password":{"$ne":null}}</code></td><td>password != null</td><td>matches any user — auth bypass</td></tr>
+    <tr><td><code>{"password":{"$gt":""}}</code></td><td>password &gt; ""</td><td>also matches any user</td></tr>
+    <tr><td><code>{"username":{"$regex":"^a"}}</code></td><td>username starts with "a"</td><td>brute-force usernames char by char</td></tr>
+    <tr><td><code>{"$where":"sleep(5000)"}</code></td><td>runs server-side JavaScript</td><td>blind / time-based, possibly code exec</td></tr>
+  </tbody>
+</table>
+<p class="muted">ORM injection has no new payloads — it reuses SQLi's. The skill is <em>spotting the sink</em>: a raw query (<code>sequelize.query(...)</code>, <code>session.createQuery("... " + input)</code>), string-built HQL/JPQL, or a <code>LIKE</code>/<code>ORDER BY</code> the ORM didn't bind. Juice Shop's own login bypass from 7.2 was exactly this — a Sequelize raw query concatenating your email straight into SQL.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Sending an operator object instead of a string value changes a NoSQL equality check into a not-equal check that matches any record">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">String vs operator — a one-character class break</text>
+
+  <!-- expected -->
+  <rect x="30" y="40" width="270" height="110" rx="8" fill="none" stroke="var(--rule)"/>
+  <text x="44" y="60" font-weight="700" fill="var(--muted)" font-size="11">WHAT THE APP EXPECTS</text>
+  <text x="44" y="84" font-family="var(--mono)" font-size="11.5" fill="var(--ink)">{ "user":"admin",</text>
+  <text x="44" y="102" font-family="var(--mono)" font-size="11.5" fill="var(--ink)">&#160;&#160;"pass":"hunter2" }</text>
+  <text x="44" y="128" fill="var(--muted)" font-size="11">DB: pass == "hunter2"</text>
+  <text x="44" y="144" fill="var(--ink)" font-size="11">→ matches one user, needs the password</text>
+
+  <!-- injected -->
+  <rect x="340" y="40" width="270" height="110" rx="8" fill="var(--accent)" opacity="0.08" stroke="var(--accent)"/>
+  <text x="354" y="60" font-weight="700" fill="var(--accent)" font-size="11">WHAT YOU SEND</text>
+  <text x="354" y="84" font-family="var(--mono)" font-size="11.5" fill="var(--ink)">{ "user":"admin",</text>
+  <text x="354" y="102" font-family="var(--mono)" font-size="11.5" fill="var(--accent)" font-weight="700">&#160;&#160;"pass":{"$ne":null} }</text>
+  <text x="354" y="128" fill="var(--muted)" font-size="11">DB: pass != null</text>
+  <text x="354" y="144" fill="var(--ink)" font-size="11">→ matches any user, no password needed</text>
+
+  <text x="320" y="178" text-anchor="middle" fill="var(--muted)" font-size="18">↓</text>
+
+  <rect x="30" y="190" width="580" height="44" rx="6" fill="none" stroke="var(--accent)"/>
+  <text x="320" y="210" text-anchor="middle" font-weight="700" fill="var(--ok)">Authentication bypassed — logged in as admin</text>
+  <text x="320" y="226" text-anchor="middle" fill="var(--muted)" font-size="11">the fix is the same idea as SQLi: never let input decide the query's structure or type</text>
+
+  <rect x="30" y="246" width="580" height="38" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="269" text-anchor="middle" fill="var(--muted)" font-size="11">ORM twist: a raw or concatenated ORM query turns right back into classic SQLi — same ladder as 7.3</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — NoSQL-manipulate Juice Shop's reviews</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Juice Shop on <code>localhost:3000</code> (Docker via <code>wsl</code> if needed). Juice Shop stores product reviews in a NoSQL store (MarsDB, a Mongo-style engine) while its users live in SQLite behind the Sequelize ORM — so it carries both bugs in this lesson. Use <code>curl.exe</code>; you'll need a login token for the review step (grab one with any registered account, or reuse the SQLi bypass from 7.2).</p></div>
+
+<ol class="steps">
+  <li><b>Probe for NoSQL with an operator (beat 3)</b>
+<pre><code><span class="c"># send an operator object where a string value is expected, and watch for a different outcome</span>
+curl.exe -s "http://localhost:3000/rest/user/login" -H "Content-Type: application/json" --data "{\"email\":{\"$ne\":null},\"password\":{\"$ne\":null}}"</code></pre>
+<p class="explain">This is the NoSQL version of the quote canary: instead of breaking a string, you smuggle a <code>$ne</code> operator object. On a Mongo-style login this matches any user; on Juice Shop's SQL login it errors or coerces — either way the <em>behaviour differs</em> from a normal string, which tells you how the input is handled.</p></li>
+
+  <li><b>Confirm the datastore type from the response</b>
+<pre><code><span class="c"># a type-confusion payload forces an error that often names the engine/driver</span>
+curl.exe -s -i "http://localhost:3000/rest/products/reviews?id[$ne]=1"</code></pre>
+<p class="explain">Reading whether <code>$ne</code> is treated as an operator (NoSQL) or as literal text (coerced to a string) is the equivalent of 7.3's engine fingerprint. Juice Shop's review endpoints speak the Mongo-style query language, so operators here are live — that's your sink.</p></li>
+
+  <li><b>Mass-edit every review (the payload)</b>
+<pre><code><span class="c"># $ne:-1 matches EVERY review id; the message is applied to all of them at once</span>
+curl.exe -s -X PATCH "http://localhost:3000/rest/products/reviews" -H "Content-Type: application/json" -H "Authorization: Bearer &lt;token&gt;" --data "{\"id\":{\"$ne\":-1},\"message\":\"pwned by NoSQLi\"}"</code></pre>
+<p class="explain">The endpoint expects to update one review by <code>id</code>. By sending <code>{"$ne":-1}</code> instead of a number, the filter matches <em>all</em> reviews, so your message overwrites every one — a cross-record modification you were never authorised to make. This is Juice Shop's NoSQL manipulation challenge.</p></li>
+
+  <li><b>Confirm it's real (beat 5)</b>
+<pre><code><span class="c"># re-read the reviews and see your message on records you don't own</span>
+curl.exe -s "http://localhost:3000/rest/products/1/reviews"</code></pre>
+<p class="explain">The finding isn't the operator — it's that records belonging to other users now carry your text. Capturing the before/after of the reviews, plus the PATCH body with <code>$ne</code>, is the evidence. Logic change on data you didn't own is the proof, exactly as the methodology card demands.</p></li>
+
+  <li><b>Recognise the ORM injection you already found</b>
+<pre><code><span class="c"># the 7.2 login bypass worked because Sequelize built a RAW SQL query by concatenation:</span>
+<span class="c"># models/user: sequelize.query("SELECT * FROM Users WHERE email = '"+req.body.email+"' ...")</span>
+curl.exe -s "http://localhost:3000/rest/user/login" -H "Content-Type: application/json" --data "{\"email\":\"' OR 1=1-- \",\"password\":\"x\"}"</code></pre>
+<p class="explain">Juice Shop uses the Sequelize ORM — which <em>can</em> parameterise — but its login drops to a raw concatenated query, so classic SQLi lives on. That's the whole point of ORM injection: the abstraction didn't protect anything, because the developer bypassed its safe path. Same payload, same ladder as 7.3.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If every JSON input had coerced <code>$ne</code> to a harmless string and the ORM had bound every query, you'd record the datastore layer as sound. Instead you have two findings: a NoSQL mass-modification and an ORM-wrapped SQL injection. Document each with the request body, the injected operator or quote, and the changed/extracted state in the TCS template.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the operator payloads</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='{"username":"admin","password":{"$ne":null}}'>
+    <p class="task-text"><b>1.</b> Write a NoSQL authentication-bypass body for a login that targets the admin account.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"\\$ne|\\$gt|\\$regex", "ok":"Injects a query operator", "miss":"Use an operator like $ne or $gt instead of a value"},
+        {"re":"password", "ok":"Targets the password check", "miss":"Put the operator on the password field"},
+        {"re":"null|\"\"|1", "ok":"Gives the operator a matching argument", "miss":"Give the operator a value, e.g. $ne:null"} ]
+    </script>
+    <p class="model-note">The point is sending an <em>object</em> where the app expects a string — the comparison flips from "equals" to "not equal".</p>
+  </div>
+  <div class="task" data-model='{"$where":"return true"}'>
+    <p class="task-text"><b>2.</b> Write a <code>$where</code> payload that runs server-side JavaScript (the heavy NoSQL escalation).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"\\$where", "ok":"Uses the $where operator", "miss":"Use $where to run server-side JS"},
+        {"re":"return|function|this\\.|sleep", "ok":"Supplies JavaScript", "miss":"Put JS in the value, e.g. return true"},
+        {"re":"\\{|:", "ok":"Valid object form", "miss":"Send it as a query object"} ]
+    </script>
+    <p class="model-note"><code>$where</code> accepts JavaScript — <code>sleep()</code> loops give you a time-based blind channel, and it can sometimes reach code execution.</p>
+  </div>
+  <div class="task" data-model='{"id":{"$ne":-1},"message":"pwned"}'>
+    <p class="task-text"><b>3.</b> Write the Juice Shop PATCH body that updates <em>every</em> review at once.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"\\$ne|\\$gt", "ok":"Uses an operator to match all records", "miss":"Use $ne/$gt so the filter matches everything"},
+        {"re":"id", "ok":"Targets the id filter", "miss":"Put the operator on the id field"},
+        {"re":"message", "ok":"Supplies the overwrite value", "miss":"Include the message field to overwrite"} ]
+    </script>
+    <p class="model-note"><code>id:{"$ne":-1}</code> matches every review because no real id equals -1 — so the update hits all of them.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why is a MongoDB-backed app not automatically safe from injection?</p>
+    <ol class="q-options">
+      <li>MongoDB stores data in plain text files</li>
+      <li>Queries are objects, so injecting operators or JavaScript changes the query's meaning</li>
+      <li>NoSQL databases have no authentication at all</li>
+      <li>MongoDB only runs over unencrypted connections</li>
+    </ol>
+    <div class="q-explain">Injection is about the interpreter, not the syntax. In a document store you inject query operators (<code>$ne</code>, <code>$regex</code>, <code>$where</code>) instead of SQL, but the class of bug is the same.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Sending <code>{"password":{"$ne":null}}</code> to a login turns the check into:</p>
+    <ol class="q-options">
+      <li>password equals the string "$ne"</li>
+      <li>password is exactly null</li>
+      <li>password is longer than 8 characters</li>
+      <li>password is not null — which matches any user</li>
+    </ol>
+    <div class="q-explain">The <code>$ne</code> (not-equal) operator flips the equality check so it matches every record with a non-null password — an authentication bypass without knowing any password.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. What is ORM injection?</p>
+    <ol class="q-options">
+      <li>Injection that survives because the ORM was misused — raw or concatenated queries instead of bound ones</li>
+      <li>A vulnerability unique to Hibernate and no other ORM</li>
+      <li>An attack that only works if the ORM is outdated</li>
+      <li>Injecting into the ORM's configuration file</li>
+    </ol>
+    <div class="q-explain">ORMs can parameterise safely, but a raw query, string-built HQL/JPQL, or an unbound <code>ORDER BY</code> lets classic SQLi back in. The abstraction moves the sink; it doesn't remove it.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. You send <code>{"$ne":null}</code> and it's treated as the literal string <code>"$ne"</code>. What do you conclude?</p>
+    <ol class="q-options">
+      <li>Confirmed NoSQL injection</li>
+      <li>The database has crashed</li>
+      <li>The framework coerced the object to a string — no operator injection in that path</li>
+      <li>You must send the request as XML instead</li>
+    </ol>
+    <div class="q-explain">If the object is flattened to text before the query runs, your operator is inert. That's a false-positive guard — prove a logic change, not just that you sent a <code>$</code> key.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. The login response is identical whether you send a real or an operator password, with no visible data. How do you extract anything?</p>
+    <ol class="q-options">
+      <li>Give up — NoSQL can't be blind-tested</li>
+      <li>Use <code>$regex</code> to confirm values character by character, or <code>$where</code> with a JS sleep for timing</li>
+      <li>Switch the whole request to SQL syntax</li>
+      <li>Send 1000 identical requests and average them</li>
+    </ol>
+    <div class="q-explain"><code>$regex</code> gives a boolean oracle (does the field start with "a"?) and <code>$where</code> JavaScript gives a time oracle — the same blind techniques as SQLi, in Mongo's language.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 7.2)</span> How does the NoSQL detection probe mirror the SQLi single-quote canary?</p>
+    <ol class="q-options">
+      <li>Both send input that breaks or redirects the query engine's parsing — a quote for SQL, an operator object for NoSQL</li>
+      <li>Both only work against login forms</li>
+      <li>Both require a valid session token first</li>
+      <li>Neither can be tested without a scanner</li>
+    </ol>
+    <div class="q-explain">The move is identical in spirit: send something the engine parses as structure rather than data, and watch the behaviour change. Only the "something" differs by datastore.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 1.7)</span> Why does fingerprinting the datastore decide your payload shape here?</p>
+    <ol class="q-options">
+      <li>It tells you which TLS version to use</li>
+      <li>NoSQL stores can't be fingerprinted</li>
+      <li>The datastore sets the page's language</li>
+      <li>SQL takes a quote, Mongo takes an operator object, and an ORM may hide either — so the stack dictates the probe</li>
+    </ol>
+    <div class="q-explain">Architecture mapping from 1.7 tells you whether you're facing a SQL string, a document-store object, or an ORM in front of a relational DB — each needs a different first payload.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is NoSQL injection and how does it differ from SQL injection?</p>
+  <p class="ivsay">"Same class, different interpreter. In SQLi I break out of a string with a quote; in a document store the query is a structured object, so I inject operators — <code>$ne</code>, <code>$gt</code>, <code>$regex</code> — or server-side JavaScript with <code>$where</code>, by sending an object where the app expected a value. The classic result is an auth bypass: <code>{"password":{"$ne":null}}</code> turns 'equals' into 'not null', matching any user."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a JSON login for NoSQL injection?</p>
+  <p class="ivsay">"I swap a string value for an operator object — <code>{"$ne":null}</code> or <code>{"$gt":""}</code> — and in URL form <code>password[$ne]=x</code>, then watch for an auth bypass or a changed response. I send type-confusion payloads to force errors that name the driver, escalate with <code>$regex</code> to extract values and <code>$where</code> for JS and timing, and I confirm by actually getting a session or changing records I don't own. I also rule out the framework coercing my object to a harmless string."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The client says 'we use an ORM, so we can't have SQL injection.' Your response?</p>
+  <p class="ivsay">"An ORM parameterises by default, but it doesn't forbid raw queries. The moment someone calls the raw-query method, concatenates user input into HQL or JPQL, or passes an unbound <code>ORDER BY</code> or <code>LIKE</code>, classic SQLi comes straight back through the ORM. I test the ORM paths with the same quote canary and ladder as direct SQL — Juice Shop's own login bypass is a Sequelize raw query. The ORM moved the risk to the edges; it didn't remove it."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How do you fix NoSQL and ORM injection?</p>
+  <p class="ivsay">"For NoSQL: enforce the expected <em>type</em> — reject objects where a string is expected, so <code>$</code>-operators can never arrive, and disable or sandbox server-side JavaScript like <code>$where</code>. For ORM: always use the ORM's parameterised/bound API, never raw string-built queries, and if a raw query is truly necessary, bind every parameter. In both cases it's the same principle as SQLi — input must never be able to change the query's structure or type — plus least-privilege data accounts as defence-in-depth."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A Node/Mongo API returns the same generic '401' for every login attempt. How do you still test it?</p>
+  <p class="ivsay">"I treat it as blind. First I confirm operator injection works at all with <code>{"$ne":null}</code> and look for any difference — a redirect, a token, a timing change. If the response is truly uniform I use <code>$regex</code> as a boolean oracle to test username/password prefixes character by character, or <code>$where</code> with a JavaScript sleep to build a time oracle. Either channel lets me extract credentials one answer at a time, exactly like blind SQLi."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run step 3 and paste the PATCH body plus the before/after review listing. We'll decide whether this is an integrity finding, an authorization finding, or both, and talk through how to phrase "NoSQL operator injection enabling mass data modification" in the TCS template.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/11-Injection/02-NoSQL_Injection/">WSTG — Testing for NoSQL Injection</a> (latest 11.2) and <a href="https://wstg.owasp.org/latest/11-Injection/01.6-ORM_Injection/">Testing for ORM Injection</a> (latest 11.1.6). ~10 minutes. The NoSQL page's operator and <code>$where</code> examples map directly onto the table above; the ORM page is short but nails the "raw query defeats the ORM" idea.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/nosql-injection/lab-nosql-injection-detection">Detecting NoSQL injection</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/nosql-injection/lab-nosql-injection-bypass-authentication">Exploiting NoSQL operator injection to bypass authentication</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/nosqlinjectiontutorial">NoSQL Injection</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0003-sql-injection-by-database.html">← 7.3 · SQL injection by database</a>
+  <a href="0005-command-injection.html">Next: 7.5 · Command injection →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

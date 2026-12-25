@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 3 · Identity Management — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/03-identity-management/index.html">Ch 3 · Identity Management</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 3 · Identity Management · WSTG-IDNT-01 → 05</p>
+<h1>Identity Management — cheat sheet</h1>
+<p class="subtitle">All three lessons on one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The identity-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>can I get an account, a role, or a trusted identity I was never meant to have?</b></p>
+<pre><code><span class="c"># 1. Map the roles (recon carries over — grep the SPA bundle)</span>
+curl.exe -s http://localhost:3000/main.js | Select-String "customer","admin"
+
+<span class="c"># 2. Registration: baseline, then tamper the role (mass assignment)</span>
+curl.exe -s http://localhost:3000/api/Users -H "Content-Type: application/json" \
+  --data "{email:a@t.local,password:Pentest123,passwordRepeat:Pentest123,role:admin}"
+
+<span class="c"># 3. Enumeration: find an oracle, calibrate it, then automate</span>
+curl.exe -s "http://localhost:3000/rest/user/security-question?email=admin@juice-sh.op"   <span class="c"># valid -> question</span>
+curl.exe -s "http://localhost:3000/rest/user/security-question?email=nope-9f4c@test.local" <span class="c"># invalid -> {}</span>
+ffuf -w emails.txt -u "http://localhost:3000/rest/user/security-question?email=FUZZ" -fs 2
+
+<span class="c"># 4. Email trust: prove a parser split, watch where mail really lands</span>
+python -c "from email.utils import parseaddr; print(parseaddr('a@evil.test(@trusted.example)'))"
+docker run --rm -p 8025:8025 -p 1025:1025 axllent/mailpit    <span class="c"># catch-all mailbox, UI :8025</span></code></pre>
+<p class="muted"><b>Golden discipline:</b> a role that exists, a <code>role</code> field you sent, a <code>200</code> response, or an accepted address is <em>nothing</em> until you confirm it — the account truly wields the power, the oracle is consistent, the mail really reaches your mailbox.</p>
+
+<h2><span class="num">02</span>The three lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/03-identity-management/0001-roles-registration-provisioning.html">3.1</a><br><span class="muted" style="font-weight:400;">IDNT-01/02/03</span></td>
+      <td>Roles, registration &amp; provisioning</td>
+      <td>Enumerate roles (docs, comments, <code>main.js</code>, fuzz <code>role=</code>/<code>isAdmin</code>, probe <code>/admin</code>). Tamper <code>role</code> in signup/invite. Trusted-domain + partial-match (<code>notexample.org</code>, <code>@example.org.attacker.com</code>). Duplicate &amp; reserved names. Provision above own privilege; cross-tenant ID swap. <b>Roles existing isn't a finding</b>.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/03-identity-management/0002-account-enumeration.html">3.2</a><br><span class="muted" style="font-weight:400;">IDNT-04</span></td>
+      <td>Account enumeration &amp; guessable users</td>
+      <td>Oracle = any diff for exists vs not: message, status (<code>403</code> vs <code>404</code>), redirect <code>?error=</code>, title, <b>length</b>, <b>timing</b>. Empty-password trick; recovery-facility message. <b>Calibrate 3 controls</b> (valid / random-invalid / malformed); beat soft-404s &amp; SPA/WAF <code>200</code>s with <code>ffuf -ac/-fs/-fw/-fr</code>; re-probe control. Guessable patterns (<code>jbloggs</code>, <code>CN000100</code>); mind lockout.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/03-identity-management/0003-email-verification.html">3.3</a><br><span class="muted" style="font-weight:400;">IDNT-05</span></td>
+      <td>Email address verification</td>
+      <td>Trust needs <b>proof of ownership</b> + <b>one parser</b>. Use-before-verify; token binding (change A→B, open A's link); expiry/single-use/leak; <code>Host</code>-header link poisoning. Email change w/o re-auth = takeover. Pre-account hijacking. Parser splits: quoted local part, <code>(comment)</code>, encoded-word <code>=40</code>→<code>@</code>, routing syntax. Catch mail with <b>Mailpit</b> / Collaborator.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every vuln</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every test, in every chapter</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>What are you actually looking for?</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Signup form &amp; API, invite flow, admin user-mgmt, role in cookie/param/JSON, recovery endpoint, the verification token.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Register one normal account; map how the role is assigned and watch for any exists-vs-not difference.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Tamper role / trusted-domain; probe enumeration oracles &amp; calibrate; test token binding, email change, pre-hijack, parser variants.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Account truly wields power · oracle consistent across samples · mail actually reaches your mailbox. Prove it.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Server-signed roles; ignored <code>role</code> field; public-by-design usernames; soft-404/SPA/WAF <code>200</code>s; pending-but-bound tokens; your own <code>+tag</code> address.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Roles enforced server-side; all failures identical (status+length+timing); trust gated on verification with one strict parser.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Self-service admin = full compromise; user list = spraying/phishing; misplaced email trust = tenant breach &amp; account takeover.</div></div>
+</div>
+
+<h2><span class="num">04</span>Enumeration oracles <span class="muted" style="font-weight:400;font-size:.8em;">— valid vs invalid, at a glance</span></h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>Login text</b></td><td>"wrong password for X"</td>
+        <td><b>Status</b></td><td><code>403</code> (exists) vs <code>404</code></td></tr>
+    <tr><td><b>Recovery msg</b></td><td>"link sent" vs "not found"</td>
+        <td><b>Redirect</b></td><td><code>?user=x&amp;error=2</code> vs <code>error=0</code></td></tr>
+    <tr><td><b>Page title</b></td><td><code>Invalid user</code></td>
+        <td><b>Length</b></td><td>len X ≠ len Y</td></tr>
+    <tr><td><b>Timing</b></td><td>slower = real (email/DB work)</td>
+        <td><b>Fix</b></td><td>one generic msg, same status/len/time</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical command</th></tr></thead>
+  <tbody>
+    <tr><td>curl.exe</td><td>register / tamper / probe oracle</td><td><code>curl.exe -s URL --data "{…,role:admin}"</code></td></tr>
+    <tr><td>ffuf</td><td>automate enumeration + filter</td><td><code>ffuf -w emails.txt -u "…?email=FUZZ" -fs 2</code></td></tr>
+    <tr><td>Burp Repeater</td><td>tweak role / invite / tenant ID</td><td>send registration request, edit JSON, resend</td></tr>
+    <tr><td>Burp Autorize</td><td>role / access-control testing</td><td>extension — replay as low-priv user</td></tr>
+    <tr><td>ZAP</td><td>access-control add-on, enum</td><td>proxy + Access Control Testing add-on</td></tr>
+    <tr><td>python parseaddr</td><td>prove address parser splits</td><td><code>python -c "from email.utils import parseaddr; print(parseaddr('…'))"</code></td></tr>
+    <tr><td>Mailpit</td><td>catch mail, show real recipient</td><td><code>docker run -p 8025:8025 -p 1025:1025 axllent/mailpit</code></td></tr>
+    <tr><td>Burp Collaborator</td><td>out-of-band mail / SMTP evidence</td><td>paste payload, watch interactions</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>A role existing isn't a finding</b> — reaching or being assigned one you shouldn't, and proving it works, is (3.1).</li>
+  <li><b>Never trust client-supplied roles</b> — a <code>role</code>/<code>isAdmin</code> field in signup is mass assignment; assign roles server-side (3.1).</li>
+  <li><b>Verify ownership before domain trust</b> — and reject partial matches (<code>notexample.org</code>, <code>@example.org.attacker.com</code>) (3.1, 3.3).</li>
+  <li><b>The difference is the oracle</b> — message, status, length <em>or</em> timing; even a generic message can leak via the clock (3.2).</li>
+  <li><b>A bare <code>200</code> proves nothing</b> — soft-404s, SPA shells and WAF challenges all return it; calibrate 3 controls and match a positive marker (3.2).</li>
+  <li><b>Re-probe your control mid-run</b> — throttling can flip every later response to a challenge and fill the list with ghosts (3.2).</li>
+  <li><b>Email trust needs proof + one parser</b> — nothing identity-bearing before verification; tokens bound, single-use, expiring; change needs re-auth (3.3).</li>
+  <li><b>Two parsers = one takeover</b> — if the validator and the mailer read the address differently, you verify a domain you don't own; prove it with Mailpit (3.3).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/03-identity-management/0003-email-verification.html">← 3.3 · Email address verification</a>
+  <span class="muted">Chapter 3 complete · Next: Chapter 4 · Authentication</span>
+</div>
+
+</main>
+</body>
+</html>

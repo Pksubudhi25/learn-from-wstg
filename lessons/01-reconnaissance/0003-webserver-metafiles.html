@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1.3 · WSTG-INFO-03 · Webserver metafiles</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 1 · Reconnaissance</a>
+  <span>›</span><span>Lesson 1.3</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 1 · Reconnaissance · Lesson 1.3 · WSTG-INFO-03</p>
+<h1>Webserver metafiles</h1>
+<p class="subtitle">The site publishes a list of the paths it wants hidden. Read it.</p>
+<div class="meta">
+  <span><b>Time</b> ~30 min</span>
+  <span><b>You'll be able to</b> mine robots.txt, sitemaps and .well-known for hidden paths and leaked info</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage">WSTG 5.3</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> <code>robots.txt</code> is the owner's own list of paths they wanted kept out of search — effectively a map of what they consider sensitive. Following it finds admin panels, backups and APIs the scanner was never pointed at.
+  <strong>Interviews:</strong> "What's the first thing you look at on a new web target?" — robots.txt and <code>.well-known</code> is a clean, confident answer.
+  <strong>OSCP:</strong> <code>curl /robots.txt</code> is one of the very first things you do on a web box; it routinely hands you the path that leads to the foothold.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.1–1.2)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>A target sends no <code>Server</code> header. Name two ways you'd still fingerprint it.</li>
+    <li>You found <code>nginx/1.24.0</code>. What's the very next thing you do with that string?</li>
+    <li>In PowerShell, why does <code>curl -I</code> misbehave, and what do you type instead?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Read other headers / cookie names; send a malformed request and read the error page; run WhatWeb or <code>nmap -sV</code>. 2. Look up public exploits for that version — <code>searchsploit nginx 1.24</code>. 3. PowerShell's <code>curl</code> is an alias for <code>Invoke-WebRequest</code>; use <code>curl.exe</code>.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: a map drawn by the owner</h2>
+<p>Metafiles are small files a site publishes to guide crawlers and tools. The most useful to a tester is <code>robots.txt</code>: it lists paths the owner asked crawlers <em>not</em> to visit.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#robots">[WSTG 5.3]</a> Read that sentence again — the owner has handed you a list of the paths <em>they</em> consider worth hiding.</p>
+<p>The trap it's built on: <code>robots.txt</code> is only a polite request. It enforces nothing — a crawler, or you, can read it and go straight to every "disallowed" path.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#robots">[WSTG 5.3]</a> So listing a sensitive path in <code>robots.txt</code> doesn't hide it; it advertises it.</p>
+<p>WSTG frames the whole test around two objectives: <em>identify hidden or obfuscated paths and functionality through these files, and extract other information that helps you understand the system.</em><a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#test-objectives">[WSTG 5.3]</a></p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p>This is the shape every lesson from here follows — the beats an interviewer wants to hear and the order you actually work in. For recon, the "vulnerability" is <strong>information leakage</strong>.</p>
+
+<div class="method">
+  <div class="mhead">Webserver metafiles — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify hidden or obfuscated paths and functionality through metadata files, and extract other information that helps you understand the system.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Fixed, well-known paths at the web root: <code>/robots.txt</code>, <code>/sitemap.xml</code> (and sitemap-index children), <code>/.well-known/security.txt</code> (plus legacy <code>/security.txt</code>), <code>/humans.txt</code>, and other <code>/.well-known/</code> URIs. Also the robots <code>&lt;meta&gt;</code> tag in each page's <code>&lt;head&gt;</code> and the <code>X-Robots-Tag</code> response header.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b><code>GET /robots.txt</code> and read every <code>Disallow:</code> line — the owner's own list of paths they didn't want crawled.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Fetch <code>/sitemap.xml</code> and follow any sitemap-index children; check <code>/.well-known/security.txt</code> and <code>/humans.txt</code>; walk the common <code>/.well-known/</code> URIs with a wordlist; grep pages for <code>&lt;meta name="robots"&gt;</code> and look for an <code>X-Robots-Tag</code> header.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Actually request each disallowed/listed path and confirm it exists and exposes something — an admin panel, a backup, an API, a staging area. The finding is the <em>exposed resource</em>, not the <code>Disallow</code> line.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A <code>Disallow</code> entry is not proof a path exists, is sensitive, or is reachable — many are stale, decoys, or already behind authentication. <code>robots.txt</code> simply existing is normal, not a vulnerability.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You checked robots, sitemap, <code>.well-known/security.txt</code>, <code>humans.txt</code> and the common <code>.well-known</code> URIs, and followed every referenced path — and nothing exists or leaks anything sensitive. Then it's informational at most (e.g. a missing <code>security.txt</code>), not a finding. Don't report a <code>Disallow</code> line on its own.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Leaked paths widen the attack surface — hidden admin, backups or APIs an attacker would otherwise miss. Feed them into content discovery (1.4) and entry-point mapping (1.6).</div></div>
+</div>
+
+<h2><span class="num">03</span>The files, one by one</h2>
+<table>
+  <thead><tr><th>File / signal</th><th>What it gives you</th></tr></thead>
+  <tbody>
+    <tr><td><code>/robots.txt</code></td><td><code>Disallow:</code> paths the owner hid from crawlers; a <code>Sitemap:</code> line pointing at the sitemap.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#robots">[WSTG 5.3]</a></td></tr>
+    <tr><td><code>/sitemap.xml</code></td><td>Every URL the site wants indexed — often including pages not linked from the homepage. A <code>&lt;sitemapindex&gt;</code> points to more sitemaps to follow.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#sitemaps">[WSTG 5.3]</a></td></tr>
+    <tr><td>Robots <code>&lt;meta&gt;</code> tag / <code>X-Robots-Tag</code></td><td>Per-page <code>noindex,nofollow</code> hints in the HTML <code>&lt;head&gt;</code> or response header — pages the owner wants kept out of results.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#robots-meta-tag">[WSTG 5.3]</a></td></tr>
+    <tr><td>Other <code>&lt;meta&gt;</code> tags</td><td>Technology, generator, Open Graph / Twitter data — stack hints and social/OSINT detail.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#miscellaneous-meta-information-tags">[WSTG 5.3]</a></td></tr>
+    <tr><td><code>/.well-known/security.txt</code></td><td>Security contact and disclosure policy (RFC 9116). Mandatory fields: <code>Contact</code> and <code>Expires</code>. Links to policy, bug bounty, PGP key — paths and OSINT.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#security-txt">[WSTG 5.3]</a></td></tr>
+    <tr><td><code>/humans.txt</code></td><td>The people behind the site; often links to careers pages and reveals names for OSINT.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#humans-txt">[WSTG 5.3]</a></td></tr>
+    <tr><td>Other <code>/.well-known/</code> URIs</td><td>Standardised files (IANA keeps the list) — build a wordlist and check which exist.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#other-well-known-information-sources">[WSTG 5.3]</a></td></tr>
+  </tbody>
+</table>
+<p class="muted">One modern caveat worth knowing for interviews: AI crawlers increasingly ignore <code>robots.txt</code> entirely, so lines meant to block <code>GPTBot</code> or <code>ClaudeBot</code> often do nothing — more proof the file controls nothing, it only informs.<a class="cite" href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage#ai-crawlers">[WSTG 5.3]</a></p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.8rem;">
+<svg viewBox="0 0 640 140" role="img" aria-label="robots.txt disallow entry leads the tester straight to the hidden path">
+  <rect class="box" x="12" y="44" width="150" height="54" rx="6" style="fill:var(--paper);stroke:var(--rule);stroke-width:1.5;"/>
+  <text x="87" y="66" text-anchor="middle" style="fill:var(--ink);font-family:var(--sans);font-size:12px;font-weight:600;">/robots.txt</text>
+  <text x="87" y="84" text-anchor="middle" style="fill:var(--muted);font-family:var(--mono);font-size:10px;">Disallow: /ftp</text>
+  <path d="M162 71 H214" style="stroke:var(--accent);stroke-width:1.6;fill:none;"/><polygon points="214,67 222,71 214,75" style="fill:var(--accent);"/>
+  <text x="192" y="62" text-anchor="middle" style="fill:var(--accent);font-family:var(--sans);font-size:10px;">follow it</text>
+  <rect x="222" y="44" width="160" height="54" rx="6" style="fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5;"/>
+  <text x="302" y="66" text-anchor="middle" style="fill:var(--ink);font-family:var(--sans);font-size:12px;font-weight:600;">GET /ftp</text>
+  <text x="302" y="84" text-anchor="middle" style="fill:var(--muted);font-family:var(--sans);font-size:10px;">directory listing?</text>
+  <path d="M382 71 H434" style="stroke:var(--accent);stroke-width:1.6;fill:none;"/><polygon points="434,67 442,71 434,75" style="fill:var(--accent);"/>
+  <rect x="442" y="44" width="186" height="54" rx="6" style="fill:var(--paper);stroke:var(--bad);stroke-width:1.5;"/>
+  <text x="535" y="66" text-anchor="middle" style="fill:var(--ink);font-family:var(--sans);font-size:12px;font-weight:600;">Sensitive files</text>
+  <text x="535" y="84" text-anchor="middle" style="fill:var(--muted);font-family:var(--sans);font-size:10px;">backups · configs · keys</text>
+  <text x="320" y="122" text-anchor="middle" style="fill:var(--muted);font-family:var(--sans);font-size:10.5px;">The Disallow line is a hint. The finding is what's actually exposed at the end.</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — mine Juice Shop's metafiles</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Make sure Docker Desktop is running and Juice Shop is up (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>). Run <code>curl</code> as <code>curl.exe</code> in PowerShell, or plain <code>curl</code> in CMD or WSL.</p></div>
+<div class="callout warn"><span class="label">Scope</span><p>Juice Shop on your own machine only, or a target in a signed scope.</p></div>
+
+<ol class="steps">
+  <li><b>Read the robots file</b>
+<pre><code>curl.exe http://localhost:3000/robots.txt   <span class="c"># fetch the file and print it</span></code></pre>
+<p class="explain">You'll see exactly two lines: <code>User-agent: *</code> and <code>Disallow: /ftp</code>. The site just told you the one path it didn't want crawled. That's your lead.</p></li>
+
+  <li><b>Follow the Disallow</b>
+<pre><code>curl.exe http://localhost:3000/ftp/   <span class="c"># request the disallowed path directly</span></code></pre>
+<p class="explain">Or open <code>http://localhost:3000/ftp</code> in your browser — it's a browsable directory listing. "Disallowed" did nothing to stop you; it only pointed you here.</p></li>
+
+  <li><b>Grab a file the listing exposes</b>
+<pre><code>curl.exe http://localhost:3000/ftp/acquisitions.md   <span class="c"># download one of the listed files</span></code></pre>
+<p class="explain">Read it — it's an internal-looking document. On a real target, a <code>/ftp</code> or <code>/backup</code> listing like this is where you find source code, database dumps or credentials.</p></li>
+
+  <li><b>Check for a sitemap</b>
+<pre><code>curl.exe http://localhost:3000/sitemap.xml   <span class="c"># does the app publish a sitemap?</span></code></pre>
+<p class="explain">If you get a 404, note it and move on — not every site has one. When a sitemap <em>does</em> exist it often lists URLs not linked anywhere on the page.</p></li>
+
+  <li><b>Check for security.txt and humans.txt</b>
+<pre><code>curl.exe http://localhost:3000/.well-known/security.txt   <span class="c"># RFC 9116 disclosure contact</span>
+curl.exe http://localhost:3000/humans.txt                 <span class="c"># the people / tech behind the site</span></code></pre>
+<p class="explain">On a real client, a missing <code>security.txt</code> is a small hygiene note; a present one hands you contacts and often links to a policy or bug-bounty page.</p></li>
+
+  <li><b>Look at the page's meta tags</b>
+<pre><code>curl.exe -s http://localhost:3000/ | findstr /i "meta generator robots"   <span class="c"># pull meta lines from the HTML (findstr = Windows grep)</span></code></pre>
+<p class="explain">In WSL or CMD use <code>grep -i</code> instead of <code>findstr</code>. You're looking for <code>&lt;meta name="robots"&gt;</code> hints and any technology/generator tags.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You've done robots, sitemap, security.txt, humans.txt and the meta tags. Decide: what did you actually find that's reachable and sensitive (the <code>/ftp</code> listing), and what was just noise? That judgement — finding vs. informational — is the skill.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the request</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="curl.exe http://localhost:3000/robots.txt">
+    <p class="task-text"><b>1.</b> Fetch Juice Shop's robots file in PowerShell.</p>
+    <script type="application/json" class="checks">[
+      {"re": "curl", "ok": "Uses curl", "miss": "Use curl"},
+      {"re": "curl\\.exe", "ok": "curl.exe — correct for PowerShell", "miss": "In PowerShell use curl.exe, not curl"},
+      {"re": "robots\\.txt", "ok": "Requests robots.txt", "miss": "Request /robots.txt"}
+    ]</script>
+    <p class="model-note muted">In CMD or WSL, plain <code>curl</code> is fine; <code>curl.exe</code> always works everywhere on Windows.</p>
+  </div>
+  <div class="task" data-model="curl.exe http://localhost:3000/.well-known/security.txt">
+    <p class="task-text"><b>2.</b> Request the RFC 9116 security contact file at its correct location.</p>
+    <script type="application/json" class="checks">[
+      {"re": "curl", "ok": "Uses curl", "miss": "Use curl / curl.exe"},
+      {"re": "\\.well-known/security\\.txt", "ok": "Correct .well-known path", "miss": "security.txt lives under /.well-known/"}
+    ]</script>
+    <p class="model-note muted">RFC 9116 requires it under <code>/.well-known/</code>; a root <code>/security.txt</code> is legacy-only, so check both.</p>
+  </div>
+  <div class="task" data-model="curl.exe http://localhost:3000/ftp/">
+    <p class="task-text"><b>3.</b> robots.txt said <code>Disallow: /ftp</code>. Request that path to see what's really there.</p>
+    <script type="application/json" class="checks">[
+      {"re": "curl", "ok": "Uses curl", "miss": "Use curl / curl.exe"},
+      {"re": "/ftp", "ok": "Follows the disallowed path", "miss": "Request the /ftp path the file disclosed"}
+    ]</script>
+    <p class="model-note muted">The whole point: Disallow didn't block it. Following the hint is where the finding is.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. Why is <code>robots.txt</code> useful to a pentester?</p>
+    <ol class="q-options">
+      <li>It blocks attackers from reaching hidden pages</li>
+      <li>It stores the server's version and patch level</li>
+      <li>It lists paths the owner wanted hidden from crawlers</li>
+      <li>It contains the admin account's login password</li>
+    </ol>
+    <div class="q-explain">The <code>Disallow</code> lines are the owner's own list of paths they'd rather keep out of search — a map of what they consider sensitive. It enforces nothing.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. A target's <code>robots.txt</code> has <code>Disallow: /admin</code>. Is that a finding?</p>
+    <ol class="q-options">
+      <li>Yes, a disallow entry is always a vulnerability</li>
+      <li>Not yet — confirm the path exists and leaks</li>
+      <li>No, robots entries can never be real findings</li>
+      <li>Yes, but only if the file is over a year old</li>
+    </ol>
+    <div class="q-explain">Disallow is just a hint. The finding is only real if you request <code>/admin</code> and it actually exposes an admin interface or sensitive content — it might not exist, or be behind auth.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Where does RFC 9116 require <code>security.txt</code> to be served?</p>
+    <ol class="q-options">
+      <li>In the web root as /security.txt</li>
+      <li>Inside the /admin directory only</li>
+      <li>Anywhere, the location is not fixed</li>
+      <li>Under the /.well-known/ directory</li>
+    </ol>
+    <div class="q-explain"><code>/.well-known/security.txt</code> is the required location; a root copy is allowed only for legacy compatibility, and the <code>.well-known</code> one wins.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. What does a <code>&lt;sitemapindex&gt;</code> element tell you to do?</p>
+    <ol class="q-options">
+      <li>Follow it to more sitemap files listed inside</li>
+      <li>Stop, because the sitemap is empty here</li>
+      <li>Report the site for a configuration error</li>
+      <li>Decode it as a base64-encoded password</li>
+    </ol>
+    <div class="q-explain">A sitemap index points at further sitemaps. Follow each <code>&lt;loc&gt;</code> to enumerate all the URLs the site wants indexed.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. ★ (from 1.2) A server sends no <code>Server</code> header. Best next step?</p>
+    <ol class="q-options">
+      <li>Assume it is Apache and move on quickly</li>
+      <li>Send a malformed request, read the error page</li>
+      <li>Report the server as impossible to identify</li>
+      <li>Refresh the homepage many times in a row</li>
+    </ol>
+    <div class="q-explain">Default error pages differ between servers, so a malformed request fingerprints even when the banner is stripped. Guessing or giving up both skip the actual technique.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. When can you write "metafiles leak nothing sensitive" in your report?</p>
+    <ol class="q-options">
+      <li>After reading only the robots.txt file</li>
+      <li>After a scanner reports zero issues found</li>
+      <li>Before testing, since they rarely matter</li>
+      <li>After checking all of them and following each path</li>
+    </ol>
+    <div class="q-explain">The stop rule: robots, sitemap, security.txt, humans.txt and common <code>.well-known</code> URIs checked, and every referenced path followed and found to not exist or leak. Then it's informational at most.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. ★ (from 1.1) Before handing harvested URLs to an active scanner, what's the one required step?</p>
+    <ol class="q-options">
+      <li>Convert every URL to lowercase first</li>
+      <li>Report each URL as a separate finding</li>
+      <li>Confirm every host and path is in scope</li>
+      <li>Remove all URLs that have parameters</li>
+    </ol>
+    <div class="q-explain">Archives and metafiles surface third-party and out-of-scope hosts. Filtering to the signed scope before anything active is non-negotiable.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p>Metafiles are a near-guaranteed recon question. Rehearse all five out loud; the <b>Say:</b> line is deliverable as-is.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why would a <code>robots.txt</code> file interest you, if it's just a "don't crawl" instruction?</p>
+  <p class="ivsay">"Because it's the site owner's own list of paths they want kept out of search — which is effectively a list of what they think is sensitive or hidden. And it enforces nothing; it's a public text file, so I just read it and go straight to those paths."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">Walk me through checking a site's metafiles.</p>
+  <p class="ivsay">"I pull <code>robots.txt</code> first and read every Disallow line. Then the sitemap and any sitemap-index children, <code>.well-known/security.txt</code>, <code>humans.txt</code>, and the common <code>.well-known</code> files. I follow every path they reveal and confirm which actually exist and expose something. Then I feed the live ones into content discovery."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq"><code>robots.txt</code> lists <code>Disallow: /admin</code>. Is that your finding? And when do you say there's nothing here?</p>
+  <p class="ivsay">"Not on its own — Disallow is a hint, not proof. <code>/admin</code> might not exist, might be behind auth, might be a decoy. The finding is only real if I request it and it exposes an admin interface or sensitive data. And I say 'nothing here' only after I've followed every entry and checked the sitemap and <code>.well-known</code> too — not after just reading the file."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should a team use <code>robots.txt</code> safely?</p>
+  <p class="ivsay">"Never put sensitive paths in it — it's public and advertises exactly what you're trying to hide. Protect those paths with authentication and authorization instead. Use <code>robots.txt</code> only for crawl guidance, and publish a <code>security.txt</code> so researchers have a disclosure contact."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq"><code>robots.txt</code> disallows <code>/backup/</code>. What do you do next?</p>
+  <p class="ivsay">"Request it. If directory listing is on, I enumerate the backups; if not, I guess common names — <code>site.zip</code>, <code>db.sql</code>, <code>backup.tar.gz</code>. Backups often hold source code or credentials, so that's a real, high-value finding. If it 404s or 403s, I note it and move on — I don't report the Disallow line by itself."</p>
+</div>
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#recon">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Want me to run a quick mock on these five? Or paste what Juice Shop's <code>/ftp</code> listing showed you and we'll decide together which items are real findings vs. noise.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/05-Information_Gathering/03-Review_Webserver_Metafiles_for_Information_Leakage">WSTG 5.3 — Review Webserver Metafiles for Information Leakage</a>. ~8 minutes. Note the real <code>security.txt</code> example and the list of other <code>.well-known</code> services.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/contentdiscoveryx">Content Discovery</a> <span class="tier tier-F">Free</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/webenumerationv2">Web Enumeration</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0002-fingerprint-web-server.html">← 1.2 · Fingerprint the web server</a>
+  <a href="0004-attack-surface-identification.html">Next: 1.4 · Attack surface identification →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

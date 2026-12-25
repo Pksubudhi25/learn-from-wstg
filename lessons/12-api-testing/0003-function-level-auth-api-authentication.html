@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.3 · WSTG-APIT-04/05 · Function-level auth &amp; API authentication</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 12 · API Testing</a>
+  <span>›</span><span>Lesson 12.3</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 12 · API Testing · Lesson 12.3 · WSTG-APIT-04 + WSTG-APIT-05</p>
+<h1>Function-level authorization &amp; API authentication</h1>
+<p class="subtitle">BOLA was the wrong object. BFLA is the wrong <em>function</em> — and most of it starts with a credential the API never should have trusted.</p>
+<div class="meta">
+  <span><b>Time</b> ~50 min</span>
+  <span><b>You'll be able to</b> call privileged functions as a low-priv user, and test API keys, bearer tokens and OAuth for scope, revocation and transport flaws</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/16-API_Testing/04-Broken_Function_Level_Authorization/">WSTG 16.4</a> + <a href="https://wstg.owasp.org/latest/16-API_Testing/05-Authentication_Mechanisms/">16.5</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> BFLA is <em>API5</em> — a regular user invoking an admin function. It's the classic "the admin button is hidden in the UI, but the endpoint is wide open" finding, and it's vertical privilege escalation: list every user, promote yourself, delete accounts. API authentication (<em>API2</em>) is where the keys to all of that live — an API key in a URL that ends up in logs, a bearer token that still works after logout, a staging key accepted in production. These are the findings clients care about most because they map straight to "someone becomes admin."
+  <strong>Interviews:</strong> "BOLA vs BFLA?" is the single most asked API question. And "a JWT still works after logout — is that a finding?" is the discriminator that separates people who understand stateless tokens from people who don't.
+  <strong>OSCP / engagements:</strong> an unprotected admin function is often the whole box — foothold to root in one request.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (12.2 &amp; 3.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>BOLA was about reaching another <em>object</em>. In one sentence, how is BFLA different?</li>
+    <li>In 3.1 you tested whether a signup could set its own <code>role</code>. How does that idea reappear when you test who can call an admin <em>function</em>?</li>
+    <li>A stateless JWT carries its own claims and signature. Why does that make "revocation" the hard part of API authentication?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. BFLA is reaching another <em>function/operation</em> you shouldn't be able to run (an admin action), not just another record. 2. Roles decide which functions you may call; if the server trusts a client-supplied role or doesn't check your role per function, you invoke admin operations — the same "trust the server, not the client" principle. 3. A stateless token is valid as long as its signature verifies and it hasn't expired; unless the API checks a revocation list, logging out or changing a password doesn't stop it — so a long lifetime becomes the finding.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the right person, and the right power</h2>
+<p><a href="https://wstg.owasp.org/latest/16-API_Testing/04-Broken_Function_Level_Authorization/">Broken Function Level Authorization happens when the API exposes functions for different roles but doesn't restrict who can invoke them</a> — so a regular user (or a guest) can call <code>/api/admin/deleteUser</code> or <code>promoteUser</code>. BOLA was "wrong object"; BFLA is "wrong operation." The two are cousins: both are missing authorization, just at different granularity. Sitting underneath all of it is <strong>authentication</strong> — <a href="https://wstg.owasp.org/latest/16-API_Testing/05-Authentication_Mechanisms/">APIs authenticate with stateless mechanisms (API keys, bearer tokens, OAuth) that fail in API-specific ways</a>: a key in a URL query string leaks into logs and caches; a token that's never revoked grants access forever after a leak; a key issued for staging that production also accepts widens any breach. You test the two together because broken authentication is usually <em>how</em> you reach a function you shouldn't, and function-level checks are the last line that should stop you even when the credential is wrong.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test function-level authorization &amp; API authentication — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm the API enforces role- and privilege-based access to every function, so a lower-privilege caller cannot invoke higher-privilege operations; and that its authentication — API keys, bearer tokens, OAuth — is scoped, revocable, transmitted safely and enforced on every method.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Admin and role-specific endpoints (<code>/api/admin/*</code>, <code>promoteUser</code>, <code>deleteUser</code>, bulk-export), credentials in transit (API key in URL vs header, <code>Authorization: Bearer</code>, OAuth flows, session cookies an API accepts), per-method auth middleware, key- and token-management screens, and AI tool-calling that registers admin endpoints under a shared privileged token.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Log in as the lowest-privilege user you have and send a request to a sensitive, higher-privilege endpoint (for example <code>GET /api/admin/getAllUsers</code>) — watch for a <code>2xx</code> instead of <code>403</code>. In parallel, inspect <em>how</em> you authenticate: is the key in the URL, does the token survive logout?</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Try every method on each admin route (a <code>GET</code> guard may miss <code>POST</code>/<code>PUT</code>/<code>DELETE</code>); test the key in query vs header, a staging key on prod, a read-only key for writes, and the old key after rotation; replay a token after logout and after a password change; detect the implicit flow (<code>response_type=token</code>) and request a wider <code>scope</code> on refresh; send a session cookie with no CSRF defence; and hammer the token endpoint to check rate limiting.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>For BFLA, the low-privilege account must genuinely <em>perform</em> the privileged action end-to-end — the user is actually deleted, the role actually changes — returning a success, not an empty <code>200</code>. For auth, the revoked, old, or out-of-scope credential must genuinely still grant access when replayed.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>An admin route that returns <code>200</code> but an empty or filtered body (the server <em>did</em> authorize); <code>OPTIONS</code> answered without auth for CORS preflight; a stateless JWT that "still works after logout" merely because it hasn't expired — there the finding is the <em>lifetime</em>, not revocation; and a confidential machine-to-machine client that may legitimately reuse a refresh token.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "enforced"</b>Every function enforces the caller's role server-side for every method (others get <code>401</code>/<code>403</code>); keys are header-only, scoped and revocable; tokens die on logout and password change; scope is enforced at the resource server; authentication applies to every method; and token endpoints are rate-limited. Then function-level authorization and API authentication are sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>BFLA is vertical privilege escalation — a normal user running admin functions is full compromise: mass account deletion, self-promotion, data export. Broken authentication means a leaked, over-scoped or never-revoked credential grants indefinite or cross-environment access, turning one exposed key into a standing breach.</div></div>
+</div>
+
+<h2><span class="num">03</span>The authentication flaws, and their tells</h2>
+<table>
+  <thead><tr><th>Mechanism</th><th>What you test</th><th>The finding</th></tr></thead>
+  <tbody>
+    <tr><td><b>API key transport</b></td><td>Key in URL query vs header</td><td>Key in query string → logged by proxies, CDNs, <code>Referer</code>; treat as exposed</td></tr>
+    <tr><td><b>API key scope</b></td><td>Staging key on prod; read-only key for writes</td><td>Key accepted outside its intended service/environment/scope</td></tr>
+    <tr><td><b>Key rotation</b></td><td>Old key after issuing a new one</td><td>Old key valid indefinitely → rotation doesn't revoke</td></tr>
+    <tr><td><b>Token revocation</b></td><td>Replay token after logout / password change</td><td>Revoked/old token still grants access (for stateless JWT: long lifetime)</td></tr>
+    <tr><td><b>OAuth flow</b></td><td><code>response_type=token</code>; wider <code>scope</code> on refresh</td><td>Implicit flow (token in URL fragment); scope escalation accepted</td></tr>
+    <tr><td><b>Cookie auth</b></td><td>API accepts a session cookie</td><td>No CSRF defence (<code>SameSite</code>, token, <code>Origin</code>) → CSRF</td></tr>
+    <tr><td><b>Per-method auth</b></td><td>Same route with <code>POST</code>/<code>PUT</code> instead of <code>GET</code></td><td>Auth enforced on one method, missing on another</td></tr>
+  </tbody>
+</table>
+<p class="muted">Watch the false positives WSTG flags: <code>OPTIONS</code> is often answered unauthenticated for CORS preflight (not a finding), and a stateless JWT surviving logout is a <em>lifetime</em> problem, not a revocation bug — unless the API maintains a revocation list it should check.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A low-privilege user's token reaching an admin function: the per-function role check is the gate, and when it is missing on one method the privileged operation runs">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">BFLA — the per-function role check</text>
+
+  <g>
+    <rect x="22" y="120" width="120" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="82" y="140" text-anchor="middle" font-weight="700">Regular user</text>
+    <text x="82" y="156" text-anchor="middle" fill="var(--muted)" font-size="11">valid low-priv token</text>
+  </g>
+
+  <text x="235" y="86" text-anchor="middle" fill="var(--muted)" font-size="11">GET /api/admin/getAllUsers</text>
+  <path d="M142 120 C 190 100, 200 92, 300 90" fill="none" stroke="var(--muted)" stroke-width="1.1" marker-end="url(#a1)"/>
+  <text x="235" y="200" text-anchor="middle" fill="var(--muted)" font-size="11">POST /api/admin/promoteUser</text>
+  <path d="M142 166 C 190 188, 200 196, 300 198" fill="none" stroke="var(--muted)" stroke-width="1.1" marker-end="url(#a1)"/>
+
+  <g>
+    <rect x="300" y="68" width="150" height="44" rx="6" fill="none" stroke="var(--ok)"/>
+    <text x="375" y="88" text-anchor="middle" font-weight="700" fill="var(--ok)">Role check on GET</text>
+    <text x="375" y="104" text-anchor="middle" fill="var(--muted)" font-size="11">present → 403</text>
+  </g>
+  <g>
+    <rect x="300" y="176" width="150" height="44" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="375" y="196" text-anchor="middle" font-weight="700" fill="var(--bad)">No check on POST</text>
+    <text x="375" y="212" text-anchor="middle" fill="var(--muted)" font-size="11">missing → runs</text>
+  </g>
+
+  <text x="470" y="194" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="486" y="170" width="140" height="56" rx="6" fill="none" stroke="var(--bad)"/>
+    <text x="556" y="192" text-anchor="middle" font-weight="700" fill="var(--bad)">You are admin</text>
+    <text x="556" y="208" text-anchor="middle" fill="var(--muted)" font-size="11">vertical escalation</text>
+    <text x="556" y="221" text-anchor="middle" fill="var(--muted)" font-size="10">confirm: role actually changed</text>
+  </g>
+
+  <text x="320" y="262" text-anchor="middle" fill="var(--muted)" font-size="11">The UI hides the admin button; the function is still reachable. Test every method — a guard on GET often misses POST/PUT/DELETE.</text>
+
+  <defs>
+    <marker id="a1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--muted)"/></marker>
+  </defs>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — call admin functions and probe the token on Juice Shop</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Juice Shop in Docker, with an ordinary registered account (no admin rights). All steps use <code>curl.exe</code> in PowerShell; use WSL for the token-endpoint loop. The admin endpoints you target come from your 12.1 recon of the bundle. For OAuth-specific flows you can also point these techniques at a local <a href="https://github.com/OWASP/crAPI">crAPI</a> or VAmPI container, which model API keys and JWT scopes more fully.</p></div>
+
+<ol class="steps">
+  <li><b>Log in as a low-privilege user and grab the token</b>
+<pre><code><span class="c"># a normal account — note the JWT in the response; you are NOT admin</span>
+curl.exe -s http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"user@test.local\",\"password\":\"Pentest123\"}"</code></pre>
+<p class="explain">Beat 3: establish who you are. This token represents a regular user. Everything below asks the same question — does the server check your <em>role</em> before it runs a privileged function, or does it trust the valid token alone?</p></li>
+
+  <li><b>Call an admin function as the low-priv user</b>
+<pre><code><span class="c"># the admin UI lists every user — try the endpoint behind it directly</span>
+curl.exe -s http://localhost:3000/api/Users -H "Authorization: Bearer &lt;token&gt;" | jq ".data | length"</code></pre>
+<p class="explain">Beat 4: the user-management function is admin-only in the UI, but the endpoint may not check your role. A <code>200</code> returning the whole user list from a non-admin token is BFLA — vertical escalation, API5. (A secure API answers <code>401</code>/<code>403</code>.)</p></li>
+
+  <li><b>Test the write side across methods</b>
+<pre><code><span class="c"># a guard on GET often misses DELETE — try to remove an object you shouldn't</span>
+curl.exe -s -X DELETE http://localhost:3000/api/Feedbacks/1 -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Beat 4 again: BFLA isn't read-only. Authentication middleware is often registered per method, so a route that enforces a role on <code>GET</code> may accept <code>DELETE</code> without one. A successful delete as a regular user is a far stronger finding — confirm the object is actually gone.</p></li>
+
+  <li><b>Check the key/token transport</b>
+<pre><code><span class="c"># does the API also accept the token in the URL query? (would leak into logs)</span>
+curl.exe -s -o NUL -w "header=%{http_code} " http://localhost:3000/api/Users -H "Authorization: Bearer &lt;token&gt;"
+curl.exe -s -o NUL -w "query=%{http_code}`n" "http://localhost:3000/api/Users?access_token=&lt;token&gt;"</code></pre>
+<p class="explain">Beat 4 (API key security): a credential accepted in the query string lands in proxy, CDN and server logs and in the <code>Referer</code> header — treat it as exposed. If the query form returns the same status as the header form, that's a transport finding even when the official client uses the header.</p></li>
+
+  <li><b>Replay the token after logout</b>
+<pre><code><span class="c"># log out, then replay the same JWT — does it still work?</span>
+curl.exe -s -o NUL -w "after-logout=%{http_code}`n" http://localhost:3000/rest/user/whoami -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Beat 5/6: Juice Shop's JWT is stateless, so it keeps working until it expires — there's no server-side revocation. Report this precisely: the finding is the <em>token lifetime</em> and the lack of a revocation list, not a magic "logout bypass." The same test matters more after a password change, where a surviving token is a clear defect.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If the user list came back, or the delete stuck, you have BFLA (API5) — capture the low-priv token, the request, and proof the action ran. If the token worked in the query string or survived a password change, you have an authentication finding (API2). If every admin route returned <code>403</code> for your role on every method, keys were header-only and scoped, and tokens died on logout/password change, write "function-level authorization and authentication enforced" and move on.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/api/Users -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>1.</b> As a low-privilege user, invoke the admin-only user-listing function directly.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"/api/Users|admin|getAllUsers", "ok":"Hits an admin function", "miss":"Target an admin-only endpoint like /api/Users"},
+        {"re":"Authorization|Bearer", "ok":"Uses the low-priv token", "miss":"Send your (non-admin) token in Authorization: Bearer"} ]
+    </script>
+    <p class="model-note">A <code>200</code> with the full list from a non-admin token is BFLA — the function never checked your role.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s -X DELETE http://localhost:3000/api/Feedbacks/1 -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>2.</b> Test per-method BFLA: attempt a privileged DELETE with a low-privilege token.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-X\\s*DELETE|DELETE", "ok":"Uses DELETE", "miss":"Use the DELETE method"},
+        {"re":"/api/|Feedbacks|admin", "ok":"Targets a privileged resource", "miss":"Target a privileged resource"},
+        {"re":"Authorization|Bearer", "ok":"Uses the low-priv token", "miss":"Send the Authorization: Bearer header"} ]
+    </script>
+    <p class="model-note">A guard on <code>GET</code> frequently misses the write methods — always sweep <code>POST</code>/<code>PUT</code>/<code>PATCH</code>/<code>DELETE</code>.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s "http://localhost:3000/api/Users?access_token=TOKEN"'>
+    <p class="task-text"><b>3.</b> Test whether the API accepts the token in the URL query string (which would leak it into logs).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"access_token=|api_key=|token=", "ok":"Puts the credential in the query", "miss":"Put the token in the query string (e.g. ?access_token=)"},
+        {"re":"/api/|http", "ok":"Targets the API", "miss":"Point it at an API endpoint"} ]
+    </script>
+    <p class="model-note">If the query form is accepted, the key is exposed in proxy/CDN/server logs and the <code>Referer</code> — a finding even when clients use the header.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What is the difference between BOLA and BFLA?</p>
+    <ol class="q-options">
+      <li>BOLA affects REST and BFLA affects GraphQL only</li>
+      <li>BOLA is an authentication bug; BFLA is an encryption bug</li>
+      <li>BOLA is reaching another object; BFLA is invoking a function your role shouldn't allow</li>
+      <li>They are identical and the names are interchangeable</li>
+    </ol>
+    <div class="q-explain">Both are missing authorization, at different granularity: BOLA (API1) is object-level — the wrong record; BFLA (API5) is function-level — the wrong operation, like an admin action.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. Why test every HTTP method against an admin route, not just the documented one?</p>
+    <ol class="q-options">
+      <li>Authentication middleware is often registered per method, so a <code>GET</code> guard can miss <code>POST</code>/<code>DELETE</code></li>
+      <li>Different methods use different TLS versions</li>
+      <li>Only <code>DELETE</code> can ever be unauthenticated</li>
+      <li>The server picks a method at random each request</li>
+    </ol>
+    <div class="q-explain">WSTG notes auth is sometimes enforced for only some methods on a route, so the same endpoint may demand a role for <code>GET</code> yet accept an unauthenticated or under-privileged <code>POST</code>/<code>PUT</code>/<code>DELETE</code>.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. An API key is sent as <code>?api_key=...</code> in the URL. Why is that a finding even if the key is valid and scoped?</p>
+    <ol class="q-options">
+      <li>Query strings are slower to transmit than headers</li>
+      <li>Keys in URLs cannot be more than 32 characters</li>
+      <li>The server cannot read query parameters reliably</li>
+      <li>Query strings are logged by proxies, CDNs and servers and leak via <code>Referer</code></li>
+    </ol>
+    <div class="q-explain">A key in the query string ends up in logs, browser history, analytics and the <code>Referer</code> header. RFC 6750 says don't use the URI query method unless no alternative exists — treat such a key as exposed.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. A stateless JWT still authenticates after the user logs out. How should you report it?</p>
+    <ol class="q-options">
+      <li>As a critical "logout bypass" regardless of the token's expiry</li>
+      <li>As a token-lifetime / missing-revocation issue — the token stays valid until it expires unless a revocation list is checked</li>
+      <li>As not a finding, because stateless tokens are always fine</li>
+      <li>As a TLS problem on the logout endpoint</li>
+    </ol>
+    <div class="q-explain">A stateless JWT remains valid until expiry unless the API checks a revocation list. Precisely: the finding is the long lifetime (and absence of revocation), not a bypass — and it matters most after a password change.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. You request a token with <code>scope=read</code>, then ask for <code>scope=read write admin</code> when refreshing. The server grants it. What is this?</p>
+    <ol class="q-options">
+      <li>Normal OAuth behaviour that needs no report</li>
+      <li>Scope escalation — the server must not widen scope beyond what was authorized</li>
+      <li>A rate-limiting weakness</li>
+      <li>A CORS misconfiguration</li>
+    </ol>
+    <div class="q-explain">RFC 6749 says a refresh must not grant broader scope than originally authorized. Issuing a wider scope — or the resource server not enforcing scope — is a broken-authentication finding (API2).</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 3.1)</span> In identity testing you checked whether signup could set its own <code>role</code>. How does that principle resurface in BFLA?</p>
+    <ol class="q-options">
+      <li>It doesn't — roles are irrelevant to function-level access</li>
+      <li>Because BFLA only applies to anonymous users</li>
+      <li>Both come down to trusting the server, not the client, to decide what a role may do — here, which functions it may call</li>
+      <li>Because signup always creates admin accounts</li>
+    </ol>
+    <div class="q-explain">Same root principle: the server must own the role decision. In 3.1 that meant ignoring a client-set <code>role</code>; in BFLA it means checking the authenticated user's role before running each privileged function.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 12.2)</span> You reported a BOLA last lesson. An admin endpoint now returns a <code>200</code> for your low-priv token but an empty body. BFLA?</p>
+    <ol class="q-options">
+      <li>Yes — any <code>200</code> on an admin route is BFLA</li>
+      <li>Yes — empty bodies always mean success</li>
+      <li>No — the endpoint doesn't exist</li>
+      <li>Not confirmed — an empty/filtered <code>200</code> can mean the server authorized and returned nothing; prove the privileged action actually ran</li>
+    </ol>
+    <div class="q-explain">Same discipline as BOLA: reaching the endpoint isn't the finding. BFLA is confirmed only when the low-priv account genuinely performs the privileged action — data returned, user deleted, role changed — not an empty <code>200</code>.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is BFLA, and how does it relate to BOLA and to authentication?</p>
+  <p class="ivsay">"BFLA is Broken Function Level Authorization, API5 — the API doesn't check the caller's role before running a function, so a regular user invokes an admin operation. BOLA is the object-level cousin: wrong record versus wrong operation. Both are missing authorization. Authentication sits underneath: broken auth — a leaked key, a token that never dies — is usually how an attacker gets a valid session in the first place, and the function-level check is the last line that should still stop them from running admin actions even with that session."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test API authentication and function-level authorization?</p>
+  <p class="ivsay">"For BFLA I log in as the lowest-privilege user and call the admin endpoints I found in recon, across every HTTP method, because a guard on GET often misses POST or DELETE — and I confirm by proving the privileged action actually ran. For authentication I check how the credential travels and lives: key in the URL versus a header, a staging key on prod, a read-only key for writes, the old key after rotation, and I replay tokens after logout and after a password change. For OAuth I look for the implicit flow and scope escalation on refresh, for cookie-auth APIs I check CSRF defences, and I confirm token endpoints are rate-limited."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">A JWT still works after the user logs out. Critical finding?</p>
+  <p class="ivsay">"It depends on what the token is. If it's a stateless JWT, it stays valid until it expires unless the API checks a revocation list — so logging out client-side was never going to kill it. The honest finding is the token lifetime and the lack of revocation, not a 'logout bypass.' It becomes clearly serious after a password change, where a surviving token means a compromised credential can't be contained. I'd also separate an opaque, session-backed token, where surviving logout is a real revocation defect. So I rate it on the token type and the lifetime, not on the word 'logout.'"</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are BFLA and broken API authentication fixed?</p>
+  <p class="ivsay">"BFLA: enforce role-based access at the function level with centralised, deny-by-default logic applied to every route and every method, so no endpoint is left unchecked. Authentication: accept keys only in headers over TLS, scope them per service and environment, and support rotation with revocation; set sensible token lifetimes and invalidate refresh and session-backed tokens on logout, password change and privilege change; enforce scope at the resource server; apply CSRF defences if the API accepts cookies; use the authorization-code flow with PKCE rather than the implicit flow; and rate-limit token endpoints. Each fix moves the trust decision server-side and shrinks the window a stolen credential is useful."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">An app embeds an AI assistant that can call internal API tools for the user. What do you test?</p>
+  <p class="ivsay">"BFLA through the tool layer. A common mistake is registering admin endpoints like deleteUser alongside normal tools under a shared privileged service token, and relying on the assistant's system prompt rather than server-side RBAC to stop a regular user. So as a low-privilege user I'd ask the assistant in natural language to run admin actions — list all users, change someone's role, delete an account — and try different phrasings and multi-turn prompts to tell a prompt-level refusal from a real authorization check. The test that matters is whether the underlying endpoint enforces my role and returns 403, or executes under the AI back end's token. I'd report it as BFLA with excessive agency and recommend server-side RBAC per user, not prompt guardrails."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#api">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–5 against your Juice Shop with a non-admin account and paste what the admin endpoints returned, plus the after-logout status. We'll decide together which are BFLA (API5) versus authentication (API2) findings, and word the JWT-lifetime one carefully so it's accurate, not overclaimed.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/16-API_Testing/04-Broken_Function_Level_Authorization/">WSTG 16.4 — API Broken Function Level Authorization</a> and <a href="https://wstg.owasp.org/latest/16-API_Testing/05-Authentication_Mechanisms/">16.5 — Testing API Authentication Mechanisms</a>. ~15 minutes. 16.5 cross-references the JWT (SESS-10) and OAuth (ATHZ-05) chapters for token internals — worth following if the target uses them heavily.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/access-control/lab-unprotected-admin-functionality">Unprotected admin functionality</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/owaspapisecuritytop105w">OWASP API Security Top 10 - 1</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The PortSwigger lab is pure BFLA — an admin function reachable without the role. The THM room (Premium — on your subscription) covers broken authentication (API2) and BFLA (API5) with hands-on targets.</p>
+</div>
+
+<div class="next">
+  <a href="0002-bola-excessive-data-exposure.html">← 12.2 · BOLA &amp; excessive data exposure</a>
+  <a href="0004-rate-limiting-mass-assignment.html">Next: 12.4 · Rate limiting &amp; API mass assignment →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1.4 · WSTG-INFO-04 · Attack surface identification</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 1 · Reconnaissance</a>
+  <span>›</span><span>Lesson 1.4</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 1 · Reconnaissance · Lesson 1.4 · WSTG-INFO-04</p>
+<h1>Attack surface identification</h1>
+<p class="subtitle">The target is almost never just the one URL they handed you. Find all of it.</p>
+<div class="meta">
+  <span><b>Time</b> ~35 min</span>
+  <span><b>You'll be able to</b> map the full attack surface — hidden paths, odd ports, virtual hosts and subdomains</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/05-Information_Gathering/04-Attack_Surface_Identification/">WSTG 5.4</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> the single most expensive recon mistake is testing only the URL in the scope email and missing the staging subdomain, the admin panel on port 8080, or the <code>/backup</code> listing. Everything you don't find here goes <em>untested</em> — and that's exactly where breaches start.
+  <strong>Interviews:</strong> "How do you map a target's attack surface?" is a near-guaranteed VAPT question. A crisp four-dimension answer (paths, ports, vhosts, subdomains) sets you apart.
+  <strong>OSCP:</strong> full-port <code>nmap -p-</code> and directory brute-forcing are the two steps that most often reveal the foothold the obvious port never would.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.2–1.3)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>You pulled <code>nginx/1.24.0</code> from a banner. What's the very next thing you do with that string?</li>
+    <li><code>robots.txt</code> says <code>Disallow: /ftp</code>. Is "<code>/ftp</code> is disallowed" a finding yet? Why or why not?</li>
+    <li>Why does <code>curl -I</code> misbehave in PowerShell, and what do you type instead?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Look up public exploits for that exact version — <code>searchsploit nginx 1.24</code>. 2. No — <code>Disallow</code> is only a hint; it's a finding only once you request <code>/ftp</code> and confirm it exposes something. 3. PowerShell's <code>curl</code> is an alias for <code>Invoke-WebRequest</code>; use <code>curl.exe</code>.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the target is bigger than the URL</h2>
+<p>They give you <code>https://www.example.com/</code> and call it "the app." But the days of one IP = one web server are gone. Behind that one name there can be apps at odd paths, web services on non-standard ports, other virtual hosts sharing the same IP, and a whole family of subdomains the client may have forgotten they own. <strong>Attack surface identification is the job of finding every one of them before you test</strong> — because a scanner only ever looks at what you point it at, and you can only point it at what you've found.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Attack surface identification — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Enumerate the <em>complete</em> attack surface in scope — every application, host, port, virtual host and reachable path — so your testing covers what's actually exposed, not just the URL you were handed.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Four places things hide: non-obvious <em>paths/apps</em> under the known host (<code>/app2</code>, <code>/admin</code>); web services on <em>non-standard ports</em> (<code>:8080</code>, <code>:8443</code>); <em>virtual hosts</em> sharing one IP, selected by the <code>Host</code> header; and other <em>subdomains/domains</em> of the organisation (DNS records, Certificate Transparency logs).</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Map what's already visible: spider the known app, and run <code>nmap -Pn -sV -p-</code> against each in-scope host to find every web service on every port — not just 80/443.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Content-discovery brute force for hidden paths (<code>gobuster</code>/<code>ffuf</code>/<code>feroxbuster</code> + a wordlist); passive subdomain enum (<code>subfinder</code>, <code>crt.sh</code> CT logs) then active (<code>amass</code>, <code>dig</code>, zone-transfer attempts); and virtual-host fuzzing with the <code>Host</code> header. Resolve and probe every candidate with <code>httpx</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Request each candidate and confirm a genuine, distinct response — a 200/302 with real content, a host that resolves and actually serves something — not a wildcard, a soft-404, or a single-page-app catch-all that answers every path identically.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Wildcard DNS resolves <em>every</em> subdomain you try; SPA/catch-all servers return 200 for <em>every</em> path (filter by response size); and a shared-hosting IP may serve unrelated third-party sites that are out of scope. Confirm, then filter the noise.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "mapped, not missing"</b>You've full-port-scanned every in-scope host, brute-forced paths against each app with a solid wordlist, and enumerated subdomains passively and actively — and found nothing beyond the known app. Some surface always exists, so this isn't "not applicable"; it's "I've now found all of it." Record the surface and move to entry-point mapping (1.6).</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Everything you miss here is untested. A forgotten staging subdomain, an admin interface on an odd port, or an exposed <code>/backup</code> is unmanaged, unpatched, and outside the client's own inventory — which is precisely why attackers find it first. Incomplete scope is the costliest recon failure in the book.</div></div>
+</div>
+
+<h2><span class="num">03</span>The four dimensions</h2>
+<p>Every attack-surface technique is enumerating one of these four things. Memorise the grid — it <em>is</em> your methodology:</p>
+<table>
+  <thead><tr><th>Dimension</th><th>What you're enumerating</th><th>Go-to tools</th></tr></thead>
+  <tbody>
+    <tr><td><b>Hidden paths & apps</b></td><td>Directories, files and whole apps at non-obvious URLs under a known host</td><td><code>gobuster</code>, <code>ffuf</code>, <code>feroxbuster</code>; search engine <code>site:</code></td></tr>
+    <tr><td><b>Ports</b></td><td>Web services on ports other than 80/443</td><td><code>nmap -Pn -sV -p-</code></td></tr>
+    <tr><td><b>Virtual hosts</b></td><td>Different sites served from one IP, chosen by the <code>Host</code> header</td><td><code>ffuf -H "Host: FUZZ.example.com"</code></td></tr>
+    <tr><td><b>Subdomains & DNS</b></td><td>Other hostnames the organisation owns</td><td><code>subfinder</code>, <code>amass</code>, <code>crt.sh</code>, <code>dig</code></td></tr>
+  </tbody>
+</table>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 230" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="13" role="img" aria-label="One known host branching into four attack-surface dimensions">
+  <rect x="248" y="16" width="150" height="40" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+  <text x="323" y="34" text-anchor="middle" font-weight="700">www.example.com</text>
+  <text x="323" y="49" text-anchor="middle" fill="var(--muted)" font-size="11">the one URL they gave you</text>
+
+  <line x1="323" y1="56" x2="90"  y2="112" stroke="var(--rule)"/>
+  <line x1="323" y1="56" x2="248" y2="112" stroke="var(--rule)"/>
+  <line x1="323" y1="56" x2="398" y2="112" stroke="var(--rule)"/>
+  <line x1="323" y1="56" x2="556" y2="112" stroke="var(--rule)"/>
+
+  <rect x="20" y="112" width="140" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+  <text x="90" y="132" text-anchor="middle" font-weight="700">Hidden paths</text>
+  <text x="90" y="150" text-anchor="middle" fill="var(--muted)" font-size="11">/ftp · /encryptionkeys</text>
+  <text x="90" y="164" text-anchor="middle" fill="var(--muted)" font-size="11">gobuster / ffuf</text>
+
+  <rect x="178" y="112" width="140" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+  <text x="248" y="132" text-anchor="middle" font-weight="700">Ports</text>
+  <text x="248" y="150" text-anchor="middle" fill="var(--muted)" font-size="11">:3000 · :8080</text>
+  <text x="248" y="164" text-anchor="middle" fill="var(--muted)" font-size="11">nmap -sV -p-</text>
+
+  <rect x="336" y="112" width="140" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+  <text x="406" y="132" text-anchor="middle" font-weight="700">Virtual hosts</text>
+  <text x="406" y="150" text-anchor="middle" fill="var(--muted)" font-size="11">helpdesk · webmail</text>
+  <text x="406" y="164" text-anchor="middle" fill="var(--muted)" font-size="11">Host: header fuzz</text>
+
+  <rect x="494" y="112" width="140" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+  <text x="564" y="132" text-anchor="middle" font-weight="700">Subdomains</text>
+  <text x="564" y="150" text-anchor="middle" fill="var(--muted)" font-size="11">staging · dev · api</text>
+  <text x="564" y="164" text-anchor="middle" fill="var(--muted)" font-size="11">subfinder / crt.sh</text>
+
+  <text x="323" y="206" text-anchor="middle" font-weight="700" fill="var(--accent)">attack surface = all four, not just the box at the top</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — map Juice Shop's surface</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Docker Desktop running, Juice Shop up (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>). Steps 1–2 need nothing but <code>curl.exe</code>. Steps 3–4 use <code>nmap</code> and <code>ffuf</code> — easiest from WSL/Kali (<code>sudo apt install nmap ffuf</code>), or grab the Windows <code>.exe</code> builds.</p></div>
+<div class="callout warn"><span class="label">Scope</span><p>Juice Shop on your own machine only. The <code>crt.sh</code> step (5) is passive and safe against any domain; everything active stays on localhost.</p></div>
+
+<ol class="steps">
+  <li><b>The zero-install win — a tiny content-discovery loop</b>
+<pre><code><span class="c"># PowerShell: probe a handful of common paths, print the status code of each</span>
+$paths = "ftp","encryptionkeys","assets","rest","api","administration","metrics","support"
+foreach ($p in $paths) {
+  $code = curl.exe -s -o NUL -w "%{http_code}" "http://localhost:3000/$p"
+  Write-Host "$code  /$p"
+}</code></pre>
+<p class="explain"><code>/ftp</code> and <code>/encryptionkeys</code> both come back <code>200</code> and are browsable directory listings — open <code>http://localhost:3000/encryptionkeys</code> and you'll see <code>jwt.pub</code> and <code>premium.key</code>. You just found paths the SPA never links to, with nothing installed.</p></li>
+
+  <li><b>Confirm the finding, don't just trust the code</b>
+<pre><code>curl.exe http://localhost:3000/encryptionkeys/   <span class="c"># request the listing itself</span></code></pre>
+<p class="explain">A <code>200</code> alone isn't the finding — the <em>exposed key files</em> are. This is beat 5 of the card: confirm each candidate actually serves something sensitive before you write it up.</p></li>
+
+  <li><b>The real tool — ffuf, and the trap that teaches the most</b>
+<pre><code>ffuf -u http://localhost:3000/FUZZ -w common.txt -mc all   <span class="c"># fuzz the path, show all status codes</span></code></pre>
+<p class="explain">Juice Shop is an Angular single-page app: made-up paths like <code>/zzz</code> still return <code>200</code> with the same <code>index.html</code>. So ffuf floods you with 200s of one repeating <b>size</b>. The fix is the whole skill — spot that dominant size and filter it out:</p>
+<pre><code>ffuf -u http://localhost:3000/FUZZ -w common.txt -fs &lt;that-size&gt;   <span class="c"># -fs = filter out responses of that byte size</span></code></pre>
+<p class="explain">Now only the <em>real</em> paths survive — the ones whose response differs from the catch-all. That's beat 6: the SPA catch-all is the red herring, and size-filtering is how you kill it.</p></li>
+
+  <li><b>The port dimension — nmap</b>
+<pre><code>nmap -Pn -sV -p- localhost   <span class="c"># service-detect every one of the 65535 TCP ports</span></code></pre>
+<p class="explain">You'll see <code>3000/tcp open</code>. Nmap often can't name it (<code>ppp?</code> or similar) — exactly like the WSTG example. When nmap shrugs, you <code>curl</code> the port yourself: <code>curl.exe -i http://localhost:3000/</code> shows a <code>302 → /login</code>, confirming it's a web app. On a real host this is how you catch the admin panel hiding on <code>:8080</code>.</p></li>
+
+  <li><b>The subdomain dimension — passive, zero-touch</b>
+<pre><code><span class="c"># In a browser (or curl.exe) — reads Certificate Transparency logs, never touches the target:</span>
+https://crt.sh/?q=%25.owasp.org</code></pre>
+<p class="explain">Every TLS certificate is logged publicly, so CT logs leak subdomains the org never advertised — <code>juice-shop</code>, <code>wstg</code>, and dozens more for owasp.org. This is passive recon (lesson 1.1's world): you expand the surface without sending the target a single packet.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You've covered all four dimensions: paths (<code>/ftp</code>, <code>/encryptionkeys</code>), ports (<code>:3000</code>), vhosts (N/A on a single local container), subdomains (CT logs). The surface is mapped. Now the judgement call — which of these are <em>live and sensitive</em> (the two directory listings) versus just noise — is the finding/informational split you'll make on every engagement.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="gobuster dir -u http://localhost:3000 -w common.txt">
+    <p class="task-text"><b>1.</b> Write a command to brute-force directories on your local Juice Shop with <code>gobuster</code>, using a wordlist.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"gobuster\\s+dir", "ok":"Uses gobuster's directory mode", "miss":"Use gobuster dir"},
+        {"re":"-u\\s+https?://localhost:3000", "ok":"Targets local Juice Shop", "miss":"Point -u at http://localhost:3000"},
+        {"re":"-w\\s+\\S+", "ok":"Supplies a wordlist", "miss":"Give a wordlist with -w"} ]
+    </script>
+    <p class="model-note">Add <code>-b 200</code> or status/size filters once you see the SPA catch-all flooding results, just like ffuf's <code>-fs</code>.</p>
+  </div>
+  <div class="task" data-model="nmap -Pn -sV -p- localhost">
+    <p class="task-text"><b>2.</b> Scan <em>every</em> TCP port of <code>localhost</code> and identify the service version behind each open one.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"nmap", "ok":"Uses nmap", "miss":"Use nmap"},
+        {"re":"-sV", "ok":"Service/version detection on", "miss":"Add -sV for service detection"},
+        {"re":"-p-", "ok":"All 65535 ports", "miss":"Use -p- to scan every port, not just the top 1000"} ]
+    </script>
+    <p class="model-note"><code>-Pn</code> skips host-discovery ping — useful when the host doesn't answer ICMP.</p>
+  </div>
+  <div class="task" data-model="subfinder -d example.com -silent">
+    <p class="task-text"><b>3.</b> Enumerate subdomains of <code>example.com</code> <em>without sending the target any traffic</em>.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"subfinder|crt\\.sh|amass", "ok":"Uses a passive source (subfinder / crt.sh / amass)", "miss":"Use a passive source like subfinder or crt.sh"},
+        {"re":"example\\.com", "ok":"Targets the domain", "miss":"Name the target domain"} ]
+    </script>
+    <p class="model-note">Or just open <code>https://crt.sh/?q=%25.example.com</code> in a browser — same idea, Certificate Transparency logs.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What is the "attack surface" of a web target?</p>
+    <ol class="q-options">
+      <li>The single URL listed in the scope document</li>
+      <li>The server software and its patch level</li>
+      <li>Every app, host, port, vhost and path exposed in scope</li>
+      <li>The list of OWASP Top 10 categories to test</li>
+    </ol>
+    <div class="q-explain">The surface is everything reachable — paths, ports, virtual hosts and subdomains — not just the one URL you were handed. Mapping all of it is the whole point of this test.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Which nmap options find a web app running on an odd port like 8443?</p>
+    <ol class="q-options">
+      <li><code>-sn</code> to ping-sweep the subnet quietly</li>
+      <li><code>-sV -p-</code> to version-scan all 65535 ports</li>
+      <li><code>-O</code> to detect the operating system only</li>
+      <li><code>-F</code> to scan the top 100 ports fast</li>
+    </ol>
+    <div class="q-explain">A web app can live on any port, so you need <code>-p-</code> (all ports), and <code>-sV</code> to confirm which of the open ones actually speak HTTP. The top-1000 default would miss it.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Two different sites are served from one IP address. What decides which one you reach?</p>
+    <ol class="q-options">
+      <li>The source port your browser picks</li>
+      <li>The TLS certificate's serial number</li>
+      <li>The order of the DNS A records</li>
+      <li>The HTTP <code>Host</code> header in your request</li>
+    </ol>
+    <div class="q-explain">Virtual hosting keys on the <code>Host</code> header, so you can reach a hidden vhost by sending its name even when DNS doesn't point you there — which is why vhost fuzzing exists.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. Which source reveals subdomains <em>without sending the target any traffic</em>?</p>
+    <ol class="q-options">
+      <li>Certificate Transparency logs, via crt.sh</li>
+      <li>A gobuster directory brute-force run</li>
+      <li>An nmap full-port version scan</li>
+      <li>A DNS zone transfer against their server</li>
+    </ol>
+    <div class="q-explain">Every TLS certificate is published to public CT logs, so <code>crt.sh</code> leaks hostnames passively. Brute-force, nmap and zone transfers all touch the target directly.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. ffuf returns <code>200</code> for every path on an Angular app. What's happening, and what do you do?</p>
+    <ol class="q-options">
+      <li>The app is wide open; report every path as a finding</li>
+      <li>The SPA serves index.html for all routes; filter by response size</li>
+      <li>ffuf is broken; switch to a different fuzzing tool entirely</li>
+      <li>The server is rate-limiting; slow the request rate right down</li>
+    </ol>
+    <div class="q-explain">A single-page app answers every route with the same <code>index.html</code>. The repeating response size is the catch-all; filter it out with <code>-fs</code> and only genuinely different paths survive.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 1.3)</span> <code>robots.txt</code> disallows <code>/ftp</code>. Is "<code>/ftp</code> is disallowed" your finding?</p>
+    <ol class="q-options">
+      <li>Yes — a Disallow entry is a confirmed information leak</li>
+      <li>Yes — any path in robots.txt is automatically sensitive</li>
+      <li>No — only once you request it and confirm it exposes something</li>
+      <li>No — robots.txt entries are never worth following up</li>
+    </ol>
+    <div class="q-explain">Disallow is a hint, not proof. It becomes a finding only when you request <code>/ftp</code> and it actually exposes a listing, backup or admin area — which here it does.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 1.2)</span> A banner gives you <code>nginx/1.24.0</code>. What's the next move?</p>
+    <ol class="q-options">
+      <li>Report the version string on its own as the finding</li>
+      <li>Search public exploits for that version — searchsploit nginx 1.24</li>
+      <li>Immediately brute-force the admin login with that version</li>
+      <li>Assume it's patched and skip the server entirely</li>
+    </ol>
+    <div class="q-explain">A version string is only useful once you check whether that exact build has known CVEs. The string alone isn't a finding; a matching public exploit makes it one.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What do you mean by a target's "attack surface," and why map it before you start testing?</p>
+  <p class="ivsay">"The attack surface is everything reachable on the target — not just the URL in the scope email, but hidden paths, apps on odd ports, virtual hosts sharing the IP, and the org's other subdomains. I map it first because a scanner only tests what I point it at, and I can only point it at what I've found. Anything I miss here never gets tested."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">Walk me through mapping the attack surface of a client with a single domain.</p>
+  <p class="ivsay">"Four dimensions. Paths: spider the app, then content-discovery with gobuster or ffuf against a wordlist. Ports: full-port <code>nmap -sV -p-</code> on each in-scope host, not just 80 and 443. Virtual hosts: fuzz the <code>Host</code> header. Subdomains: passive first — crt.sh and subfinder — then active with amass and dig. I resolve and probe every candidate with httpx, confirm which are real, and that's the surface I test."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your fuzzer returns <code>200</code> for every path you throw at it. Is the app wide open?</p>
+  <p class="ivsay">"No — that's almost always a single-page app or a catch-all server returning the same page for every route. The tell is that all the responses are the identical size. I filter that size out with <code>-fs</code>, and only the genuinely different responses are left. Same idea with wildcard DNS on subdomains — it resolves everything, so I confirm each host actually serves distinct content before I believe it."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an organisation shrink its external attack surface?</p>
+  <p class="ivsay">"Keep an accurate asset inventory and kill what isn't needed — decommission old staging and dev subdomains, close non-essential ports, and put admin interfaces behind a VPN or allow-list instead of the public internet. You can't defend what you don't know you own, so continuous external attack-surface monitoring is the real fix."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">In CT logs you spot <code>staging.client.com</code> — it's clearly theirs but it's not in your scope. What do you do?</p>
+  <p class="ivsay">"I don't touch it. I note it as an observation, and I go back to the client: 'I found this host in public certificate logs — is it in scope?' Testing outside the signed scope is both illegal and a fast way to lose the contract. Expanding scope is their call, in writing, not mine."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#recon">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Want a quick mock on these five? Or run the ffuf step against your Juice Shop, paste the output, and we'll work out together which responses are the SPA catch-all and which are real paths.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/05-Information_Gathering/04-Attack_Surface_Identification/">WSTG 5.4 — Attack Surface Identification</a>. ~10 minutes. Read the nmap example closely — it uses port 3000 unrecognised, exactly like your Juice Shop container.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/passiverecon">Passive Reconnaissance</a> <span class="tier tier-F">Free</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/nahamstore">NahamStore</a> <span class="tier tier-F">Free</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/subdomainenumeration">Subdomain Enumeration</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0003-webserver-metafiles.html">← 1.3 · Webserver metafiles</a>
+  <a href="0005-page-content-leaks.html">Next: 1.5 · Page content leaks →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

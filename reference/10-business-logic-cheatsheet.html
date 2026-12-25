@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 10 · Business Logic — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/10-business-logic/index.html">Ch 10 · Business Logic</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 10 · Business Logic · WSTG-BUSL-01 → 11</p>
+<h1>Business Logic — cheat sheet</h1>
+<p class="subtitle">All seven lessons on one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The logic-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>can I make the app do something it was coded to allow, but the business never meant to permit?</b> No scanner finds these — build abuse cases.</p>
+<pre><code><span class="c"># 1. Map the intended flow first — drive it through Burp, note every value the server consumes</span>
+curl -s http://localhost:3000/rest/captcha            <span class="c"># e.g. get a captcha answer to post without the UI</span>
+
+<span class="c"># 2. Data validation (14.1): replay with values the UI can't send — range/type/set</span>
+curl -s http://localhost:3000/api/Feedbacks --data '{"comment":"x","rating":0,"captchaId":1,"captcha":"6"}'
+
+<span class="c"># 3. Forge / integrity (14.2/3): add a field the UI never sends — forge identity, reset a one-time flag</span>
+curl -s http://localhost:3000/api/Feedbacks --data '{"comment":"x","rating":1,"UserId":3,"captchaId":1,"captcha":"6"}'
+
+<span class="c"># 4. Race / limits (14.4/5): fire the state-changing request in parallel (Burp: send group in parallel)</span>
+for i in $(seq 1 20); do curl -s "http://localhost:3000/rest/basket/1/coupon/PROMO" -H "Authorization: Bearer T" &amp; done; wait
+
+<span class="c"># 5. Workflow (14.6): force-browse a later step without the one before it</span>
+curl -s -i "https://LAB/cart/order-confirmation?order-confirmed=true" -b "session=C"
+
+<span class="c"># 6. Upload (14.8/9): bypass the type filter, land a web shell, prove RCE</span>
+curl -s -F "file=@shell.php" https://LAB/my-account/avatar -b "session=C"
+curl -s "https://LAB/files/avatars/shell.php?cmd=id"
+
+<span class="c"># 7. Payment (14.10): tamper quantity/price/currency; confirm the CHARGE, not the page</span>
+curl -s -i -X PUT "http://localhost:3000/api/BasketItems/1" -H "Authorization: Bearer T" --data '{"quantity":-50}'</code></pre>
+<p class="muted"><b>Golden discipline:</b> a 200, a confirmation page, an accepted file or an echoed field is <em>nothing</em> until you confirm the real effect — the server charged the tampered amount, the shell ran a command, the limit overran, the order completed unpaid.</p>
+
+<h2><span class="num">02</span>The seven lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/10-business-logic/0001-thinking-in-business-logic.html">10.1</a><br><span class="muted" style="font-weight:400;">BUSL-01 + intro</span></td>
+      <td>Thinking in business logic / data validation</td>
+      <td>Drive the intended flow; build abuse cases. Replay values the UI can't send: out of range/sign (<code>rating=0</code>, <code>-1</code>, huge), wrong type (string/array/<code>null</code>), out of allowed set, inconsistent field relationships, missing/extra params, hand-off markers (SSRF). <b>Confirm the value persisted/acted on.</b></td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/10-business-logic/0002-forged-requests-integrity-checks.html">10.2</a><br><span class="muted" style="font-weight:400;">BUSL-02/03</span></td>
+      <td>Forged requests &amp; integrity checks</td>
+      <td>GUI is a suggestion. Edit hidden/disabled/drop-down fields in a proxy; forge identity (<code>UserId</code>); reset one-time flags; pick an option that isn't yours; walk guessable IDs; toggle <code>debug</code>/hidden routes. <b>Non-editable only in the browser</b> — server must keep its own copy or sign it.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/10-business-logic/0003-timing-and-usage-limits.html">10.3</a><br><span class="muted" style="font-weight:400;">BUSL-04/05</span></td>
+      <td>Timing &amp; usage limits (race conditions)</td>
+      <td>Limits assume order; concurrency removes it. Test "N-times" sequentially (replay/back), then race the check-then-act with <b>Burp "send group in parallel"</b> (single-packet). Timing as an oracle (valid user slower) and a window (held seats, frozen quotes). Count the effect: negative balance, double-applied, overrun.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/10-business-logic/0004-circumventing-workflows.html">10.4</a><br><span class="muted" style="font-weight:400;">BUSL-06</span></td>
+      <td>Circumventing workflows</td>
+      <td>Workflow = state machine. <b>Skip</b> (force-browse a later step), <b>reorder</b>, <b>replay</b> a state identifier, <b>interrupt</b> after a side effect. Set <code>step</code>/<code>status</code> to a future value; parallel dependent calls; older API versions; AI-bot tool calls past approval gates. Confirm a real bad state, not a page.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/10-business-logic/0005-defenses-against-misuse.html">10.5</a><br><span class="muted" style="font-weight:400;">BUSL-07</span></td>
+      <td>Defenses against application misuse</td>
+      <td>Drawn from every other test. Run the misuse sequence (forced browse, <code>'</code> for an ID, method flip, extra/dup params, blatant payloads, impossible rate, geo/UA change, out-of-order flow) and watch for a response. <b>Localised ≠ app-wide.</b> No reaction = finding — with the <b>silent-response caveat</b>.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/10-business-logic/0006-file-upload-unexpected-malicious.html">10.6</a><br><span class="muted" style="font-weight:400;">BUSL-08/09</span></td>
+      <td>File upload: unexpected &amp; malicious files</td>
+      <td>Name/extension/<code>Content-Type</code> are hints, not proof. Climb the ladder (below). RCE needs file <b>in web root</b> + server <b>runs the type</b>. Content attacks on accepted types: EXIF payload, SVG XSS, polyglot, ZIP slip / symlink / bomb, CSV/Office/PDF, AI prompt-injection via extracted text.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/10-business-logic/0007-payments-denial-of-inventory.html">10.7</a><br><span class="muted" style="font-weight:400;">BUSL-10/11</span></td>
+      <td>Payments &amp; denial of inventory</td>
+      <td>Follow the money. Tamper qty (<code>-1</code>/<code>0.1</code>), price, total (<code>0.01</code>), currency; attack gateway hash/HMAC, webhook (replay), 3-D Secure (<code>transStatus</code> N→Y). Frozen-quote timing. Inventory: hold without paying, bypass limits across carts/paths, race allocations. Confirm the <b>charge</b>; mind PCI &amp; gateway scope.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every vuln</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every test, in every chapter</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Only logically valid actions accepted; rules enforced server-side, not inferred from the client.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Values the UI constrains but the server uses: qty/price/total/currency, hidden fields, <code>UserId</code>/<code>step</code>/<code>status</code>, limited functions, uploads, gateway &amp; auth fields, reservation steps.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Drive the intended flow in a proxy; replay one request with a value the UI can't produce (out of range, forged field, later step).</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Walk the ladder for that test: variation values · forged fields / hidden features · sequential then parallel limit abuse · skip/reorder/replay/interrupt · upload bypass ladder · price/currency/hash/3-DS tampering.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Prove the effect: value stored/acted on · action in another's name · limit overran · bad state reached · shell ran a command · tampered amount charged. Capture it.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Server recomputes/ignores the value · signed/HMAC-protected · atomic limit holds · confirmation page with no state change · accepted-but-inert upload · silent defences.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You ran the full ladder for the test and the server re-validated/recomputed/verified/enforced atomically at every entry point (UI, all API versions, AI tools).</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Fraud, free goods, RCE, stored XSS, cross-user actions, unpaid orders, forged refunds, lost inventory — real money and data with a legitimate account and no classic payload.</div></div>
+</div>
+
+<h2><span class="num">04</span>Quick reference <span class="muted" style="font-weight:400;font-size:.8em;">— patterns, upload ladder, race technique</span></h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>Logic abuse</b></td><td>negative/decimal value</td>
+        <td><b>Upload ladder</b></td><td>client JS → proxy past it</td></tr>
+    <tr><td></td><td>forge <code>UserId</code> / identity</td>
+        <td></td><td>Content-Type → forge <code>image/jpeg</code></td></tr>
+    <tr><td></td><td>reset one-time flag &amp; replay</td>
+        <td></td><td>extension → <code>.phtml</code>/<code>.php5</code>/<code>shell.jpg.php</code></td></tr>
+    <tr><td></td><td>skip/reorder workflow step</td>
+        <td></td><td>magic bytes → EXIF payload / polyglot</td></tr>
+    <tr><td></td><td>tamper price/total/currency</td>
+        <td></td><td>only permitted runs → <code>.htaccess</code>/<code>web.config</code>/<code>.user.ini</code></td></tr>
+    <tr><td><b>Race</b></td><td>group N copies of the state-changing request</td>
+        <td></td><td>archive → ZIP slip <code>../</code> / symlink / bomb</td></tr>
+    <tr><td></td><td>Burp → <b>send group in parallel</b> (single-packet)</td>
+        <td><b>RCE needs</b></td><td>file <b>in web root</b> + server <b>runs the type</b></td></tr>
+    <tr><td></td><td>confirm: overrun, not 1 success + N conflicts</td>
+        <td><b>Payment</b></td><td>confirm the <b>charge</b>; try <code>0.01</code> if 0 rejected</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td>Burp Repeater</td><td>tamper one request</td><td>edit hidden fields, prices, <code>step</code>, <code>transStatus</code>; resend</td></tr>
+    <tr><td>Burp (parallel)</td><td>race conditions</td><td>add requests to a group → <b>Send group in parallel</b> (single-packet)</td></tr>
+    <tr><td>Burp Intruder</td><td>automate a cycle</td><td>repeat a redeem/apply request; walk an ID range</td></tr>
+    <tr><td>curl / curl.exe</td><td>forge &amp; replay</td><td><code>--data</code> tampered JSON · <code>-F file=@shell.php</code> · <code>-b session=</code></td></tr>
+    <tr><td>for-loop + <code>&amp;</code></td><td>crude parallel burst</td><td><code>for i in $(seq 1 20); do curl … &amp; done; wait</code></td></tr>
+    <tr><td>exiftool</td><td>hide payload in metadata</td><td><code>exiftool -Comment='&lt;?php … ?&gt;' img.jpg</code></td></tr>
+    <tr><td>ZAP</td><td>proxy alternative</td><td>intercept, edit, replay; access-control add-on</td></tr>
+    <tr><td>Juice Shop / PortSwigger</td><td>safe practice targets</td><td>local Docker app + Web Security Academy labs</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>No scanner finds logic</b> — it has no model of the intended flow; you build abuse cases by hand (10.1).</li>
+  <li><b>The front end only suggests</b> — every client restriction is bypassable in a proxy; the server is the only gate (10.1, 10.2).</li>
+  <li><b>Non-editable is browser-only</b> — hidden fields, drop-downs and disabled controls are editable on the wire; the server needs its own copy or a signature (10.2).</li>
+  <li><b>Identity from the session, never the request</b> — a client-supplied <code>UserId</code> is a forgery waiting to happen (10.2).</li>
+  <li><b>Limits assume order</b> — race the check-then-act with parallel requests; one success + N conflicts means the limit held (10.3).</li>
+  <li><b>A workflow is a state machine</b> — skip, reorder, replay, interrupt; state must live server-side, not in a <code>step</code> parameter (10.4).</li>
+  <li><b>Localised ≠ app-wide</b> — a blocked character or a login lockout isn't misuse detection; report "no active defences observed" with the silent-response caveat (10.5).</li>
+  <li><b>Filename, extension, Content-Type are hints</b> — validate actual content against an allow-list; RCE needs the file in the web root <em>and</em> executed (10.6).</li>
+  <li><b>Even accepted files bite</b> — EXIF payloads, SVG XSS, polyglots, ZIP slip, symlinks, bombs, and AI prompt-injection via extracted text (10.6).</li>
+  <li><b>Confirm the charge, not the page</b> — recompute every amount server-side; fix currency; verify hashes, webhooks and 3-D Secure results server-side (10.7).</li>
+  <li><b>Holding a resource is an attack</b> — unverified or abandoned reservations that don't release, and raced allocations, deny inventory to real customers (10.7).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/10-business-logic/0007-payments-denial-of-inventory.html">← 10.7 · Payments &amp; denial of inventory</a>
+  <span class="muted">Chapter 10 complete · Next: Chapter 11 · Client-side</span>
+</div>
+
+</main>
+</body>
+</html>

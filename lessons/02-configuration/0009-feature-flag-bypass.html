@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.9 · WSTG-CONF-13 · Feature flag security bypass</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Lesson 2.9</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · Lesson 2.9 · WSTG-CONF-13</p>
+<h1>Feature flag security bypass</h1>
+<p class="subtitle">A switch meant to roll features in and out quietly becomes an access control — and switches are made to be flipped.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> find security-relevant feature flags, test client manipulation and back-end independence, and reason about kill-switch, rollback and fail-open gaps</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/13-Feature_Flag_Security_Bypass/">WSTG 6.13</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> feature flags now gate real security controls — MFA, fraud checks, rate limiting, admin features — through services like LaunchDarkly or home-grown config. When the flag is the only thing standing between a user and a feature, flipping it (or replaying a request from before a kill-switch fired) is a clean privilege-escalation finding most scanners never see.
+  <strong>Interviews:</strong> this is a modern topic that shows you keep current. "If a feature is hidden behind a disabled flag, is it safe?" is a trap — the right answer is "only if the back end enforces it independently," and you can explain the kill-switch stale-assertion pattern.
+  <strong>OSCP / engagements:</strong> the core instinct — the client can't be trusted to enforce anything — is the same one that drives every authorization test you'll do in Chapter 5.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.5, 2.3 &amp; 2.8)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.5 you read secrets and routes out of <code>main.js</code>. Why is the JS bundle the first place to look for feature flags too?</li>
+    <li>In 2.3 Juice Shop hid the admin UI but enforced on the API. How is that exactly the test a feature flag needs?</li>
+    <li>In 2.8 you replayed requests to probe a cache. How does "replay a request captured before a flag changed" exploit a kill-switch?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Flags are evaluated or cached client-side, so patterns like <code>featureFlags</code>, <code>isFeatureEnabled</code> and <code>killSwitch</code> live right in the bundle. 2. The real test is back-end independence: hiding a feature in the UI is fine only if the server re-checks authorization regardless of the client flag. 3. If a kill-switch disables a control but the back end still trusts an assertion that control used to set (<code>fraud_checked=true</code>), replaying an old request carrying that assertion skips the now-disabled check.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: a flag is configuration, not a control</h2>
+<p>Feature flags exist to turn functionality on and off without redeploying — progressive rollouts, canaries, kill-switches. The problem WSTG tackles is what happens when a flag starts gating <em>security</em>-relevant behaviour: authentication, MFA, authorization, fraud detection, rate limiting. Three failure shapes recur. First, <strong>client-trusted flags</strong>: the flag is evaluated or cached client-side, so flipping it in a proxy or local storage reveals functionality the server doesn't re-check. Second, <strong>stale assertions across transitions</strong>: a kill-switch disables a control, but the back end still trusts a parameter or session claim that control used to set — <code>fraud_checked=true</code>, <code>mfa_verified=true</code> — so a replayed or lingering request skips the now-off check. Third, <strong>unsafe defaults</strong>: when the flag service is unreachable, the app <em>fails open</em>, defaulting security flags to permissive. Plus two quieter issues — flag payloads that leak internal features and user segments, and stale flags that keep an unpatched code path reachable. The one instinct that unifies the whole test: a flag is configuration the client can see and influence, so security must be enforced on the back end <em>independently</em> of any flag state.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test feature-flag security bypass — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify feature flags and kill-switches that control security-relevant functionality; determine whether their state can be manipulated by an unauthorized client; verify back-end controls stay enforced independently of flag state across toggles, rollbacks and staged deploys (including stale assertions); evaluate fail-safe behaviour when the flag service is down; and find sensitive data or stale code paths exposed through flag configuration.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Client JS bundles (patterns like <code>featureFlags</code>, <code>isFeatureEnabled</code>, <code>killSwitch</code>, <code>securityFeature</code>); calls to a flag service or config endpoint (<code>app.launchdarkly.com</code>, <code>/api/config</code>, <code>/api/flags</code>); flags cached in a cookie or local storage; and the back-end endpoints the flags are supposed to gate.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Grep the bundle for flag patterns and capture the flag payload the client fetches. The fastest tell: a flag that gates a security-relevant feature (an admin panel, an MFA step) <em>and</em> is evaluated client-side — a prime candidate for manipulation.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Flip a client-side flag in a proxy/local storage and replay. Invoke the gated functionality directly with a low-privilege token while the flag is off (back-end independence). Replay a request captured before a kill-switch carrying a stale assertion (<code>fraud_checked=true</code>, <code>mfa_verified=true</code>). Compare responses across canary instances for inconsistent enforcement. Block the flag service and watch whether controls fail open or fail safe. Review flag payloads for leaked features/segments and stale flags for unpatched paths.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The bypass must actually <em>do</em> something: the manipulated flag exposes working functionality, or the back end honours a client-supplied flag or a stale assertion and performs the privileged action. A flag that merely changes the UI while the server still enforces is <em>not</em> a finding — demonstrate the privileged action end-to-end.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A flag that only hides a UI element while the server independently re-evaluates it (secure by design); a client flag the back end discards; and an informational flag payload that exposes nothing sensitive. The "hidden UI, enforced API" result — exactly the Juice Shop admin case from 2.3 — is the correct negative, not a bug.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Every security-relevant flag is enforced server-side independent of client state; kill-switches drop trust in any stale assertion they previously set; rollbacks restore security configuration together with code; the flag service fails safe (not open); flag payloads expose only what the current user needs; and no stale flag leaves an unpatched path reachable. Record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A client-trusted security flag is a straight privilege escalation or control bypass. A kill-switch that leaves a trusted stale assertion lets replayed requests skip fraud checks or MFA entirely. Fail-open behaviour silently disables security controls during a flag-service outage. And leaked flag configuration hands an attacker a map of unreleased features, internal segments and employee cohorts.</div></div>
+</div>
+
+<h2><span class="num">03</span>The failure patterns, side by side</h2>
+<table>
+  <thead><tr><th>Pattern</th><th>What goes wrong</th><th>How you test it</th></tr></thead>
+  <tbody>
+    <tr><td><b>Client-trusted flag</b></td><td>Flag evaluated/cached client-side gates a feature the server doesn't re-check</td><td>Flip it in a proxy or local storage; see if functionality appears or is honoured.</td></tr>
+    <tr><td><b>Kill-switch stale assertion</b></td><td>Control disabled, but the back end still trusts an assertion it used to set</td><td>Replay a pre-kill-switch request carrying <code>fraud_checked=true</code> / <code>mfa_verified=true</code>.</td></tr>
+    <tr><td><b>Rollback drift</b></td><td>Code rolled back but security config not restored with it</td><td>Observe/simulate a rollback; confirm the security setting returns with the code.</td></tr>
+    <tr><td><b>Partial rollout / canary</b></td><td>Instances run different flag states → inconsistent enforcement</td><td>Send repeated requests; compare responses across instances.</td></tr>
+    <tr><td><b>Fail-open service</b></td><td>Flag service unreachable → security flags default permissive</td><td>Block the service; check controls stay enforced or fall back securely.</td></tr>
+    <tr><td><b>Config disclosure / stale flag</b></td><td>Full flag payload leaks features/segments; stale flag exposes unpatched code</td><td>Review the payload; probe whether the stale-gated path is still reachable.</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's worked example is the one to remember: a fraud-prevention control is disabled for performance, but a back-end service keeps trusting the <code>fraud_checked=true</code> parameter that the now-disabled control used to set. An attacker simply replays a captured request with that parameter, and the back end treats an unchecked request as though it had passed the fraud check.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 240" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A kill-switch disables the fraud-check control, but the back end still trusts the fraud_checked=true assertion the control used to set, so an attacker replays an old request carrying that assertion and bypasses the check">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Kill-switch off, trust left behind</text>
+  <g>
+    <rect x="40" y="42" width="240" height="60" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="160" y="64" text-anchor="middle" font-weight="700">Before: fraud check ON</text>
+    <text x="160" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">control sets fraud_checked=true</text>
+    <text x="160" y="96" text-anchor="middle" fill="var(--muted)" font-size="11">back end trusts the flag</text>
+  </g>
+  <text x="300" y="76" text-anchor="middle" fill="var(--muted)" font-size="20">⇒</text>
+  <g>
+    <rect x="320" y="42" width="280" height="60" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="460" y="64" text-anchor="middle" font-weight="700">After kill-switch: check OFF</text>
+    <text x="460" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">nobody sets fraud_checked anymore…</text>
+    <text x="460" y="96" text-anchor="middle" fill="var(--muted)" font-size="11">…but the back end STILL trusts it</text>
+  </g>
+  <text x="320" y="126" text-anchor="middle" fill="var(--muted)">↓ attacker replays an old captured request ↓</text>
+  <rect x="100" y="140" width="440" height="42" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+  <text x="320" y="160" text-anchor="middle" font-weight="700">POST /checkout … fraud_checked=true  (stale assertion)</text>
+  <text x="320" y="176" text-anchor="middle" fill="var(--muted)" font-size="11">back end treats an unchecked request as fraud-cleared</text>
+  <text x="320" y="196" text-anchor="middle" fill="var(--muted)">↓</text>
+  <rect x="140" y="206" width="360" height="30" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="226" text-anchor="middle" font-weight="700">Fix: a kill-switch must drop trust in what the control set</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — find the flags, then test what actually enforces</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop up in Docker. <code>curl.exe</code> plus <code>Select-String</code> (PowerShell), and Burp if you want to flip values in flight. Juice Shop doesn't run a full flag service, so the kill-switch and fail-open scenarios need an app that gates security controls on flags (your client engagements will) — but the two <em>portable</em> skills work here: finding client-side flag/config state, and proving the back end enforces independently of it.</p></div>
+
+<ol class="steps">
+  <li><b>Hunt flag patterns in the bundle (ties to 1.5)</b>
+<pre><code>curl.exe -s http://localhost:3000/main.js | Select-String "featureFlag","isFeatureEnabled","killSwitch","securityFeature"</code></pre>
+<p class="explain">Flags are evaluated client-side, so the bundle is where they live. WSTG lists these exact patterns to grep for. Any hit tells you a feature is gated in the client — the start of deciding whether the server backs that gate up.</p></li>
+
+  <li><b>Capture the config/flag payload the client fetches</b>
+<pre><code>curl.exe -s http://localhost:3000/rest/admin/application-configuration</code></pre>
+<p class="explain">Watch what configuration the client pulls. WSTG warns about overly broad payloads — a config endpoint that returns the full set of flags (including ones unrelated to the current page, or internal/unreleased features) is itself an information-disclosure finding, separate from any bypass.</p></li>
+
+  <li><b>Try client-side flag manipulation</b>
+<pre><code>curl.exe -i -X PUT -H "Content-Type: application/json" --data "{\"flags\":{\"betaAdminPanel\":true}}" http://localhost:3000/api/user/settings</code></pre>
+<p class="explain">Send a modified flag value, mirroring WSTG's example. The question is beat 5: does the server <em>trust</em> this client-supplied flag (vulnerable), or re-evaluate independently and ignore it (secure)? Watch whether hidden functionality actually becomes reachable, not just whether the request is accepted.</p></li>
+
+  <li><b>Prove back-end independence directly</b>
+<pre><code>curl.exe -i http://localhost:3000/rest/admin/application-version -H "Authorization: Bearer &lt;low-priv-token&gt;"</code></pre>
+<p class="explain">The decisive test: invoke the gated functionality straight at the API with a low-privilege token, as if the flag were on. A proper app returns <code>401</code>/<code>403</code> — authorization is enforced regardless of any flag. If it returns the privileged data, the flag was only hiding the UI while the function stayed reachable — a real bypass.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If the server ignores the flipped flag and enforces authorization on the API independently, you write "feature flags reviewed; security enforced server-side" — the correct negative. A finding is where a flipped client flag grants functionality, the API honours a client-supplied flag, a stale assertion is still trusted after a kill-switch, or the config payload leaks internal flags. For the kill-switch/fail-open cases you'd note they need a flag-driven target to demonstrate fully.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/main.js | Select-String "featureFlag","isFeatureEnabled","killSwitch"'>
+    <p class="task-text"><b>1.</b> Grep the client bundle for common feature-flag patterns.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Fetches the bundle", "miss":"Use curl.exe to fetch main.js"},
+        {"re":"main\\.js", "ok":"Targets the JS bundle", "miss":"Fetch main.js"},
+        {"re":"featureFlag|isFeatureEnabled|killSwitch|flags|securityFeature", "ok":"Searches for flag patterns", "miss":"Grep for flag patterns like featureFlag / isFeatureEnabled / killSwitch"} ]
+    </script>
+    <p class="model-note">In Git Bash: <code>| grep -iE 'featureflag|isfeatureenabled|killswitch'</code>.</p>
+  </div>
+  <div class="task" data-model='curl.exe -i -X PUT -H "Content-Type: application/json" --data "{\"flags\":{\"betaAdminPanel\":true}}" http://localhost:3000/api/user/settings'>
+    <p class="task-text"><b>2.</b> Attempt client-side flag manipulation by sending a modified flag value to the server.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"flags|flag|featureEnabled", "ok":"Sends a flag field", "miss":"Include a flag field in the body"},
+        {"re":"true", "ok":"Enables the flag", "miss":"Set the flag value to true"} ]
+    </script>
+    <p class="model-note">The finding is whether the server <em>trusts</em> this value — flip it in Burp and watch for functionality appearing.</p>
+  </div>
+  <div class="task" data-model="curl.exe -i http://localhost:3000/rest/admin/application-version -H &quot;Authorization: Bearer LOWPRIV&quot;">
+    <p class="task-text"><b>3.</b> Test back-end independence: call the gated endpoint directly with a low-privilege token.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"Authorization|Bearer", "ok":"Sends an auth token", "miss":"Include the Authorization: Bearer header"},
+        {"re":"-i|-v|--include", "ok":"Shows the status", "miss":"Add -i so you can read 200 vs 401/403"} ]
+    </script>
+    <p class="model-note">A <code>401</code>/<code>403</code> is enforcement working; a <code>200</code> with privileged data is the bypass.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. A feature is hidden behind a flag that's currently disabled. Is the feature safe?</p>
+    <ol class="q-options">
+      <li>Yes — a disabled flag always removes the functionality completely</li>
+      <li>Yes — flags are server-side, so they can never be manipulated</li>
+      <li>Only if the back end enforces access to it independently of the flag</li>
+      <li>No — any feature behind a flag is automatically exploitable</li>
+    </ol>
+    <div class="q-explain">WSTG's core test: hiding functionality in the UI is only safe if there's an equivalent server-side restriction. If the underlying endpoint stays reachable, the flag only hid it — a bypass.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. What is the kill-switch "stale assertion" problem?</p>
+    <ol class="q-options">
+      <li>A disabled control, but the back end still trusts a value that control used to set</li>
+      <li>A flag that takes too long to propagate to the CDN</li>
+      <li>A cookie that expires before the user logs in</li>
+      <li>A TLS certificate that was revoked during a rollout</li>
+    </ol>
+    <div class="q-explain">WSTG: when a kill-switch disables enforcement but a trusted assertion like <code>fraud_checked=true</code> is left behind, replaying a request with that assertion makes the back end treat an unchecked request as cleared.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. The flag service becomes unreachable. What's the dangerous behaviour?</p>
+    <ol class="q-options">
+      <li>The app refuses all requests until the service returns</li>
+      <li>The app caches the last known flag state forever</li>
+      <li>The app logs the outage and keeps enforcing securely</li>
+      <li>The app fails open, defaulting security flags to permissive</li>
+    </ol>
+    <div class="q-explain">WSTG: failing open — defaulting security-relevant flags to an enabled/permissive state when the service is down — is the vulnerable behaviour. Controls should fail safe to a documented secure configuration.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. Why is a config endpoint that returns the full set of flags a finding in its own right?</p>
+    <ol class="q-options">
+      <li>Because returning JSON always constitutes a data breach</li>
+      <li>It can leak unreleased features, internal segments and employee cohorts</li>
+      <li>Because flags must only ever be delivered as a cookie</li>
+      <li>Because the browser cannot parse more than ten flags</li>
+    </ol>
+    <div class="q-explain">WSTG: overly broad flag payloads are a common information-disclosure source, revealing names of unreleased features, internal user segments, test cohorts and implementation details. Return only the flags the current user needs.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">5. Why do stale feature flags deserve attention even if the feature is "gone"?</p>
+    <ol class="q-options">
+      <li>They can keep an unused code path reachable that never got later security patches</li>
+      <li>They always double the application's memory usage</li>
+      <li>They force the app to run in debug mode permanently</li>
+      <li>They are required by the HTTP caching specification</li>
+    </ol>
+    <div class="q-explain">WSTG: stale flags gating now-unused code can still be reachable and may reference logic that missed subsequent patches — so you confirm whether the path is reachable and still enforced.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 2.3)</span> Juice Shop hides the admin UI but enforces on the API. How does that map here?</p>
+    <ol class="q-options">
+      <li>It proves feature flags are always insecure</li>
+      <li>It shows the server should never return any JSON config</li>
+      <li>It's the correct negative — UI hidden, authorization enforced independently</li>
+      <li>It means the admin API must be disabled entirely</li>
+    </ol>
+    <div class="q-explain">The admin-interface result from 2.3 is exactly the secure pattern for a flag: hiding the feature in the client is fine because the back end re-checks authorization regardless of the client flag — not a bug.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 1.5)</span> Why is the JavaScript bundle the natural first place to look for feature flags?</p>
+    <ol class="q-options">
+      <li>Because bundles are always served unminified and unencrypted</li>
+      <li>Flags are evaluated or cached client-side, so flag patterns sit in the bundle</li>
+      <li>Because the browser refuses to render a page without flags</li>
+      <li>Because the bundle stores the server's database password</li>
+    </ol>
+    <div class="q-explain">As with the routes and secrets you grepped in 1.5, client-evaluated flags live in the bundle — WSTG lists <code>featureFlags</code>, <code>isFeatureEnabled</code> and <code>killSwitch</code> as the patterns to search for there.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What's the security problem with feature flags?</p>
+  <p class="ivsay">"Feature flags are configuration meant to turn functionality on and off quickly. The problem starts when a flag gates something security-relevant — MFA, a fraud check, an admin feature. Now a switch the client can see and sometimes influence is standing in for an access control. If the back end trusts that flag, or trusts a value the flag's control used to set, flipping or replaying it bypasses the control. The root cause is treating a flag as an enforcement mechanism rather than as configuration that the server must still back up independently."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an application's feature flags for security bypass?</p>
+  <p class="ivsay">"I find them first — grep the JS bundle for patterns like <code>featureFlags</code> and <code>killSwitch</code>, and capture the flag payload the client fetches from the config or flag service. Then I test the shapes: flip a client-side flag in a proxy and replay; call the gated endpoint directly with a low-privilege token to check back-end independence; replay a request captured before a kill-switch carrying a stale assertion like <code>fraud_checked=true</code>; compare responses across canary instances; and block the flag service to see whether it fails open or safe. I also review the payload for leaked internal flags and check stale flags for still-reachable unpatched paths. Every candidate I confirm by performing the privileged action, not just by seeing a UI change."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You flipped a client flag and a hidden button appeared. Is that a finding?</p>
+  <p class="ivsay">"Not yet — a visible button proves the UI reacted, not that the server allows the action. The decisive step is to invoke the underlying functionality directly, as if the flag were on, with an account that shouldn't have it. If the back end re-evaluates the flag and the authorization independently and returns a <code>403</code>, that's the secure pattern — hiding UI is fine. It's a finding only if the server trusts the client flag or leaves the endpoint reachable, so the privileged action actually succeeds. I demonstrate that end-to-end before I write it up."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should feature flags be implemented so this can't happen?</p>
+  <p class="ivsay">"Enforce every security-relevant authorization check on the back end, independent of any client-supplied or client-visible flag. Make kill-switches remove trust in any parameter, token or session claim that was only valid because the control was active — don't leave a <code>fraud_checked</code> or <code>mfa_verified</code> assertion trusted after its control is off. Tie security configuration to the same version control and deploy pipeline as the code so a rollback restores both together. Make the flag service fail to a documented secure state, not open. Return only the flags the current user needs, and audit and remove stale flags along with the code they gate once a rollout completes."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client disabled a fraud check via a kill-switch for performance. What do you test and report?</p>
+  <p class="ivsay">"I'd capture a legitimate request made while the fraud check was active and note any assertion it set — something like <code>fraud_checked=true</code>. Then, with the kill-switch off, I'd replay a fresh, unchecked request carrying that same assertion and see whether the back end still treats it as fraud-cleared. If it does, that's a serious finding: the kill-switch disabled the enforcement but not the trust, so an attacker can skip fraud screening entirely by replaying the assertion. I'd report it with the captured and replayed requests as evidence, rate it by the fraud/financial impact, and recommend that the kill-switch invalidate the assertion so a disabled control can't be impersonated."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#misconfig">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–4 against your Juice Shop and paste what the bundle grep finds, the config payload, and the status code from the direct admin-API call — we'll confirm whether it's the secure "hidden UI, enforced API" pattern or a real bypass, and I'll walk you through how you'd set up a kill-switch stale-assertion test on a client app that uses flags for security.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/13-Feature_Flag_Security_Bypass/">WSTG 6.13 — Feature Flag Security Bypass</a>. ~12 minutes. The "Test Behavior During Flag Transitions and Rollbacks" and "Evaluate Fail-Safe Behavior" sections are the modern, rollout-aware parts worth reading twice; the CWE references (284 Improper Access Control, 863 Incorrect Authorization) place it firmly in the authorization family.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/owaspbrokenaccesscontrol">Broken Access Control</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Feature-flag bypass is fundamentally improper access control (CWE-284/863), so this room drills the underlying instinct — never trust the client to enforce. (No PortSwigger Academy lab maps specifically to feature flags.) TryHackMe rooms marked Free / Premium.</p>
+</div>
+
+<div class="next">
+  <a href="0008-path-confusion-cache-poisoning.html">← 2.8 · Path confusion &amp; web cache poisoning</a>
+  <span class="muted">Next: Chapter 3 · Identity Management</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 2 complete</span>
+  <p>That's all nine Configuration &amp; Deployment lessons. You can now review the platform an app runs on (2.1), hunt forgotten files (2.2) and admin panels (2.3), test HTTP methods (2.4) and security headers (2.5), check file and cloud permissions (2.6), find subdomain takeovers (2.7), poison caches and confuse paths (2.8), and bypass feature flags (2.9) — the misconfiguration category that fills real-world reports. Next is <strong>Chapter 3 · Identity Management</strong>: how accounts are created, assigned roles, and verified. Want a short interleaved review of Chapter 2 first?</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

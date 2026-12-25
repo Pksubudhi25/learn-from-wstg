@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10.3 · WSTG-BUSL-04/05 · Timing &amp; usage limits (race conditions)</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 10 · Business Logic</a>
+  <span>›</span><span>Lesson 10.3</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 10 · Business Logic · Lesson 10.3 · WSTG-BUSL-04 + 05</p>
+<h1>Timing &amp; usage limits (race conditions)</h1>
+<p class="subtitle">"Once per account" assumes requests arrive one at a time. Send them together and the limit forgets to count.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> find check-then-act windows, overrun "N-times" limits with concurrent requests, and read timing as a side channel</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/14-Business_Logic/04-Process_Timing/">WSTG 14.4</a> + <a href="https://wstg.owasp.org/latest/14-Business_Logic/05-Number_of_Times_a_Function_Can_Be_Used_Limits/">14.5</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> "use this once" is a business rule the server often enforces with a check that isn't atomic — redeem one gift card ten times, apply a single discount to every item, withdraw past your balance. Race conditions are increasingly expected on a VAPT scope, and a limit-overrun finding has clean, countable financial impact.
+  <strong>Interviews:</strong> "What's a race condition and how would you exploit one?" needs the TOCTOU story (check, then act, with a gap) and the tooling answer (Burp's parallel / single-packet send). Timing as an <em>oracle</em> (login username timing) is the discriminator.
+  <strong>OSCP / engagements:</strong> process-timing leaks and limit bypasses are the quiet half-point findings that round out a report and sometimes chain into something bigger.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (10.2 &amp; 3.2)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 10.2 you reset a one-time flag and replayed it. What assumption does "once per account" quietly make about <em>timing</em>?</li>
+    <li>From 3.2, how could the <em>time</em> a login takes leak whether a username is valid, even with a generic error message?</li>
+    <li>If an app checks your balance, then debits it as two separate steps, what could happen if two requests hit that gap at once?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. That requests arrive and complete one after another; concurrency breaks it. 2. A valid username triggers a password hash or email send, so the response is measurably slower — a timing oracle. 3. Both requests pass the balance check before either debit lands, so you spend the same money twice — a classic race.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: limits assume order; concurrency removes it</h2>
+<p>Two related tests here. <strong>Process timing</strong> (14.4) has two faces: timing as a <em>side channel</em> — the app leaks what it's doing in the background by how long it takes, so an invalid-username login that returns faster than a valid one betrays which accounts exist — and timing as a <em>window</em> — an attacker who holds a session open, freezes a request, or sends requests out of the expected order breaks a flow that assumed prompt, sequential completion. <strong>Number of times a function can be used</strong> (14.5) is the limit that rule protects: "apply one discount", "download three documents a month", "redeem a gift card once". The sharpest way to break both is a <strong>race condition</strong>: when the server <em>checks</em> a limit and then <em>acts</em> on it as two steps, firing many requests simultaneously lets them all pass the check before any of them updates the state — a <em>time-of-check to time-of-use</em> (TOCTOU) flaw that overruns the limit.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test process timing &amp; usage limits — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm that functions with a usage limit cannot be executed more than their allowed number of times, that time-dependent flows can't be gamed by holding or reordering requests, and that processing time doesn't leak background behaviour.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Anything "once" or "N times": coupon and gift-card redemption, a single discount, votes, free-trial activations, OTP or password-reset attempts, document downloads, and money movements (withdraw, transfer, convert). Also price-quote or seat-hold flows with a timeout, and login or reset endpoints whose response time might differ for valid versus invalid input.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Use the limited function once the normal way and capture the exact state-changing request in a proxy. Note what the limit is and what response marks success, so you can tell an overrun from a rejection.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Sequentially, re-invoke the function (navigate back, replay the request, reload and resubmit) to test the plain "N-times" limit. Then attack the gap concurrently: group many identical copies of the state-changing request and send them <em>in parallel</em> (Burp's single-packet or last-byte-sync attack) so they race the check. Separately, hold or reorder time-dependent requests, and measure response times across valid and invalid inputs for a timing oracle.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Count the effect: the balance went negative, the coupon applied more than once, more redemptions landed than the limit allows, or the valid username was consistently slower across repeated samples. Capture the grouped requests, the multiple success responses, and the resulting state for the report.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A limit enforced atomically (a database constraint or lock) that rejects every extra request; one success plus many <code>409</code>/error responses (the control held); timing differences caused by network jitter rather than server work; and operations that are <em>meant</em> to be repeatable, which should not be flagged.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You tested each limited function sequentially and with parallel requests near the limit, probed time-dependent flows by holding and reordering, and sampled timing on sensitive endpoints — and the limit held atomically, stale requests were rejected, and timing was flat. Then the controls are sound; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Overrunning a limit is direct financial loss — a gift card spent many times, one discount stacked, a balance drained below zero — and a timing oracle quietly hands an attacker a list of valid accounts to target.</div></div>
+</div>
+
+<h2><span class="num">03</span>How a check-then-act window becomes free money</h2>
+<p>The structure of a race is always the same three steps, and the bug is that another request slips into the gap:</p>
+<table>
+  <thead><tr><th>Step the server runs</th><th>What one request sees</th><th>What N parallel requests see</th></tr></thead>
+  <tbody>
+    <tr><td><b>1. Check</b> ("gift card unused?" / "balance ≥ amount?")</td><td>True</td><td>True — for <em>all</em> of them, because none has acted yet</td></tr>
+    <tr><td><b>2. Act</b> (apply credit / debit balance)</td><td>Runs once</td><td>Runs once per request — every one proceeds</td></tr>
+    <tr><td><b>3. Record</b> (mark used / save new balance)</td><td>State now consistent</td><td>Last write wins; the earlier effects already happened</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's examples sit either side of this: a ticket site that locks seats "pending payment" and an attacker who never checks out (holding a resource — a timing window); a slot machine that takes measurably longer just before a big payout (a timing side channel); and a login that answers faster for an invalid username (timing as an enumeration oracle). The fix for the race is to make check-and-act <em>atomic</em> — a lock, a unique constraint, or a single conditional update.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Two requests both pass the limit check before either updates the state, so both succeed">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">TOCTOU: both requests pass the check before either writes</text>
+
+  <line x1="60" y1="150" x2="600" y2="150" stroke="var(--rule)"/>
+  <text x="60" y="168" fill="var(--muted)" font-size="10">time →</text>
+
+  <!-- check gate -->
+  <rect x="210" y="60" width="120" height="180" rx="6" fill="var(--accent)" opacity="0.08" stroke="var(--accent)" stroke-dasharray="4 4"/>
+  <text x="270" y="78" text-anchor="middle" fill="var(--accent)" font-size="10" font-weight="700">the gap</text>
+  <text x="200" y="256" text-anchor="middle" fill="var(--muted)" font-size="10">check</text>
+  <text x="340" y="256" text-anchor="middle" fill="var(--muted)" font-size="10">write</text>
+  <line x1="210" y1="52" x2="210" y2="248" stroke="var(--accent)" stroke-width="1"/>
+  <line x1="330" y1="52" x2="330" y2="248" stroke="var(--accent)" stroke-width="1"/>
+
+  <!-- request A -->
+  <text x="40" y="112" fill="var(--ink)" font-weight="700" font-size="11">Req A</text>
+  <circle cx="210" cy="110" r="5" fill="var(--ok)"/>
+  <text x="210" y="100" text-anchor="middle" fill="var(--ok)" font-size="10">"unused ✓"</text>
+  <circle cx="360" cy="110" r="5" fill="var(--bad)"/>
+  <text x="400" y="114" fill="var(--muted)" font-size="10">applies credit</text>
+
+  <!-- request B -->
+  <text x="40" y="200" fill="var(--ink)" font-weight="700" font-size="11">Req B</text>
+  <circle cx="230" cy="198" r="5" fill="var(--ok)"/>
+  <text x="230" y="214" text-anchor="middle" fill="var(--ok)" font-size="10">"unused ✓"</text>
+  <circle cx="380" cy="198" r="5" fill="var(--bad)"/>
+  <text x="420" y="202" fill="var(--muted)" font-size="10">applies credit again</text>
+
+  <rect x="60" y="268" width="540" height="24" rx="5" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="330" y="284" text-anchor="middle" fill="var(--muted)" font-size="10.5">Both read "unused" inside the gap, so both act. Fix: make check-and-write atomic (lock / unique constraint / conditional update).</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — overrun a limit with parallel requests</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>The cleanest race lab is PortSwigger's <em>Limit overrun race conditions</em> (free Academy account), driven from <strong>Burp</strong>: capture the state-changing request, send it to Repeater, add it to a group, and choose <em>Send group in parallel</em> (the single-packet attack). For a local feel, Juice Shop in <code>wsl</code> (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>) lets you test the plain usage limit. The <code>curl</code> loop below is a crude parallel burst for intuition; Burp's single-packet attack is far more reliable because it removes network jitter.</p></div>
+
+<ol class="steps">
+  <li><b>Use the limited function once and capture it (beat 3)</b>
+<pre><code><span class="c"># redeem / apply once the normal way, and capture the exact request in Burp</span>
+curl -s -i http://localhost:3000/rest/basket/1/coupon/PROMO -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Drive the limited action once so you know the endpoint, the body, and the response that marks success. On the PortSwigger lab this is the "apply gift card / promo" request; here it's a stand-in. You need the exact request before you can race it.</p></li>
+
+  <li><b>Test the plain limit sequentially (14.5)</b>
+<pre><code><span class="c"># replay the same apply request a second time — should be rejected</span>
+curl -s -i http://localhost:3000/rest/basket/1/coupon/PROMO -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">First test the simple "N-times" rule: re-invoke the function (replay, or navigate back and resubmit). If a one-time coupon applies twice sequentially, you already have a 14.5 finding — no race needed.</p></li>
+
+  <li><b>Race the check — fire many copies at once</b>
+<pre><code><span class="c"># crude parallel burst: 20 identical requests racing the check-then-act gap</span>
+for i in $(seq 1 20); do curl -s -o /dev/null \
+  "http://localhost:3000/rest/basket/1/coupon/PROMO" -H "Authorization: Bearer &lt;token&gt;" &amp; done; wait</code></pre>
+<p class="explain">The <code>&amp;</code> backgrounds each request so all 20 are in flight together; <code>wait</code> blocks until they finish. They race the gap between "coupon unused?" and "mark used". In Burp, do this properly with <em>Send group in parallel</em> for a true single-packet attack.</p></li>
+
+  <li><b>Confirm the overrun (beat 5)</b>
+<pre><code><span class="c"># read the resulting state and count how many times the effect landed</span>
+curl -s "http://localhost:3000/rest/basket/1" -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Count the effect, don't assume it. If the discount applied several times, the balance went negative, or more redemptions landed than allowed, the limit wasn't atomic. One success and nineteen errors means the control held — a red herring, not a finding.</p></li>
+
+  <li><b>Probe timing as an oracle (14.4)</b>
+<pre><code><span class="c"># compare response time for a valid vs an invalid username on login/reset</span>
+curl -s -o /dev/null -w "%{time_total}\n" "http://localhost:3000/rest/user/reset-password" \
+  -H "Content-Type: application/json" --data '{"email":"admin@juice-sh.op"}'</code></pre>
+<p class="explain">Run it for a known-valid and a random-invalid value several times. A valid account that sends a reset email can be consistently slower — WSTG's process-timing oracle. Average multiple samples so you're reading server work, not network jitter.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If every extra request was rejected atomically, stale held requests were refused, and timing was flat across valid and invalid input, you'd write "limits and timing sound." Where the limit overran, document the grouped requests, the multiple success responses, and the negative or over-applied final state in the TCS template.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl -s -i "http://localhost:3000/rest/basket/1/coupon/PROMO" -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>1.</b> Apply a one-time coupon once, capturing headers so you can see the success response you'll race.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"coupon|basket", "ok":"Hits the limited function", "miss":"Target the coupon/basket endpoint"},
+        {"re":"-i|--include|Authorization", "ok":"Shows the response / sends auth", "miss":"Include -i or the auth header"} ]
+    </script>
+    <p class="model-note">Know the success marker before you race — it's how you'll count overruns.</p>
+  </div>
+  <div class="task" data-model='for i in $(seq 1 20); do curl -s "http://localhost:3000/rest/basket/1/coupon/PROMO" -H "Authorization: Bearer TOKEN" & done; wait'>
+    <p class="task-text"><b>2.</b> Fire 20 copies of the apply request in parallel to race the check-then-act window.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"for|seq|while|\\{1\\.\\.", "ok":"Loops the request", "miss":"Loop to send many copies"},
+        {"re":"&amp;|& ", "ok":"Backgrounds for concurrency", "miss":"Background each request with & to run them together"} ]
+    </script>
+    <p class="model-note">The <code>&amp;</code> is the whole point — without it the requests run one at a time and the limit holds. Burp's parallel send is the reliable version.</p>
+  </div>
+  <div class="task" data-model='curl -s -o /dev/null -w "%{time_total}" "http://localhost:3000/rest/user/reset-password" --data "{email:admin@juice-sh.op}"'>
+    <p class="task-text"><b>3.</b> Measure the total response time of a password-reset request to test for a timing oracle.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl"},
+        {"re":"time_total|-w|Measure-Command", "ok":"Measures the time", "miss":"Measure response time with -w %{time_total}"},
+        {"re":"reset|email", "ok":"Targets a sensitive endpoint", "miss":"Hit an endpoint that does background work (reset/email)"} ]
+    </script>
+    <p class="model-note">Average several samples for valid vs invalid input — you're reading server work, not jitter.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What is a TOCTOU race condition?</p>
+    <ol class="q-options">
+      <li>A flaw where the clock on the server runs faster than the client's</li>
+      <li>A gap between checking a condition and acting on it that another request slips into</li>
+      <li>A timeout that logs the user out before a slow request completes</li>
+      <li>An attack that only works when two users share one password</li>
+    </ol>
+    <div class="q-explain">Time-of-check to time-of-use: the server checks (balance ok, coupon unused) and then acts as separate steps, so parallel requests all pass the check before any updates the state.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. Why do parallel requests overrun a "use once" limit when sequential ones don't?</p>
+    <ol class="q-options">
+      <li>Parallel requests use a different TCP port that skips the check</li>
+      <li>The server processes POST faster than GET under load</li>
+      <li>Concurrency changes the response encoding the server uses</li>
+      <li>They all pass the check before any of them records the state change</li>
+    </ol>
+    <div class="q-explain">Sent together, every request reads "unused / in budget" in the gap before the first write lands, so each one proceeds — the limit never gets a chance to count.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Which Burp feature is designed to exploit a race condition reliably?</p>
+    <ol class="q-options">
+      <li>Sending a group of requests in parallel (single-packet attack)</li>
+      <li>Passively spidering the site map for new endpoints</li>
+      <li>Decoding a base64 token in the Decoder tab</li>
+      <li>Matching and replacing a header in proxy options</li>
+    </ol>
+    <div class="q-explain">Burp's "send group in parallel" / single-packet attack synchronises the requests to arrive together, removing network jitter so they genuinely race the check.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. You race a coupon and get one success plus nineteen <code>409</code> errors. What does that mean?</p>
+    <ol class="q-options">
+      <li>The race worked and the coupon applied twenty times</li>
+      <li>The server crashed and should be reported as a DoS</li>
+      <li>The limit was enforced atomically — a red herring, not a finding</li>
+      <li>The proxy dropped nineteen of the requests in transit</li>
+    </ol>
+    <div class="q-explain">One success and the rest rejected is the control holding (a lock or unique constraint). You'd note the attempt and move on — it's not a vulnerability.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. How can response <em>timing</em> leak which usernames are valid?</p>
+    <ol class="q-options">
+      <li>Valid usernames are always longer, so they take more bytes to send</li>
+      <li>A valid account triggers extra work (hashing or sending mail), making it slower</li>
+      <li>The server assigns valid users a faster CPU core</li>
+      <li>Invalid usernames are cached, so they never reach the server</li>
+    </ol>
+    <div class="q-explain">WSTG's process-timing oracle: a valid username causes background work an invalid one skips, so the measurable delay betrays which accounts exist even behind a generic message.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 10.2)</span> You reset a one-time flag and replayed it to re-use a discount. How is the race condition version different?</p>
+    <ol class="q-options">
+      <li>You don't tamper the flag — you send many requests before the server records any use</li>
+      <li>The race only works if the flag is stored in a cookie</li>
+      <li>The race requires you to change the HTTP method as well</li>
+      <li>There is no difference; they are the same technique</li>
+    </ol>
+    <div class="q-explain">Forging resets client-reported state; the race leaves the request untouched and exploits concurrency, so even a server-owned flag can be beaten if the check and write aren't atomic.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 3.2)</span> When reading a timing oracle, why do you average several samples?</p>
+    <ol class="q-options">
+      <li>Because the server bills you per request made</li>
+      <li>Because a single request never reaches the database</li>
+      <li>Because averaging changes the server's response time</li>
+      <li>Because network jitter can swamp the real difference in a single sample</li>
+    </ol>
+    <div class="q-explain">A one-off timing can be noise. Repeating and averaging across valid and invalid input separates genuine server-side work from random network variation.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a race condition, and why do usage limits so often have one?</p>
+  <p class="ivsay">"A race condition is a time-of-check to time-of-use gap: the server checks a condition — gift card unused, balance sufficient — and then acts on it as a separate step. Usage limits are built exactly this way, so if I send many identical requests together, they all pass the check before any of them records the use, and the limit is overrun. The root cause is that check-and-act isn't atomic."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a limited function for a race condition?</p>
+  <p class="ivsay">"I use the function once and capture the exact state-changing request, noting what success looks like. First I test the plain limit sequentially by replaying or navigating back. Then I attack the gap: in Burp I group many copies of the request and send them in parallel with the single-packet attack so they arrive together. I confirm by counting the effect — coupon applied twice, balance negative, more redemptions than allowed — and I separately sample response timing on sensitive endpoints for an oracle."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You fired twenty parallel requests. How do you know the limit is actually broken?</p>
+  <p class="ivsay">"By the resulting state, not the number of 200s. If several requests each applied the discount, or the balance went below zero, or more items were allocated than exist, the check-and-act wasn't atomic — that's the finding. If I see one success and the rest rejected with conflicts, the server held the limit with a lock or unique constraint, and it's a red herring. I also rule out operations that are meant to be repeatable before flagging anything."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is a limit-overrun race fixed, and why does the fix work?</p>
+  <p class="ivsay">"Make the check and the update one atomic operation: a single conditional UPDATE guarded by the limit, a unique constraint that rejects the second use, or a row lock held across check-and-act. For idempotent operations, use an idempotency key so retries can't double-apply. It works because there's no longer a gap for a second request to occupy — the database serialises the decision instead of the application racing itself. Rate limits alone don't fix it; they just slow it down."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A store lets each account apply one store-credit code. What do you do?</p>
+  <p class="ivsay">"I apply it once and capture the request, then replay it sequentially — if that stacks, I'm done. If not, I group twenty copies in Burp and send them in parallel, then read the basket total and the credit ledger. If the credit applied several times or drove the total below zero, that's a high-impact race with direct financial loss. I capture the grouped requests, the multiple successes and the final negative state, and recommend an atomic check-and-apply with a unique constraint on the code per account."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#logic">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Solve the PortSwigger limit-overrun lab with <em>Send group in parallel</em>, then paste the Logger view showing several success responses to one coupon — we'll talk through why a database lock or unique constraint is the real fix and a rate limit isn't.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/14-Business_Logic/04-Process_Timing/">WSTG 14.4 — Process Timing</a> and <a href="https://wstg.owasp.org/latest/14-Business_Logic/05-Number_of_Times_a_Function_Can_Be_Used_Limits/">14.5 — Number of Times a Function Can Be Used Limits</a>. ~8 minutes. Note 14.4 covers both timing <em>oracles</em> and timing <em>windows</em> (held seat reservations, delayed price quotes) — the latter overlaps with the payment flows in lesson 10.7.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/race-conditions/lab-race-conditions-limit-overrun">Limit overrun race conditions</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/race-conditions/lab-race-conditions-bypassing-rate-limits">Bypassing rate limits via race conditions</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/raceconditionsattacks">Race Conditions</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0002-forged-requests-integrity-checks.html">← 10.2 · Forged requests &amp; integrity checks</a>
+  <a href="0004-circumventing-workflows.html">Next: 10.4 · Circumventing workflows →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

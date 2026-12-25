@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.8 · WSTG-INPV-19 · Server-side request forgery</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.8</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.8 · WSTG-INPV-19</p>
+<h1>Server-side request forgery</h1>
+<p class="subtitle">You can't reach the internal network — but the server can, and it'll fetch the URL you give it.</p>
+<div class="meta">
+  <span><b>Time</b> ~50 min</span>
+  <span><b>You'll be able to</b> find URL-fetch sinks, confirm SSRF out-of-band, pivot to localhost and cloud metadata, and bypass allowlists</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/11-Injection/23-Server-Side_Request_Forgery/">WSTG-INPV-19 (latest 11.23)</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> SSRF is the cloud-era heavyweight — one URL field that the server fetches can reach the AWS metadata endpoint and hand you the instance's IAM credentials, or hit internal admin panels the firewall was supposed to protect. It turns the application server into your proxy into the private network.
+  <strong>Interviews:</strong> "What is SSRF and how would you escalate a blind one?" is almost a given now. Knowing the metadata endpoints, the OOB confirmation, and the allowlist bypasses is what marks you as current.
+  <strong>OSCP / engagements:</strong> SSRF pivots you past the perimeter to services you could never reach directly — the start of many internal compromises.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (7.5, 1.7 &amp; 1.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 7.5 you confirmed a blind bug with an out-of-band callback. How does that same trick confirm a blind SSRF?</li>
+    <li>From 1.7, why does "is this hosted in AWS/GCP/Azure?" change what SSRF can steal?</li>
+    <li>From 1.4, why is the server's view of the network bigger than yours?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Put a unique URL you control in the fetch field; a DNS/HTTP hit on it proves the server made the request even when you see no response. 2. Cloud instances expose a metadata service (<code>169.254.169.254</code>) that can return IAM credentials — SSRF to it is often instant cloud compromise. 3. The app server sits <em>inside</em> the perimeter, so it can reach <code>localhost</code> admin ports and internal-only services the firewall blocks for you.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: make the server request on your behalf</h2>
+<p>Server-side request forgery is when an application fetches a URL that you can influence, and you point it somewhere it was never meant to go. The app <em>intends</em> to fetch a user-supplied resource — an avatar image, a webhook target, a link preview, a document to import — but it doesn't restrict <em>where</em>, so you aim it at the server's own <code>localhost</code>, at internal-only services behind the firewall, or at the cloud <strong>metadata endpoint</strong> that dispenses credentials. The power comes from the <strong>trust boundary</strong>: requests originating from the application server are inside the network and often inside the authentication, so the server reaches places you never could. SSRF comes in two flavours that change your approach — <em>full-response</em> SSRF returns the fetched content to you, while <em>blind</em> SSRF returns nothing and must be confirmed out-of-band. And because defences are usually allowlists or localhost blocks, a big part of the skill is <strong>bypassing</strong> them with alternate IP encodings, redirects and DNS tricks.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it on any input that becomes a URL the server fetches.</p>
+<div class="method">
+  <div class="mhead">Test for server-side request forgery — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify functionality where the server makes an HTTP (or other-scheme) request to a location you can influence, and determine whether you can redirect it to internal, localhost, cloud-metadata, or arbitrary external resources it should not reach.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any feature that fetches a URL: "import from URL", avatar/image-by-link, webhooks, link previews, PDF/HTML-to-image renderers, document converters, URL health-checks, and XML/SVG parsers (which can fetch too). Inputs that are full URLs, hostnames, or even just a path appended to a base are candidates. The hosting from 1.7 tells you whether a metadata service is in reach.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Point the fetch at a unique URL you control (a Burp Collaborator subdomain or your own listener). A DNS lookup or HTTP request arriving there proves the server fetched your URL — the core SSRF confirmation, and the only one you get when the response isn't reflected back.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Pivot inward: <code>http://127.0.0.1/</code> and common internal ports, <code>http://localhost/admin</code>, internal hostnames, and the cloud metadata IP <code>http://169.254.169.254/latest/meta-data/</code> (AWS) or <code>metadata.google.internal</code> (GCP). If an allowlist or localhost block stops you, bypass with alternate encodings (decimal/octal/hex IP, IPv6 <code>[::1]</code>), a <code>@</code> or <code>#</code> in the authority, an open redirect on an allowed host, or DNS rebinding. Try other schemes — <code>file://</code>, <code>gopher://</code> — where the client allows them.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Return internal content you shouldn't see (an admin page body, a metadata response), retrieve cloud IAM credentials from the metadata path, or — for blind SSRF — show the out-of-band interaction from a unique marker only your payload produced. Capture the request, the URL you supplied, and the internal/metadata response.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>The app resolving the URL client-side (no server request at all — check your collaborator); a fetch that's genuinely restricted to a validated allowlist with no bypass; an error that looks like a block but is really the server reaching a dead internal host (which actually <em>confirms</em> SSRF); and your own browser prefetching the link. Require evidence the <em>server</em> made the request.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You've pointed the fetch at an external marker, localhost, internal ranges and the metadata IP, and tried encoding, redirect and rebinding bypasses — and either no server-side request is made at all, or it's strictly limited to a validated allowlist of external hosts with no reachable internal target. Then SSRF is not present or not exploitable; record what you tried.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Access to internal services and admin interfaces behind the firewall, theft of cloud IAM credentials via the metadata service (often leading to full cloud-account compromise), internal port scanning and pivoting, and data exfiltration. SSRF turns the app server into an attacker-controlled proxy into the trusted network.</div></div>
+</div>
+
+<h2><span class="num">03</span>Where to point it, and how to slip past the filter</h2>
+<p>Once you've confirmed the server fetches your URL, the value is in <em>where</em> you aim it next — and in beating the naive defences that try to stop you.</p>
+<table>
+  <thead><tr><th>Target / trick</th><th>Payload (as text)</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><b>Out-of-band confirm</b></td><td><code>http://&lt;unique&gt;.collab</code></td><td>proves the server made the request (blind)</td></tr>
+    <tr><td><b>Localhost / admin</b></td><td><code>http://127.0.0.1/admin</code></td><td>reach services bound to loopback</td></tr>
+    <tr><td><b>AWS metadata</b></td><td><code>http://169.254.169.254/latest/meta-data/iam/security-credentials/</code></td><td>steal instance IAM credentials</td></tr>
+    <tr><td><b>Alt IP encoding</b></td><td><code>http://2130706433/</code> · <code>http://0177.0.0.1/</code> · <code>http://[::1]/</code></td><td>bypass a <code>127.0.0.1</code> string blocklist</td></tr>
+    <tr><td><b>Authority confusion</b></td><td><code>http://allowed.com@127.0.0.1/</code> · <code>http://127.0.0.1#allowed.com</code></td><td>beat a weak allowlist check</td></tr>
+  </tbody>
+</table>
+<p class="muted">The AWS metadata path is the crown jewel: <code>…/iam/security-credentials/&lt;role&gt;</code> returns temporary AWS keys the server itself uses. (IMDSv2 requires a token header first, which a plain SSRF can't always send — note the version.) <code>2130706433</code> is the decimal form of <code>127.0.0.1</code>; <code>0177.0.0.1</code> is octal — both resolve to loopback while dodging a literal string match.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The attacker cannot reach the internal network, but supplies a URL that the application server fetches, reaching localhost, internal services, and the cloud metadata endpoint on the attacker's behalf">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The server fetches what you can't reach</text>
+
+  <g>
+    <rect x="24" y="110" width="120" height="56" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="84" y="134" text-anchor="middle" font-weight="700">Attacker</text>
+    <text x="84" y="152" text-anchor="middle" fill="var(--muted)" font-size="10">outside the perimeter</text>
+  </g>
+  <text x="160" y="132" text-anchor="middle" fill="var(--muted)" font-size="11">url=…</text>
+  <line x1="144" y1="138" x2="205" y2="138" stroke="var(--accent)" stroke-width="1.5"/>
+  <polygon points="205,138 198,134 198,142" fill="var(--accent)"/>
+
+  <g>
+    <rect x="210" y="104" width="130" height="68" rx="6" fill="var(--accent)" opacity="0.1" stroke="var(--accent)"/>
+    <text x="275" y="128" text-anchor="middle" font-weight="700">App server</text>
+    <text x="275" y="146" text-anchor="middle" fill="var(--muted)" font-size="10">fetches your URL</text>
+    <text x="275" y="160" text-anchor="middle" fill="var(--muted)" font-size="10">INSIDE the perimeter</text>
+  </g>
+
+  <!-- firewall line -->
+  <line x1="360" y1="40" x2="360" y2="266" stroke="var(--rule)" stroke-dasharray="5 4"/>
+  <text x="360" y="54" text-anchor="middle" fill="var(--muted)" font-size="10">firewall</text>
+
+  <!-- internal targets -->
+  <g>
+    <rect x="400" y="54" width="210" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="414" y="74" font-weight="700" font-size="11.5">localhost admin</text>
+    <text x="414" y="90" fill="var(--muted)" font-size="10">http://127.0.0.1/admin</text>
+  </g>
+  <g>
+    <rect x="400" y="110" width="210" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="414" y="130" font-weight="700" font-size="11.5">internal services</text>
+    <text x="414" y="146" fill="var(--muted)" font-size="10">databases, dashboards, APIs</text>
+  </g>
+  <g>
+    <rect x="400" y="166" width="210" height="52" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="414" y="186" font-weight="700" font-size="11.5" fill="var(--accent)">cloud metadata</text>
+    <text x="414" y="201" fill="var(--muted)" font-size="10">169.254.169.254 → IAM keys</text>
+    <text x="414" y="213" fill="var(--muted)" font-size="10">often full cloud compromise</text>
+  </g>
+
+  <line x1="340" y1="138" x2="398" y2="77" stroke="var(--muted)"/>
+  <line x1="340" y1="138" x2="398" y2="133" stroke="var(--muted)"/>
+  <line x1="340" y1="138" x2="398" y2="190" stroke="var(--accent)" stroke-width="1.5"/>
+
+  <rect x="24" y="238" width="586" height="40" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="317" y="263" text-anchor="middle" fill="var(--muted)" font-size="11">Blind SSRF? Point it at a unique host you control — a DNS/HTTP hit proves the server made the request</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — SSRF via Juice Shop's profile image URL</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Juice Shop on <code>localhost:3000</code> (Docker via <code>wsl</code> if needed). Log in, open your profile page, and find the <em>"Link image from URL"</em> field — the server fetches whatever URL you give it, a real SSRF sink. Drive it from the browser or replay the request with <code>curl.exe</code>. For the out-of-band step you need a listener you control (Burp Collaborator, or a quick <code>python3 -m http.server</code> reachable from the container).</p></div>
+
+<ol class="steps">
+  <li><b>Find the URL-fetch sink</b>
+<pre><code><span class="c"># the profile image-URL field; the server retrieves the image server-side</span>
+curl.exe -s "http://localhost:3000/profile/image/url" -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Cookie: token=&lt;token&gt;" --data "imageUrl=http://localhost:3000/assets/public/images/uploads/default.svg"</code></pre>
+<p class="explain">First confirm the feature fetches a URL rather than just storing a link. A normal image URL that comes back rendered on your profile tells you the <em>server</em> is doing the retrieval — the precondition for SSRF. Now you control the destination.</p></li>
+
+  <li><b>Confirm out-of-band (beat 3)</b>
+<pre><code><span class="c"># point it at a unique host you control; a hit there proves the server fetched it</span>
+curl.exe -s "http://localhost:3000/profile/image/url" -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Cookie: token=&lt;token&gt;" --data "imageUrl=http://ssrf-$RANDOM.oob.yourcollab.net/x"</code></pre>
+<p class="explain">This is the same out-of-band confirmation you used for blind command injection in 7.5: a DNS lookup or HTTP request landing on your unique subdomain proves the server reached out, even though the profile page shows only a broken image. Unique markers tie the hit to this exact request.</p></li>
+
+  <li><b>Pivot to the internal surface (beat 4)</b>
+<pre><code><span class="c"># aim at loopback / internal services the firewall hides from you</span>
+curl.exe -s "http://localhost:3000/profile/image/url" -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Cookie: token=&lt;token&gt;" --data "imageUrl=http://127.0.0.1:3000/rest/admin/application-configuration"</code></pre>
+<p class="explain">The app server sits inside the perimeter, so you can target <code>127.0.0.1</code> and internal-only endpoints. Any internal response you can observe (directly, or via timing/error differences for blind cases) demonstrates the pivot — the heart of SSRF impact.</p></li>
+
+  <li><b>Reach for cloud metadata (the crown jewel)</b>
+<pre><code><span class="c"># on a cloud host this path returns the instance's IAM credentials</span>
+curl.exe -s "http://localhost:3000/profile/image/url" -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Cookie: token=&lt;token&gt;" --data "imageUrl=http://169.254.169.254/latest/meta-data/iam/security-credentials/"</code></pre>
+<p class="explain">If the target ran in AWS, this link-local address would return the role name, and the path below it the temporary keys the instance uses — frequently full cloud-account compromise. Your local Docker won't have it, so note the hosting from 1.7: on a cloud engagement this is the first place SSRF goes. (IMDSv2 needs a token header, so flag the metadata version.)</p></li>
+
+  <li><b>Bypass an allowlist / localhost block (beat 4)</b>
+<pre><code><span class="c"># if "127.0.0.1"/"localhost" strings are blocked, use an alternate encoding</span>
+curl.exe -s "http://localhost:3000/profile/image/url" -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Cookie: token=&lt;token&gt;" --data "imageUrl=http://2130706433/rest/admin/application-configuration"</code></pre>
+<p class="explain"><code>2130706433</code> is the decimal form of <code>127.0.0.1</code> — it resolves to loopback but sidesteps a filter that only blocks the literal string. Octal (<code>0177.0.0.1</code>), IPv6 (<code>[::1]</code>), a <code>@</code> in the authority, and open-redirects on allowed hosts are the other go-to bypasses when a naive block is in the way.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">The server fetched your out-of-band URL and your internal targets, so you have an SSRF finding — document the sink, the URLs you reached, and any internal/metadata content, and on a cloud host escalate to the metadata credentials. Had the fetch been limited to a validated allowlist with every encoding, redirect and rebinding bypass failing, and no server-side request to any marker, you'd record SSRF as not exploitable with the bypasses you tried.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the SSRF payloads</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="http://ssrf-check.oob.example/ping">
+    <p class="task-text"><b>1.</b> Write the out-of-band URL you'd supply to confirm a blind SSRF.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"https?://|gopher://|file://", "ok":"Supplies a URL for the server to fetch", "miss":"Give a URL scheme the fetcher accepts"},
+        {"re":"[a-z0-9-]+\\.[a-z]+", "ok":"Points at a host you monitor", "miss":"Use a host you can watch for the callback"},
+        {"re":"oob|collab|ssrf|/[a-z]", "ok":"Includes a unique marker/path", "miss":"Add a unique marker so you can attribute the hit" } ]
+    </script>
+    <p class="model-note">A DNS or HTTP hit on this host proves the server made the request even when nothing is reflected.</p>
+  </div>
+  <div class="task" data-model="http://127.0.0.1:3000/rest/admin/application-configuration">
+    <p class="task-text"><b>2.</b> Write a payload that pivots the fetch to a loopback/internal admin endpoint.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"https?://", "ok":"Uses an HTTP URL", "miss":"Supply an http(s):// URL"},
+        {"re":"127\\.0\\.0\\.1|localhost|0\\.0\\.0\\.0|\\[::1\\]", "ok":"Targets loopback/internal", "miss":"Aim at 127.0.0.1 / localhost / an internal host"},
+        {"re":"/[a-z]", "ok":"Requests a specific internal path", "miss":"Point at an internal path like /admin"} ]
+    </script>
+    <p class="model-note">The server is inside the perimeter — loopback and internal-only services are reachable from it, not from you.</p>
+  </div>
+  <div class="task" data-model="http://169.254.169.254/latest/meta-data/iam/security-credentials/">
+    <p class="task-text"><b>3.</b> Write the SSRF payload that targets the AWS cloud metadata endpoint for IAM credentials.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"169\\.254\\.169\\.254|metadata\\.google|metadata", "ok":"Targets the metadata service", "miss":"Use the link-local metadata address 169.254.169.254"},
+        {"re":"meta-data|latest|computeMetadata|iam", "ok":"Uses the metadata path", "miss":"Walk the /latest/meta-data/ path"},
+        {"re":"credential|iam|security", "ok":"Reaches for credentials", "miss":"Target the IAM security-credentials path"} ]
+    </script>
+    <p class="model-note">On AWS this returns temporary keys; IMDSv2 needs a token header first, so note the metadata version.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What makes SSRF powerful?</p>
+    <ol class="q-options">
+      <li>It runs JavaScript in the victim's browser</li>
+      <li>It decrypts the server's TLS traffic</li>
+      <li>Requests originate from the server, inside the perimeter, so they reach things you can't</li>
+      <li>It brute-forces admin passwords faster</li>
+    </ol>
+    <div class="q-explain">The app server sits inside the trust boundary. By making it fetch your URL, you reach localhost, internal services, and the cloud metadata endpoint that the firewall hides from you.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. The fetch feature returns nothing to you. How do you confirm the SSRF?</p>
+    <ol class="q-options">
+      <li>Point it at a unique host you control and watch for the DNS/HTTP hit</li>
+      <li>Give up — blind SSRF can't be confirmed</li>
+      <li>Only test with <code>file://</code> URLs</li>
+      <li>Send the request 500 times and average the timing</li>
+    </ol>
+    <div class="q-explain">Out-of-band confirmation: a callback on your unique collaborator subdomain proves the server made the request, exactly as with blind command injection.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Why is <code>http://169.254.169.254/</code> the first place SSRF goes on a cloud host?</p>
+    <ol class="q-options">
+      <li>It's the default gateway for all cloud VMs</li>
+      <li>It returns the server's TLS private key</li>
+      <li>It's a public bug-bounty endpoint</li>
+      <li>It's the metadata service that can return the instance's IAM credentials</li>
+    </ol>
+    <div class="q-explain">The link-local metadata address exposes instance data including temporary IAM keys, so SSRF to it is often full cloud-account compromise.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. A filter blocks the string <code>127.0.0.1</code>. Which payload still reaches loopback?</p>
+    <ol class="q-options">
+      <li><code>http://example.com/127.0.0.1</code></li>
+      <li><code>http://2130706433/</code> (decimal) or <code>http://[::1]/</code></li>
+      <li><code>https://127.0.0.1/</code> with HTTPS</li>
+      <li>None — a string block is unbeatable</li>
+    </ol>
+    <div class="q-explain">Alternate IP encodings — decimal, octal, IPv6 — resolve to loopback while dodging a literal-string blocklist. Weak filters block the spelling, not the address.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">5. Your payload errors with "connection refused to 127.0.0.1:8500". Is that a dead end?</p>
+    <ol class="q-options">
+      <li>Yes — any error means SSRF is blocked</li>
+      <li>Yes — the server has crashed</li>
+      <li>No — the error shows the server <em>did</em> try to connect internally, confirming SSRF</li>
+      <li>No, but only if the port is 80</li>
+    </ol>
+    <div class="q-explain">A connection error from an <em>internal</em> address proves the server attempted the request on your behalf — that's confirmation, and it doubles as a port-scan oracle.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 7.5)</span> How does confirming blind SSRF reuse your command-injection technique?</p>
+    <ol class="q-options">
+      <li>Both use an out-of-band callback to a unique host to prove server-side action</li>
+      <li>Both rely on a SQL error message</li>
+      <li>Both need a stolen session cookie</li>
+      <li>Neither can be confirmed without source code</li>
+    </ol>
+    <div class="q-explain">When there's no visible response, you make the server reach a host you control; the DNS/HTTP hit is the proof, identical in spirit to blind command injection.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 1.7)</span> Why does knowing the app is hosted in AWS change your SSRF plan?</p>
+    <ol class="q-options">
+      <li>AWS apps can't have SSRF</li>
+      <li>It changes which HTTP version to use</li>
+      <li>It means you must test over HTTPS only</li>
+      <li>A metadata service at <code>169.254.169.254</code> is reachable and can return IAM credentials</li>
+    </ol>
+    <div class="q-explain">Architecture mapping from 1.7 tells you a metadata endpoint exists — the highest-value SSRF target on cloud hosts, and the reason to prioritise it.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is SSRF and why does it matter?</p>
+  <p class="ivsay">"It's when an app fetches a URL I can influence and I point it somewhere it shouldn't go — localhost, internal services, or the cloud metadata endpoint. It matters because the request comes from the server, which is inside the perimeter and often inside the trust, so I reach things the firewall blocks for me. On cloud hosts it commonly leads to stealing IAM credentials and full account compromise."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you find and exploit SSRF?</p>
+  <p class="ivsay">"I look for URL-fetch features — import-from-URL, avatars, webhooks, link previews, document renderers. I confirm with an out-of-band callback to a unique host I control, then pivot inward: <code>127.0.0.1</code> and internal ports, internal hostnames, and the metadata IP on cloud hosts. If there's an allowlist or localhost block I bypass it with decimal/octal/IPv6 encodings, a <code>@</code> in the authority, open redirects or DNS rebinding. I confirm with internal content, metadata credentials, or the OOB hit for blind cases."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The feature stores the link but you see no callback. SSRF or not?</p>
+  <p class="ivsay">"If nothing hits my collaborator, the server probably isn't fetching the URL at all — it may just store it and let <em>my</em> browser load it, which is client-side, not SSRF. I distinguish by watching my OOB listener: a hit from the server's IP, not mine, is the proof. And I treat an internal connection <em>error</em> as a positive — 'connection refused to 127.0.0.1:x' means the server tried, which both confirms SSRF and gives me a port-scan oracle."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is SSRF fixed properly?</p>
+  <p class="ivsay">"Validate the destination against a strict allowlist of permitted hosts and schemes, and resolve-then-pin the IP to block redirects and DNS rebinding — don't just string-match the URL, because encodings defeat that. Block access to link-local, loopback and internal ranges at the network layer, enforce IMDSv2 so a bare SSRF can't read metadata without a token, and run outbound fetches from an isolated egress proxy. Defence in depth, because any single check gets bypassed."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You have blind SSRF on an AWS app, but the metadata endpoint returns 401. What next?</p>
+  <p class="ivsay">"A 401 from metadata usually means IMDSv2 — it needs a <code>PUT</code> to get a token, then that token in a header, which a simple GET-based SSRF can't do. So I check whether the fetch lets me control the method and headers; if not, I pivot elsewhere — internal admin panels, service discovery, databases on loopback — using the OOB channel and timing to map what's reachable. I still report the SSRF and note that IMDSv2 is mitigating metadata theft specifically, which is useful remediation evidence."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–3 and paste the out-of-band hit plus any internal response you got from <code>127.0.0.1</code>. We'll talk through how you'd safely demonstrate metadata-credential theft on a real AWS engagement, and how to phrase "SSRF enabling access to internal services / cloud metadata" in the TCS template.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/11-Injection/23-Server-Side_Request_Forgery/">WSTG-INPV-19 — Testing for Server-Side Request Forgery</a> (latest numbering 11.23). ~12 minutes. The payload/bypass section maps onto the table above; pay attention to the blind-vs-full-response distinction and the cloud-metadata notes. <span class="muted">(The "latest" guide moved SSRF to section 23.)</span></p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/ssrf/lab-basic-ssrf-against-localhost">Basic SSRF against the local server</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/ssrf/lab-basic-ssrf-against-backend-system">Basic SSRF against another back-end system</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/ssrfhr">SSRF</a> <span class="tier tier-F">Free</span> &nbsp;·&nbsp; <a href="https://tryhackme.com/room/ssrfqi">Intro to SSRF</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0007-server-side-template-injection.html">← 7.7 · Server-side template injection</a>
+  <a href="0009-xml-injection-xxe.html">Next: 7.9 · XML injection and XXE →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

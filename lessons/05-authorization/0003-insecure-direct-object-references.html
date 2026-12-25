@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.3 · WSTG-ATHZ-04 · Insecure direct object references (IDOR)</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 5 · Authorization</a>
+  <span>›</span><span>Lesson 5.3</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 5 · Authorization · Lesson 5.3 · WSTG-ATHZ-04</p>
+<h1>Insecure direct object references (IDOR)</h1>
+<p class="subtitle">The app hands you an object by the id you typed — and forgets to ask whether that object is yours.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> find every place an id points straight at an object, change it to someone else's, and prove the missing ownership check</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/09-Authorization/04-Insecure_Direct_Object_References/">WSTG 9.4</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> IDOR is the single most reported access-control bug — an <code>?invoice=12345</code> or <code>/api/orders/8842</code> you can increment to read every customer's record is a mass-data-exposure finding, and scanners almost never catch it because they don't know whose object is whose.
+  <strong>Interviews:</strong> "what's an IDOR and how do you test for it?" comes up constantly. The two-account method and the "prove it's not yours" discipline are exactly what they're listening for.
+  <strong>OSCP / engagements:</strong> an IDOR on a password-reset or admin-record endpoint is a direct account takeover — object references are where a quiet increment becomes a full breach.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (5.2 &amp; 5.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 5.2 you read another user's basket by changing its id. That <em>is</em> an IDOR — so what does IDOR add to "horizontal bypass"?</li>
+    <li>In 5.1 a filename was the untrusted input. Here it's an object id — why do both need the <em>same</em> fix on the server?</li>
+    <li>Why does guessing object names waste time, and what's the faster way to be sure a reference belongs to someone else?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. IDOR names the <em>mechanism</em> — a user-supplied value used directly to fetch an object without an ownership check — while horizontal/vertical describe the <em>direction</em> of the crossing. Most horizontal IDORs are both. 2. Both are missing-authorization flaws: the server must verify the requested resource belongs to the caller, whether it's a file path or a record id. 3. Guessing is slow and unreliable; registering a second account gives you a <em>known</em> id you own, so you can prove access to an object that is definitely not the attacker's.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: an id is a reference, not a permission</h2>
+<p>An IDOR happens when an application exposes a direct handle to an internal object — a database row, a file, a page, a function — and builds access on the <em>value the user supplied</em> without checking they're allowed that object. Change <code>?invoice=12345</code> to <code>12346</code> and you read someone else's invoice; change <code>changepassword?user=you</code> to <code>?user=admin</code> and you reset their password. WSTG lists four shapes: the id retrieves a <strong>database record</strong>, performs an <strong>operation</strong> on an object, fetches a <strong>file-system resource</strong>, or selects <strong>application functionality</strong>. A fifth, modern shape is worth knowing: an <strong>AI assistant</strong> that calls back-end APIs with a shared service token — a natural-language prompt ("fetch the invoice for order #99999") can make it fetch another user's object without you ever touching a parameter. The through-line is always the same: the reference is treated as if holding it <em>were</em> the authorisation.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom for every object reference.</p>
+<div class="method">
+  <div class="mhead">Test insecure direct object references — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify every point where user input references an object directly, then assess whether the access-control measures around each reference actually stop you retrieving, modifying or acting on objects that belong to other users.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any value that names an object: numeric IDs (<code>?invoice=12345</code>, <code>/api/orders/8842</code>), usernames (<code>changepassword?user=someuser</code>), filenames (<code>showImage?img=img00011</code>), menu/feature selectors (<code>accessPage?menuitem=12</code>), and object keys in JSON bodies or AI tool calls. Sequential or guessable IDs scream IDOR; even GUIDs are worth testing if they leak elsewhere. The reference can be split across more than one parameter.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Register (at least) two users. As user A, capture a request that fetches one of A's own objects and note the id. Then obtain the id of an object you know belongs to user B — not something you're supposed to see — ready to substitute. Two accounts turn guesswork into a controlled test.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Substitute B's id into A's request and send it. Walk the four shapes: read B's record, run an operation on B's object (password change, delete), fetch B's file, reach a feature B has. Enumerate the id space (<code>ffuf</code> over a numeric range) to show scale. If IDs are GUIDs, hunt for where they leak — list endpoints, emails, referrers. Test every parameter that could carry the reference, including split ones.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The response must return <em>user B's actual data</em>, or the operation must take effect on B's object — verified from B's side where possible. An id that returns your own object, an empty record, or a <code>403</code> is not a finding. Capture A's request with B's id and the response carrying B's data.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>An id that's really an opaque, server-mapped key (you can't influence which object loads); an endpoint that returns only data you already own; a shared, deliberately public object (a product listing); and a <code>200</code> wrapping an "access denied" body. For AI tool calls, a prompt-level refusal is not proof of server-side authorization — check the back end.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>You enumerated every object-reference point, substituted a second user's id into each (and its split-parameter variants), and every attempt returned your own data or a server-side refusal with no access to the other user's object. Then object references are properly authorised; record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A single incrementable id can expose or alter every user's records — invoices, messages, orders, PII — at scale and with no exploit skill required. On an operation endpoint it becomes account takeover or data destruction. For the report: unauthorised access to or modification of other users' data, severity driven by the sensitivity and the count of objects reachable.</div></div>
+</div>
+
+<h2><span class="num">03</span>The four shapes of IDOR</h2>
+<table>
+  <thead><tr><th>Shape</th><th>Example reference</th><th>What changing the id does</th></tr></thead>
+  <tbody>
+    <tr><td><b>Database record</b></td><td><code>somepage?invoice=12345</code></td><td>Returns any invoice, regardless of owner</td></tr>
+    <tr><td><b>Operation on an object</b></td><td><code>changepassword?user=someuser</code></td><td>Runs the action against another user (takeover)</td></tr>
+    <tr><td><b>File-system resource</b></td><td><code>showImage?img=img00011</code></td><td>Retrieves another user's file (pairs with 5.1 traversal)</td></tr>
+    <tr><td><b>Application functionality</b></td><td><code>accessPage?menuitem=12</code></td><td>Reaches a feature your role shouldn't see</td></tr>
+    <tr><td><b>AI assistant / tool call</b></td><td>"retrieve order #99999 for me"</td><td>Assistant fetches another user's object via a service token</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's testing advice is blunt: use <em>at least two</em> users so you can target objects you know belong to the other — it saves guessing and makes the "not mine" proof clean.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Attacker changes an object id and the server returns another user's record because it never checks ownership">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The id changes — the ownership check never happens</text>
+
+  <g>
+    <rect x="30" y="52" width="170" height="54" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="115" y="74" text-anchor="middle" font-weight="700">Attacker (user A)</text>
+    <text x="115" y="92" text-anchor="middle" fill="var(--muted)" font-size="11">owns order 6032</text>
+  </g>
+
+  <text x="300" y="66" text-anchor="middle" fill="var(--muted)" font-size="11">GET /api/orders/6033</text>
+  <text x="300" y="82" text-anchor="middle" fill="var(--accent)" font-size="11">(id +1 → not A's)</text>
+  <path d="M202 90 L432 90" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#a2)"/>
+  <defs><marker id="a2" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6 z" fill="var(--accent)"/></marker></defs>
+
+  <g>
+    <rect x="435" y="52" width="175" height="54" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="522" y="74" text-anchor="middle" font-weight="700">Server</text>
+    <text x="522" y="92" text-anchor="middle" fill="var(--muted)" font-size="11">looks up id 6033…</text>
+  </g>
+
+  <!-- decision -->
+  <rect x="300" y="135" width="250" height="44" rx="6" fill="none" stroke="var(--rule)" stroke-dasharray="4 3"/>
+  <text x="425" y="153" text-anchor="middle" fill="var(--muted)" font-size="11">missing check:</text>
+  <text x="425" y="169" text-anchor="middle" font-weight="700">"does 6033 belong to A?" ✗ never asked</text>
+  <path d="M522 106 L480 133" fill="none" stroke="var(--rule)" stroke-width="1.2"/>
+
+  <g>
+    <rect x="300" y="205" width="250" height="54" rx="6" fill="var(--rule)" opacity="0.16" stroke="var(--rule)"/>
+    <text x="425" y="227" text-anchor="middle" font-weight="700">Order 6033 → user B's data</text>
+    <text x="425" y="245" text-anchor="middle" fill="var(--muted)" font-size="11">name, address, items — returned to A</text>
+  </g>
+  <path d="M425 179 L425 203" fill="none" stroke="var(--accent)" stroke-width="1.6" marker-end="url(#a2)"/>
+
+  <text x="115" y="235" fill="var(--muted)" font-size="11">fix: check ownership</text>
+  <text x="115" y="251" fill="var(--ink)" font-size="11" font-weight="700">owner(6033)==A ?</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — read another shopper's order on Juice Shop</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Open <code>wsl</code>, start Juice Shop (<code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code>). Register two users so you have a known "other" account; log in as the attacker and grab a bearer token. <code>curl.exe</code> sends the raw requests, <strong>Burp</strong> Repeater is handy for flicking the id, and <strong>ffuf</strong> enumerates an id range to show scale. This reproduces Juice Shop's <em>View Basket</em> and <em>order-tracking</em> IDOR challenges.</p></div>
+
+<ol class="steps">
+  <li><b>Map the object-reference points</b>
+<pre><code>curl.exe -s http://localhost:3000/rest/basket/6 -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Browse the app in Burp and note every request that carries an id: <code>/rest/basket/{id}</code>, <code>/rest/track-order/{id}</code>, <code>/api/Feedbacks</code>. This one fetches <em>your</em> basket — the baseline. The numeric, sequential id is the tell from beat 2: a direct reference you can change.</p></li>
+
+  <li><b>Substitute another user's id (database-record shape)</b>
+<pre><code>curl.exe -s http://localhost:3000/rest/basket/1 -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">Your basket was <code>6</code>; ask for <code>1</code> — a basket you know isn't yours. If it returns that account's items, the endpoint looked up the id without checking it belongs to you. That's the core IDOR, and it maps straight onto WSTG's "value of a parameter used directly to retrieve a database record."</p></li>
+
+  <li><b>Enumerate the id space to show scale</b>
+<pre><code>ffuf -w ids.txt -u "http://localhost:3000/rest/track-order/FUZZ" -H "Authorization: Bearer &lt;token&gt;" -mc 200 -ac</code></pre>
+<p class="explain">Order-tracking takes an order id too. Feed a range (<code>ids.txt</code> = 1..500) and <code>-ac</code> auto-calibrates to hide the uniform "not found" responses, so real orders stand out. One finding is a bug; harvesting hundreds of other users' orders is the <em>business impact</em> line in your report (beat 8).</p></li>
+
+  <li><b>Try the operation shape, not just the read</b>
+<pre><code>curl.exe -s -X PUT http://localhost:3000/rest/basket/1 -H "Authorization: Bearer &lt;token&gt;" -H "Content-Type: application/json" --data "{\"productId\":1,\"quantity\":1}"</code></pre>
+<p class="explain">Reading is bad; <em>writing</em> is worse. Attempt to modify an object that isn't yours — add an item to another user's basket, or on a real target hit a <code>changepassword?user=victim</code> style endpoint. An IDOR on an operation is account takeover or data tampering, a step up from disclosure.</p></li>
+
+  <li><b>Confirm it's real from the other side</b>
+<pre><code><span class="c"># log in as the victim and check the object actually changed / was exposed</span>
+curl.exe -s http://localhost:3000/rest/basket/1 -H "Authorization: Bearer &lt;victim-token&gt;"</code></pre>
+<p class="explain">Beat 5: prove the effect from user B's account — their basket really shows the item you added, or the data you read really is theirs. This rules out the red herrings (an opaque key, your own object, a <code>200</code> wrapping "denied"). Save both sides for the write-up.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You mapped the reference points, substituted a known-other id across the read and write shapes, and enumerated the id space for scale. Each that returned or altered another user's object is a finding. If instead every substitution had returned only your own data or a server-side <code>403</code>, you'd write "object references authorised." Testing every reference point — not just the first — is what earns that conclusion.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the request</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/rest/basket/6 -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>1.</b> Fetch your <em>own</em> basket to establish the baseline object reference and note the id.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"basket/\\d", "ok":"References a basket by id", "miss":"Request /rest/basket/<id>"},
+        {"re":"Authorization|Bearer", "ok":"Sends your token", "miss":"Add the Authorization: Bearer header"} ]
+    </script>
+    <p class="model-note">The numeric, sequential id is the IDOR tell — it's a direct handle you can change.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/rest/basket/1 -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>2.</b> Substitute a <em>different</em> user's basket id into the same authenticated request.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"basket/1\\b|basket/[0-9]", "ok":"Targets another basket id", "miss":"Change the id to one that isn't yours"},
+        {"re":"Authorization|Bearer", "ok":"Keeps your session", "miss":"Keep your own Authorization header"} ]
+    </script>
+    <p class="model-note">Use an id you know belongs to the other account — that makes the "not mine" proof clean.</p>
+  </div>
+  <div class="task" data-model='ffuf -w ids.txt -u "http://localhost:3000/rest/track-order/FUZZ" -H "Authorization: Bearer TOKEN" -mc 200 -ac'>
+    <p class="task-text"><b>3.</b> Enumerate the order-id space with ffuf to demonstrate how many objects are reachable.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"ffuf", "ok":"Uses ffuf", "miss":"Use ffuf"},
+        {"re":"FUZZ", "ok":"Marks the fuzz position", "miss":"Put FUZZ where the id goes"},
+        {"re":"track-order|basket|orders", "ok":"Targets an object endpoint", "miss":"Point it at an id-bearing endpoint"},
+        {"re":"-ac|-fs|-fw|-mc", "ok":"Filters the noise", "miss":"Add -ac (or -fs/-fw/-mc) so real hits stand out"} ]
+    </script>
+    <p class="model-note">Scale is the impact line: hundreds of reachable orders is far more than "an IDOR exists."</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What exactly defines an IDOR?</p>
+    <ol class="q-options">
+      <li>Any application that uses numeric database primary keys internally</li>
+      <li>A login form that accepts an email address as the username</li>
+      <li>User input used to reference an object directly, with no ownership check</li>
+      <li>A response that is larger than the request that produced it</li>
+    </ol>
+    <div class="q-explain">IDOR is a direct object reference the user controls, retrieved without verifying they're authorised for it. Numeric keys only matter because they make the reference easy to guess.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Why register two accounts before testing for IDOR?</p>
+    <ol class="q-options">
+      <li>So you can run twice as many requests in parallel</li>
+      <li>To get a known id that belongs to the <em>other</em> user, proving access isn't yours</li>
+      <li>Because one account is always rate-limited after a few requests</li>
+      <li>So the application assigns you a higher privilege level</li>
+    </ol>
+    <div class="q-explain">WSTG's own advice: two users let you target an object you know belongs to the other, instead of guessing — and make the "this isn't mine" evidence clean.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Which IDOR is worst, and why?</p>
+    <ol class="q-options">
+      <li>Reading a public product listing by its id</li>
+      <li>Fetching your own invoice by its id</li>
+      <li>Reading another user's read-only profile photo</li>
+      <li>Running <code>changepassword?user=victim</code> on another account</li>
+    </ol>
+    <div class="q-explain">An IDOR on an <em>operation</em> (the "perform an operation" shape) changes state — resetting a password is account takeover, a bigger impact than read-only disclosure.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. The id is a long random GUID, not a number. Is IDOR off the table?</p>
+    <ol class="q-options">
+      <li>No — if the GUID leaks anywhere, substituting it still bypasses the check</li>
+      <li>Yes — GUIDs are cryptographically impossible to misuse</li>
+      <li>Yes — only sequential integers can ever be an IDOR</li>
+      <li>No — but only if the GUID is shorter than 16 characters</li>
+    </ol>
+    <div class="q-explain">Unpredictable IDs raise the bar but don't fix the missing check. If a GUID shows up in a list endpoint, email or referrer, you can still use it to reach an object that isn't yours.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. You change an id and get a <code>200</code>. When is it actually a finding?</p>
+    <ol class="q-options">
+      <li>Always — a <code>200</code> means the object was returned</li>
+      <li>When the body is the other user's real data, confirmed from their side</li>
+      <li>When the response is slower than your baseline request</li>
+      <li>When the id you used was larger than your own</li>
+    </ol>
+    <div class="q-explain">A <code>200</code> can wrap an "access denied" body, your own object, or an empty record. The proof is the victim's actual data (or the operation taking effect), verified where possible from the other account.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">6. <span class="muted">(from 5.2)</span> How does IDOR relate to horizontal and vertical escalation?</p>
+    <ol class="q-options">
+      <li>IDOR is a completely separate vulnerability class with its own fix</li>
+      <li>IDOR only ever causes vertical escalation, never horizontal</li>
+      <li>Horizontal and vertical are client bugs; IDOR is a server bug</li>
+      <li>IDOR is the mechanism; horizontal/vertical describe the direction of the crossing</li>
+    </ol>
+    <div class="q-explain">Most IDORs are a horizontal crossing (peer's data) and some are vertical (a privileged object). IDOR names <em>how</em> — a controllable reference with no ownership check — and they share one fix: authorise the object, server-side.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 5.1)</span> WSTG notes IDOR "often pairs with" which earlier test?</p>
+    <ol class="q-options">
+      <li>Weak TLS configuration</li>
+      <li>Account enumeration at the login form</li>
+      <li>Directory traversal / path manipulation</li>
+      <li>Cross-site request forgery</li>
+    </ol>
+    <div class="q-explain">The file-resource shape of IDOR (<code>showImage?img=…</code>) often combines with traversal from 5.1 — a reference to a file you then climb out of the directory with. Same untrusted-input-to-resource flaw, two techniques stacked.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is an IDOR, and why does it happen?</p>
+  <p class="ivsay">"An insecure direct object reference is when an app uses a value the user controls — an id, a username, a filename — to fetch or act on an object, without checking that the user is authorised for that specific object. The root cause is treating the reference as if holding it were the permission: the app authenticated you, so it assumes any id you send is fair game. The fix is to authorise the object itself, not just the session."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for IDOR?</p>
+  <p class="ivsay">"I register two users so I have objects I know belong to each. As user A I capture requests carrying an id — numeric, username, filename, JSON key — then substitute an id I know is user B's and send it under A's session. I walk the shapes: read B's record, run an operation on B's object, fetch B's file, reach B's feature. I enumerate the id range with ffuf to show scale, and if IDs are GUIDs I look for where they leak. I confirm each hit by checking the data really is B's, ideally from B's account."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You changed an id and the record came back. How do you know it's a real IDOR, not a false positive?</p>
+  <p class="ivsay">"I check three things. One, the data is genuinely another user's, not my own object or a public resource — I verify against the second account. Two, the id is something I actually influence, not an opaque key the server maps internally. Three, the <code>200</code> isn't wrapping an 'access denied' body. For AI-assistant IDORs I'm extra careful: a prompt refusal isn't server-side enforcement, so I check whether the back-end API validated ownership or just trusted the service token."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How is IDOR fixed, and why does the fix work?</p>
+  <p class="ivsay">"On every object access, check ownership server-side: does this object belong to, or is it shared with, the authenticated user? That check — scoped to the session's identity, not the id in the request — is the fix. Unpredictable identifiers and indirect reference maps (a per-session handle that resolves to the real id server-side) raise the bar, but they're defence-in-depth, not the control. It works because the authorisation decision moves onto trusted state the attacker can't supply, so changing the id just fails."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">An order-details endpoint returns any order when you change the id. How do you report it?</p>
+  <p class="ivsay">"First I establish scale — enumerate the id range to show it's every order, not one, and note what PII each exposes. Then I check the operation shapes: can I also cancel or modify orders, which turns disclosure into tampering or fraud? I confirm with a second account, capture the request with another user's id and the response carrying their data, and rate it high or critical on the sensitivity and volume reachable. The recommendation is a server-side ownership check on the endpoint, applied to every id-bearing route — not just this one."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#idor">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2–3 against your Juice Shop and paste the other user's basket or the order-id enumeration output — we'll decide the severity from the sensitivity and the count of objects you could reach, and write the finding so the scale is front and centre, not just "an IDOR exists."</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/09-Authorization/04-Insecure_Direct_Object_References/">WSTG 9.4 — Insecure Direct Object References</a>. ~8 minutes. The four scenarios (record, operation, file, functionality) are the mental checklist for every id you see; the new "Object References Triggered Through AI Assistants and Tool Calls" section is the modern variant worth reading twice, since agent back ends increasingly use one service token for everyone.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/access-control/lab-insecure-direct-object-references">Insecure direct object references</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/idor">IDOR</a> <span class="tier tier-P">Premium</span> &nbsp;·&nbsp; <a href="https://tryhackme.com/room/corridor">Corridor</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The PortSwigger lab is the textbook file-reference IDOR; pair it with "User ID controlled by request parameter" for the record shape. The free <em>Corridor</em> room is a quick, satisfying IDOR puzzle; the Premium <em>IDOR</em> room is the fuller walkthrough.</p>
+</div>
+
+<div class="next">
+  <a href="0002-bypassing-authz-privilege-escalation.html">← 5.2 · Bypassing authorization &amp; privilege escalation</a>
+  <a href="0004-oauth-weaknesses.html">Next: 5.4 · OAuth weaknesses →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

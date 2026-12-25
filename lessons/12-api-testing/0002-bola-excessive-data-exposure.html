@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.2 · WSTG-APIT-02/03 · BOLA &amp; excessive data exposure</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 12 · API Testing</a>
+  <span>›</span><span>Lesson 12.2</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 12 · API Testing · Lesson 12.2 · WSTG-APIT-02 + WSTG-APIT-03</p>
+<h1>BOLA &amp; excessive data exposure</h1>
+<p class="subtitle">Change one ID and read someone else's data — the most common, most impactful API bug there is.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> test object-level authorization by swapping identifiers, and spot responses that leak fields the UI hides</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/16-API_Testing/02-Broken_Object_Level_Authorization/">WSTG 16.2</a> + <a href="https://wstg.owasp.org/latest/16-API_Testing/03-Excessive_Data_Exposure/">16.3</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> BOLA is <em>API1</em> — the single most common and most damaging API vulnerability. Swap an <code>id</code> in a request and you read another customer's invoice, order, or profile. It needs no exploit, scales to the whole dataset with a one-line loop, and a scanner walks straight past it because every request looks "valid." Excessive data exposure is its quieter twin: the API hands back password hashes, tokens and PII that the UI simply chooses not to display.
+  <strong>Interviews:</strong> "What's the difference between BOLA and BFLA?" and "how do you confirm a BOLA is real?" are near-certain. The two-account method and the "prove it's another user's object" discriminator are what they're listening for.
+  <strong>OSCP / engagements:</strong> reading other users' data, or escalating by grabbing an admin's object, is a direct path from low-priv access to full compromise.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (5.4 &amp; 12.1)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In the Authorization chapter you tested IDOR — insecure direct object references. How is BOLA related to IDOR?</li>
+    <li>In 12.1 you confirmed which URL segments were real parameters. Why is that confirmation the prerequisite for this test?</li>
+    <li>Why is a <code>200 OK</code> for another user's object a finding, but a <code>403</code> is not?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. BOLA is IDOR seen through the API lens — the same "swap the reference, reach another object" flaw, named API1 in the API Top 10. 2. You can only meaningfully tamper an identifier once you know the segment is an object reference the server looks up, not a static route. 3. A <code>200</code> returning someone else's data means the server skipped the ownership check; a <code>403</code>/<code>401</code> means it enforced it — the status is your first oracle.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: who owns the object, and who's asking?</h2>
+<p><a href="https://wstg.owasp.org/latest/16-API_Testing/02-Broken_Object_Level_Authorization/">Broken Object Level Authorization happens when an API doesn't check, on every request, that the caller is allowed to touch the specific object they named</a>. You change an identifier — a numeric ID, a UUID, an order number — and the API returns or modifies a resource that belongs to someone else. It's the API form of IDOR, and it's API1 because it's everywhere and it's devastating: unauthorized data access, impersonation, horizontal escalation (another user's resources) and vertical escalation (an admin's). <strong>Excessive data exposure</strong> (API3) is the related property-level problem: <a href="https://wstg.owasp.org/latest/16-API_Testing/03-Excessive_Data_Exposure/">the API serialises a whole back-end object and relies on the client to hide the sensitive fields</a> — so the raw JSON carries password hashes, SSNs, internal IDs and tokens that the UI never shows. One is "can I reach the wrong object?"; the other is "does the right object give me too much?" You test them together because the same request often reveals both.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test BOLA &amp; excessive data exposure — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm the API enforces object-level authorization on every request — so a caller can only access or modify objects they own — and that each response returns only the fields the caller needs, not a raw serialised model.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Any endpoint carrying an object reference: <code>/api/users/{id}</code>, <code>/api/orders/{id}</code>, a GUID in the path or body, a GraphQL <code>user(id:)</code>. Also list and bulk endpoints (<code>/api/users</code>), nested or embedded objects inside a response, verbose error bodies, and GraphQL fields that are queryable but never used by the UI.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Use two accounts. As account A, create and note an object (an order, a basket). As account B, request A's object by swapping the identifier. For exposure, open the page in a browser and <em>compare the fields the UI shows against the full JSON the API returns</em>.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Try every method on the object (<code>GET</code>, <code>POST</code>, <code>PUT</code>, <code>PATCH</code>, <code>DELETE</code>, and <code>QUERY</code> whose body may dodge <code>GET</code> checks); brute sequential or predictable IDs; hit bulk endpoints that may dump all rows; swap IDs in GraphQL queries; and for exposure, inspect nested objects, list endpoints that return the full object per row, error output, source maps, and GraphQL fields like <code>passwordHash</code> or <code>isAdmin</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>For BOLA, the response must actually contain or change <em>account A's</em> data while you are authenticated as B — a <code>200</code> with A's object, or A's record genuinely modified. For exposure, confirm the leaked field is sensitive <em>and</em> that the UI never displays it, proving client-side filtering rather than a legitimate field.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>An object you can read because it's yours or public by design; a <code>200</code> that returns an empty or already-filtered object (the server <em>did</em> authorize); a guessed UUID that turns out to be your own; a field that looks sensitive but is a public display value; and an endpoint that reflects your fixed input back without touching another record.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "enforced"</b>Every object endpoint enforces ownership for <em>every</em> method (others' objects return <code>401</code>/<code>403</code>), list and bulk endpoints scope to the caller, nested objects and errors leak nothing extra, and responses are filtered server-side to what the caller needs. Then object- and property-level authorization is sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>BOLA is a full data breach with a <code>for</code> loop and no exploit — mass extraction of every user's records, impersonation, and escalation to admin objects. Excessive exposure leaks credentials and PII straight out of the JSON, breaching privacy law and handing an attacker the material for the next attack.</div></div>
+</div>
+
+<h2><span class="num">03</span>BOLA vs excessive data exposure, side by side</h2>
+<table>
+  <thead><tr><th></th><th>BOLA (API1)</th><th>Excessive data exposure (API3)</th></tr></thead>
+  <tbody>
+    <tr><td><b>Question</b></td><td>Can I reach the <em>wrong object</em>?</td><td>Does the <em>right object</em> give me too much?</td></tr>
+    <tr><td><b>You change</b></td><td>The identifier (ID / GUID / order no.)</td><td>Nothing — you just read the full response</td></tr>
+    <tr><td><b>Tell</b></td><td><code>200</code> with another user's data</td><td>JSON fields the UI never renders</td></tr>
+    <tr><td><b>Confirm</b></td><td>It's genuinely <em>A's</em> object, as B</td><td>Field is sensitive &amp; hidden client-side</td></tr>
+    <tr><td><b>Fix</b></td><td>Ownership check per request</td><td>Server-side field filtering (DTOs)</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's indicator for BOLA is blunt: a properly secured API returns <code>403</code>/<code>401</code> for another user's object, so a <code>200 OK</code> for it <em>is</em> the vulnerability. Inconsistent enforcement — some endpoints check, others don't — is itself a finding.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Two users request order objects by ID; the server's ownership check is the gate — when it is missing, user B reads user A's order">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">BOLA — the missing ownership check</text>
+
+  <g>
+    <rect x="24" y="52" width="110" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="79" y="70" text-anchor="middle" font-weight="700">User B</text>
+    <text x="79" y="85" text-anchor="middle" fill="var(--muted)" font-size="11">logged in</text>
+  </g>
+  <text x="200" y="66" text-anchor="middle" fill="var(--muted)" font-size="11">GET /api/orders/<tspan fill="var(--accent)" font-weight="700">1042</tspan></text>
+  <text x="200" y="80" text-anchor="middle" fill="var(--muted)" font-size="10">(an order B does not own)</text>
+  <path d="M136 72 L 300 72" stroke="var(--muted)" stroke-width="1.2" marker-end="url(#ar)"/>
+
+  <g>
+    <rect x="304" y="48" width="150" height="48" rx="6" fill="var(--accent)" opacity="0.1" stroke="var(--accent)"/>
+    <text x="379" y="68" text-anchor="middle" font-weight="700">Ownership check?</text>
+    <text x="379" y="84" text-anchor="middle" fill="var(--muted)" font-size="11">order.owner == caller?</text>
+  </g>
+
+  <g>
+    <rect x="300" y="150" width="150" height="44" rx="6" fill="none" stroke="var(--ok)"/>
+    <text x="375" y="168" text-anchor="middle" font-weight="700" fill="var(--ok)">Present → 403</text>
+    <text x="375" y="184" text-anchor="middle" fill="var(--muted)" font-size="11">access denied, safe</text>
+  </g>
+  <path d="M360 96 L 345 150" stroke="var(--ok)" stroke-width="1.2" marker-end="url(#arok)"/>
+
+  <g>
+    <rect x="470" y="150" width="150" height="44" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="545" y="168" text-anchor="middle" font-weight="700" fill="var(--bad)">Missing → 200</text>
+    <text x="545" y="184" text-anchor="middle" fill="var(--muted)" font-size="11">returns A's order</text>
+  </g>
+  <path d="M400 96 L 520 150" stroke="var(--bad)" stroke-width="1.2" marker-end="url(#arbad)"/>
+
+  <g>
+    <rect x="470" y="226" width="150" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="545" y="246" text-anchor="middle" font-weight="700">Loop the ID</text>
+    <text x="545" y="262" text-anchor="middle" fill="var(--muted)" font-size="11">1..n → whole dataset</text>
+  </g>
+  <path d="M545 194 L 545 226" stroke="var(--bad)" stroke-width="1.2" marker-end="url(#arbad)"/>
+
+  <text x="79" y="150" text-anchor="middle" fill="var(--muted)" font-size="11">Excessive exposure (API3):</text>
+  <text x="79" y="166" text-anchor="middle" fill="var(--muted)" font-size="11">the 200 body also carries</text>
+  <text x="79" y="182" text-anchor="middle" fill="var(--muted)" font-size="11">fields the UI hides —</text>
+  <text x="79" y="198" text-anchor="middle" fill="var(--muted)" font-size="11">hash, token, PII.</text>
+
+  <defs>
+    <marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--muted)"/></marker>
+    <marker id="arok" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--ok)"/></marker>
+    <marker id="arbad" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--bad)"/></marker>
+  </defs>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — read another user's basket on Juice Shop</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>Juice Shop up in Docker. Register two accounts (yours and a victim). All steps use <code>curl.exe</code> in PowerShell; run the ID loop in WSL where <code>bash</code> and <code>jq</code> live. This reproduces Juice Shop's <em>View Basket</em> challenge: the basket API trusts the ID in the URL and skips the ownership check.</p></div>
+
+<ol class="steps">
+  <li><b>Log in and find your own basket ID</b>
+<pre><code><span class="c"># log in; the response carries a JWT and your bid (basket id)</span>
+curl.exe -s http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"you@test.local\",\"password\":\"Pentest123\"}"</code></pre>
+<p class="explain">Beat 3: establish your baseline. Note the <code>token</code> you get back and your basket ID (<code>bid</code>). Knowing your own object ID tells you the shape of the identifier you're about to tamper — here a small sequential integer, which is the easiest kind to enumerate.</p></li>
+
+  <li><b>Request a basket you don't own</b>
+<pre><code><span class="c"># swap your bid for a different one, 1..n — Authorization proves you're still you (B)</span>
+curl.exe -s http://localhost:3000/rest/basket/1 -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain">This is the BOLA probe (beat 4): same valid session, different object ID. If the response is a <code>200</code> containing another user's products, the server never checked who owns basket&nbsp;<code>1</code> — API1, confirmed. A secure API answers <code>401</code>/<code>403</code>.</p></li>
+
+  <li><b>Compare the UI against the raw JSON (excessive exposure)</b>
+<pre><code><span class="c"># jq 'keys' lists every top-level field the API returns for a user object</span>
+curl.exe -s http://localhost:3000/api/Users/1 -H "Authorization: Bearer &lt;token&gt;" | jq "keys"</code></pre>
+<p class="explain">Beat 3 for API3: the profile page shows a name and email, but the raw object may carry <code>password</code>, <code>totpSecret</code>, <code>role</code> and other fields the UI filters out. Listing the keys is the fastest way to spot a serialised back-end model being handed to the client.</p></li>
+
+  <li><b>Test the write side with a different method</b>
+<pre><code><span class="c"># -X PUT: can B overwrite A's object? body sets a field; watch for a 200 that sticks</span>
+curl.exe -s -X PUT http://localhost:3000/api/Users/1 -H "Authorization: Bearer &lt;token&gt;" -H "Content-Type: application/json" --data "{\"email\":\"pwned@test.local\"}"</code></pre>
+<p class="explain">BOLA isn't read-only. Beat 4 says test every method: a <code>PUT</code>/<code>PATCH</code>/<code>DELETE</code> on another user's object that succeeds is a far worse finding than a read, because you're altering their data. Confirm by fetching the object again and checking the change stuck.</p></li>
+
+  <li><b>Scale it — prove the blast radius</b>
+<pre><code><span class="c"># loop the basket id 1..10 and print each status+size (run in WSL)</span>
+for i in $(seq 1 10); do curl -s -o /dev/null -w "basket/$i -> %{http_code} %{size_download}b\n" \
+  -H "Authorization: Bearer $TOKEN" http://localhost:3000/rest/basket/$i; done</code></pre>
+<p class="explain">Beat 8 made concrete: one loop turns a single BOLA into the whole dataset. A row of <code>200</code>s with non-trivial sizes is your evidence that every basket is readable — this is the screenshot that makes it "critical" in the TCS report.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If baskets 2..n returned other users' data, you have a confirmed BOLA; if the user object leaked <code>password</code>/<code>role</code>, you also have excessive data exposure. Capture the request, the response showing another user's object, and the ID loop. If instead every non-owned ID returned <code>401</code>/<code>403</code> and the JSON was filtered, write "object- and property-level authorization enforced" and move on.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/rest/basket/1 -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>1.</b> Probe for BOLA: request a basket you don't own, authenticated as yourself.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"basket/\\d+|/rest/basket", "ok":"Targets a basket by ID", "miss":"Hit /rest/basket/{id} with an ID you don't own"},
+        {"re":"Authorization|Bearer", "ok":"Sends your session token", "miss":"Add the Authorization: Bearer header"} ]
+    </script>
+    <p class="model-note">Same valid session, a different object ID — that's the whole BOLA probe. A <code>200</code> with another user's data is the finding.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/api/Users/1 -H "Authorization: Bearer TOKEN" | jq "keys"'>
+    <p class="task-text"><b>2.</b> Inspect a user object for excessive data exposure by listing every field it returns.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Fetches the object", "miss":"Use curl.exe"},
+        {"re":"Users|/api/", "ok":"Targets a user object", "miss":"Request an object like /api/Users/{id}"},
+        {"re":"jq|keys|Select-String", "ok":"Lists the fields", "miss":"Pipe into jq keys (or grep) to see the fields"} ]
+    </script>
+    <p class="model-note">Fields in the JSON that the profile page never shows — <code>password</code>, <code>totpSecret</code>, <code>role</code> — are the exposure.</p>
+  </div>
+  <div class="task" data-model='curl.exe -s -X PUT http://localhost:3000/api/Users/1 -H "Authorization: Bearer TOKEN" -H "Content-Type: application/json" --data "{email:pwned@test.local}"'>
+    <p class="task-text"><b>3.</b> Test write-side BOLA: attempt to modify another user's object with a non-GET method.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-X\\s*(PUT|PATCH|DELETE)|PUT|PATCH|DELETE", "ok":"Uses a write method", "miss":"Use PUT/PATCH/DELETE to test the write side"},
+        {"re":"Users/\\d+|/api/", "ok":"Targets another user's object", "miss":"Target an object you don't own"},
+        {"re":"Authorization|Bearer", "ok":"Sends your session token", "miss":"Add the Authorization header"} ]
+    </script>
+    <p class="model-note">A write that sticks is worse than a read — confirm by re-fetching the object and checking the change persisted.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What exactly does Broken Object Level Authorization mean?</p>
+    <ol class="q-options">
+      <li>The API accepts weak passwords on its login endpoint</li>
+      <li>The API fails to check, per request, that the caller may access the specific object they named</li>
+      <li>The API returns responses more slowly than its SLA allows</li>
+      <li>The API uses sequential integers instead of UUIDs for IDs</li>
+    </ol>
+    <div class="q-explain">BOLA is a missing per-object ownership check. Sequential IDs make it easier to exploit, but the bug is the absent authorization, not the ID format.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. You change the ID in <code>GET /api/orders/{id}</code> and receive a <code>200</code> with another customer's order. What have you found?</p>
+    <ol class="q-options">
+      <li>Nothing — a <code>200</code> is always expected</li>
+      <li>A rate-limiting weakness</li>
+      <li>A TLS misconfiguration</li>
+      <li>A confirmed BOLA — the server skipped the ownership check</li>
+    </ol>
+    <div class="q-explain">WSTG is explicit: a secure API returns <code>403</code>/<code>401</code> for another user's object, so a <code>200</code> with their data is the vulnerability itself.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. What distinguishes excessive data exposure from BOLA?</p>
+    <ol class="q-options">
+      <li>Exposure is the right object returning too many fields; BOLA is reaching the wrong object</li>
+      <li>Exposure only affects GraphQL; BOLA only affects REST</li>
+      <li>Exposure requires admin rights; BOLA never does</li>
+      <li>They are two names for exactly the same test</li>
+    </ol>
+    <div class="q-explain">Exposure (API3) is a property-level problem — the server serialises a whole model and lets the client filter. BOLA (API1) is an object-level problem — you reach a resource you don't own.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. Why must you confirm a suspected BOLA with two accounts rather than one?</p>
+    <ol class="q-options">
+      <li>Because one account cannot log in twice</li>
+      <li>Because the API bills per account</li>
+      <li>To prove the data returned genuinely belongs to a <em>different</em> user, not to you</li>
+      <li>Because UUIDs need two seeds to generate</li>
+    </ol>
+    <div class="q-explain">Reading an object could just mean it's yours. Creating it as A and reading it as B proves the request crossed an ownership boundary — the difference between a finding and a false positive.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. A list endpoint <code>GET /api/users</code> returns the full user object for every row. Why does that amplify the risk?</p>
+    <ol class="q-options">
+      <li>Because list endpoints are always slower</li>
+      <li>Because one request leaks every field for every user at once</li>
+      <li>Because lists cannot be paginated</li>
+      <li>Because the response is always cached publicly</li>
+    </ol>
+    <div class="q-explain">List and bulk endpoints repeat the same rich object per row, so excessive exposure there dumps sensitive fields for the whole table in a single call — a mass leak rather than a single record.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 5.4)</span> Your IDOR testing from the Authorization chapter and BOLA here are the same core flaw. What's the one difference in framing?</p>
+    <ol class="q-options">
+      <li>BOLA is IDOR named and scoped for APIs — object references in API requests, API1 in the API Top 10</li>
+      <li>BOLA only applies to file paths, never to database records</li>
+      <li>IDOR is a client-side bug and BOLA is a network bug</li>
+      <li>There is no relationship between the two</li>
+    </ol>
+    <div class="q-explain">WSTG lists IDOR as a direct reference for BOLA. Same "tamper the reference, reach another object" root cause — the API Top 10 just gives it the name API1.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 12.1)</span> In recon you confirmed <code>/api/Products/{id}</code> was application-routed. Why was that step a prerequisite for this lesson?</p>
+    <ol class="q-options">
+      <li>Because routing confirms the TLS certificate is valid</li>
+      <li>Because only static routes can be attacked</li>
+      <li>Because you can only meaningfully tamper an identifier the server actually looks up as an object</li>
+      <li>Because the recon step disables rate limiting</li>
+    </ol>
+    <div class="q-explain">If a segment is a fixed path rather than an object reference, swapping it just gives routing 404s. Confirming it's a parameter the server resolves to a record is what makes the BOLA test worth running.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is BOLA, and why is it ranked API1?</p>
+  <p class="ivsay">"BOLA is Broken Object Level Authorization — the API doesn't verify, on each request, that the caller owns the specific object they reference, so changing an ID reaches someone else's resource. It's the API version of IDOR. It's API1 because it's both the most common API flaw and one of the most damaging: no exploit needed, it scales to the whole dataset with a loop, and scanners miss it because every request looks syntactically valid. The impact ranges from reading other users' data to full account takeover."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an API for BOLA and excessive data exposure?</p>
+  <p class="ivsay">"For BOLA I use two accounts: as A I create an object and note its ID, then as B I request and try to modify it by swapping the identifier, across every HTTP method, and I check sequential and bulk endpoints and GraphQL id swaps. For exposure I compare what the UI renders against the full JSON the API returns — listing the keys with jq — and I inspect nested objects, list endpoints, error bodies and source maps for fields like password hashes or tokens the client just hides. I confirm BOLA by proving the data is genuinely another user's, and exposure by showing the sensitive field is never displayed."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You get a <code>200</code> when you request object 124. Is that automatically BOLA?</p>
+  <p class="ivsay">"Not yet. A <code>200</code> could mean the object is mine, it's public by design, or the server authorized and returned an empty or filtered result — all false positives. I confirm it's really another user's object: I create it as account A, read it as B, and check the response contains A's distinctive data, not mine and not an empty shell. For a write I re-fetch and confirm the change actually persisted on A's record. Only then is it BOLA; reaching the endpoint isn't enough."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are BOLA and excessive data exposure fixed, and why do the fixes work?</p>
+  <p class="ivsay">"BOLA: enforce an object-ownership check on every request — verify the authenticated principal is authorized for that specific object, using centralised access-control logic so no endpoint is missed, and prefer unpredictable UUIDs to slow enumeration as defence in depth. Exposure: never serialise raw models — map each response through a DTO or allowlist that returns only the fields that endpoint needs, apply field-level access control by role, and remove sensitive fields from GraphQL schemas entirely. Both work because they move the trust decision to the server: the client can't reach an object it doesn't own, and can't see a field the server didn't choose to send."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A banking API returns <code>GET /api/accounts/{id}/statements</code> with a numeric account ID. Walk me through it.</p>
+  <p class="ivsay">"High-value BOLA candidate. I'd use two test accounts the client provisioned, pull my own account's statements to learn the ID format, then request a neighbouring ID as the other user and see whether I get their statements back — a <code>200</code> with another account's transactions is critical. I'd check every method and the bulk/list variants, and whether a short ID loop returns a run of other accounts. I'd test strictly within the agreed scope and test accounts, never real customers, capture the request/response and the loop as evidence, and rate it critical with a recommendation to enforce per-object ownership checks and move to unpredictable identifiers."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#api">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–5 against your Juice Shop with two accounts and paste the basket you read that wasn't yours, plus the ID-loop output. We'll write it up as an API1 finding together, decide severity, and talk through how to phrase "mass data exposure" for the client.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/16-API_Testing/02-Broken_Object_Level_Authorization/">WSTG 16.2 — API Broken Object Level Authorization</a> and <a href="https://wstg.owasp.org/latest/16-API_Testing/03-Excessive_Data_Exposure/">16.3 — Excessive Data Exposure</a>. ~12 minutes. The 16.3 "Analyze Nested and Embedded Objects" and "Inspect AI and RAG API Responses" sections are the modern twists worth a careful read.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/access-control/lab-user-id-controlled-by-request-parameter">User ID controlled by request parameter</a> <span class="lvl lvl-A">Apprentice</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/api-testing/lab-exploiting-unused-api-endpoint">Finding and exploiting an unused API endpoint</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/owaspapisecuritytop105w">OWASP API Security Top 10 - 1</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The first PortSwigger lab is textbook BOLA (IDOR by request parameter); the second shows an unused endpoint leaking the object. The THM room (Premium — on your subscription) covers API1–API5 hands-on.</p>
+</div>
+
+<div class="next">
+  <a href="0001-api-overview-reconnaissance.html">← 12.1 · API overview &amp; reconnaissance</a>
+  <a href="0003-function-level-auth-api-authentication.html">Next: 12.3 · Function-level auth &amp; API authentication →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

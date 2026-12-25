@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.2 · WSTG-ATHN-03 · Bypassing the authentication schema</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Lesson 4.2</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · Lesson 4.2 · WSTG-ATHN-03</p>
+<h1>Bypassing the authentication schema</h1>
+<p class="subtitle">Sometimes you don't beat the login — you walk around it.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> get into a protected area without valid credentials, by forced browsing, tampering, SQL injection or a flawed comparison</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/08-Authentication/03-Bypassing_Authentication_Schema/">WSTG 8.3</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> an authentication bypass is almost always a critical. A page that's protected only by a redirect, a <code>?authenticated=yes</code> the server trusts, or a login query you can comment out with <code>admin'-- -</code> means the whole account model is theatre. This is the finding that reframes an engagement.
+  <strong>Interviews:</strong> "Name the ways you'd bypass a login without the password" is a classic opener, and they want the taxonomy — forced browsing, parameter tampering, session prediction, SQL injection, flawed comparisons — not just "I'd try SQLi."
+  <strong>OSCP:</strong> the SQL-injection login bypass (<code>' OR 1=1-- -</code>) is exam muscle memory, and forced browsing to an unprotected internal page is one of the most reliable footholds there is.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (4.1 &amp; 3.2)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 4.1 you brute-forced the login and tried default passwords. Today's lesson refuses to play that game — what's the shift in mindset?</li>
+    <li>In 3.2 you learned that the server reads inputs the UI never shows. How does that idea power a parameter-tampering bypass?</li>
+    <li>Why is "the page redirected me to the login" <em>not</em> the same as "the page is protected"?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. 4.1 attacks the credential; 8.3 attacks the <em>schema</em> — you stop trying to be the right user and instead find where the check is missing, trusting, or skippable. 2. A hidden <code>authenticated</code> flag, a cookie, or a form field is an input you can set; if the server believes it, you're in without a password. 3. A redirect is a client-side nudge — if the protected page still returns its content when you request it directly, the real check was never enforced server-side.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: test where authentication is <em>enforced</em>, not where it's shown</h2>
+<p>Authentication is <em>the process of verifying the digital identity of the sender of a communication</em> — the log-on. Testing the schema means understanding exactly how that verification works and then finding where it can be circumvented. The single test objective is blunt: <strong>ensure authentication is applied across all services that require it.</strong> Two families of bypass follow from that. The first is skipping the login entirely — <em>directly calling an internal page that is supposed to be accessed only after authentication</em> (forced browsing). The second is tricking the application into thinking you're already authenticated — by <em>modifying a URL parameter, manipulating the form, or counterfeiting a session</em>. Underneath both sits a design truth: a login page is a UI convenience; the security is whether the server independently checks identity on every protected request. Where it doesn't, the page is open; where it checks something forgeable, the check is fake.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every protected area.</p>
+<div class="method">
+  <div class="mhead">Bypass the authentication schema — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm that authentication is actually enforced, server-side, on every service and page that requires it — and find any route that reaches protected functionality without valid credentials.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Anywhere a decision is based on a value the client controls: a URL flag like <code>?authenticated=yes</code> or <code>?admin=1</code>, a form field, a cookie, or a session token whose value looks sequential or only partly random. Login forms that build a SQL query from input. Source code (if leaked) that compares secrets or hashes with <code>==</code>. Protected pages that merely <em>redirect</em> rather than refusing unauthenticated requests.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Request a known post-login page directly, unauthenticated, in a proxy (<em>forced browsing</em>). If a redirect fires, read the response body <em>before</em> the redirect — does the protected content come back anyway? That one probe tells you whether the check is real or cosmetic.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Tamper fixed-value parameters (<code>authenticated=no</code>→<code>yes</code>) in URL, form and cookie. Study session IDs for predictability — values that <em>increase linearly</em> or change only in part invite guessing or a narrowed brute force. Try SQL-injection login bypass (<code>admin'-- -</code>) where the query concatenates input. If source is available, hunt flawed comparisons: PHP loose <code>==</code> (a non-empty string equals <code>true</code>), <em>magic hashes</em> (<code>0e…</code> strings compared as zero), and the odd same-length-password bug from encoding wildcards.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Reach authenticated functionality and <em>use</em> it as the target identity — load the admin panel, read another user's data, perform a privileged action — then capture the exact request (tampered parameter, injected username, forged cookie) and the response that proves access. A redirect you dodged is nothing until the protected content is in your hands.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A page that redirects <em>and</em> returns an empty or login-only body is correctly protected. A parameter you changed that the server silently ignores is not a bypass. A session value that merely <em>looks</em> odd but resists prediction across many samples is fine. And a SQLi-looking error that never actually authenticates you is an injection finding, not an auth bypass — keep the claims separate.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Every protected page refuses unauthenticated direct requests server-side; no client-controlled flag changes the decision; session tokens are unpredictable; the login query is parameterised (no SQLi); and secret/hash comparisons are strict (<code>===</code> / <code>hash_equals()</code>). Then the authentication schema holds — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A schema bypass is unauthenticated access to protected functionality — typically a critical. Depending on where it lands it is full account takeover, admin compromise, or mass data exposure, and because it needs no valid credential it is trivially repeatable by any attacker who finds the same door.</div></div>
+</div>
+
+<h2><span class="num">03</span>The five doors around the login</h2>
+<table>
+  <thead><tr><th>Technique</th><th>What you do</th><th>Tell it worked</th></tr></thead>
+  <tbody>
+    <tr><td><b>Forced browsing</b></td><td>Request a post-login page directly, unauthenticated</td><td>Protected content returns despite no session</td></tr>
+    <tr><td><b>Parameter modification</b></td><td>Flip a trusted flag: <code>authenticated=no</code> → <code>yes</code>, in URL / form / cookie</td><td>Access granted with no valid credential</td></tr>
+    <tr><td><b>Session ID prediction</b></td><td>Collect tokens; spot linear or partial patterns, then guess one</td><td>A guessed token lands you in someone's session</td></tr>
+    <tr><td><b>SQL injection</b></td><td>Comment out the password check: <code>admin'-- -</code></td><td>Logged in as the first/named user, no password</td></tr>
+    <tr><td><b>Flawed comparison</b></td><td>PHP loose <code>==</code>, magic hashes (<code>0e…</code>), same-length password</td><td>A wrong-but-"equal" secret authenticates you</td></tr>
+  </tbody>
+</table>
+<p class="muted">The SQLi payload's detail matters: MySQL treats <code>--</code> as a comment <em>only when whitespace follows</em>, so it's <code>admin'-- -</code> (note the trailing space and dash), or <code>admin'#</code>. The loose-comparison bug is subtler — in PHP a non-empty string <code>== true</code>, so a <em>remember-me</em> cookie of <code>{"userid":2,"token":true}</code> logs you in as user 2 without knowing the token. Fix: <code>hash_equals()</code> or strict <code>===</code>.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 310" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A protected resource and the five ways an attacker reaches it without valid credentials">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">One protected resource, five ways around the check</text>
+
+  <!-- the front door -->
+  <g>
+    <rect x="248" y="40" width="144" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="320" y="58" text-anchor="middle" font-weight="700">Login (front door)</text>
+    <text x="320" y="73" text-anchor="middle" fill="var(--muted)" font-size="11">valid credentials</text>
+  </g>
+  <!-- the resource -->
+  <g>
+    <rect x="248" y="248" width="144" height="46" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="320" y="268" text-anchor="middle" font-weight="700">Protected area</text>
+    <text x="320" y="284" text-anchor="middle" fill="var(--muted)" font-size="11">admin panel · user data</text>
+  </g>
+  <text x="320" y="96" text-anchor="middle" fill="var(--muted)" font-size="11">↓ intended path</text>
+
+  <!-- five side doors -->
+  <g font-size="11">
+    <rect x="16" y="120" width="112" height="56" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="72" y="140" text-anchor="middle" font-weight="700" fill="var(--ink)">Forced browse</text>
+    <text x="72" y="156" text-anchor="middle" fill="var(--muted)">GET /admin</text>
+    <text x="72" y="169" text-anchor="middle" fill="var(--muted)">direct</text>
+  </g>
+  <g font-size="11">
+    <rect x="138" y="120" width="112" height="56" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="194" y="140" text-anchor="middle" font-weight="700" fill="var(--ink)">Param tamper</text>
+    <text x="194" y="156" text-anchor="middle" fill="var(--muted)">authenticated</text>
+    <text x="194" y="169" text-anchor="middle" fill="var(--muted)">=yes</text>
+  </g>
+  <g font-size="11">
+    <rect x="264" y="120" width="112" height="56" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="320" y="140" text-anchor="middle" font-weight="700" fill="var(--ink)">Session guess</text>
+    <text x="320" y="156" text-anchor="middle" fill="var(--muted)">linear / partial</text>
+    <text x="320" y="169" text-anchor="middle" fill="var(--muted)">token</text>
+  </g>
+  <g font-size="11">
+    <rect x="390" y="120" width="112" height="56" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="446" y="140" text-anchor="middle" font-weight="700" fill="var(--ink)">SQL injection</text>
+    <text x="446" y="156" text-anchor="middle" fill="var(--muted)">admin'-- -</text>
+    <text x="446" y="169" text-anchor="middle" fill="var(--muted)">comment out pw</text>
+  </g>
+  <g font-size="11">
+    <rect x="512" y="120" width="112" height="56" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="568" y="140" text-anchor="middle" font-weight="700" fill="var(--ink)">Loose compare</text>
+    <text x="568" y="156" text-anchor="middle" fill="var(--muted)">== / magic hash</text>
+    <text x="568" y="169" text-anchor="middle" fill="var(--muted)">token:true</text>
+  </g>
+
+  <!-- arrows down to resource -->
+  <g stroke="var(--accent)" stroke-width="1.2" opacity="0.65" fill="none">
+    <path d="M72,176 C72,215 240,220 266,248"/>
+    <path d="M194,176 C194,210 250,222 282,248"/>
+    <path d="M320,176 L320,248"/>
+    <path d="M446,176 C446,210 390,222 358,248"/>
+    <path d="M568,176 C568,215 400,220 374,248"/>
+  </g>
+
+  <rect x="16" y="208" width="608" height="30" rx="6" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="320" y="227" text-anchor="middle" font-weight="700" font-size="11">the fix is one rule: check identity server-side on every protected request, from trusted state only</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — walk into Juice Shop's admin without a password</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop at <code>http://localhost:3000</code> (Docker Desktop, or <code>docker run --rm -p 3000:3000 bkimminich/juice-shop</code> in WSL). <code>curl.exe</code> is enough; <b>Burp</b> makes the tampering clearer. This reproduces Juice Shop's <em>Login Admin</em> challenge, whose login query concatenates the email straight into SQL — the textbook 8.3 bypass.</p></div>
+
+<ol class="steps">
+  <li><b>Baseline a normal, failing login</b>
+<pre><code>curl.exe -s -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"admin@juice-sh.op\",\"password\":\"wrong\"}"</code></pre>
+<p class="explain">You get <code>401 Invalid email or password.</code> — the schema working as intended. Note it, because the bypass will turn this exact request into a <code>200</code> without ever supplying the real password.</p></li>
+
+  <li><b>Comment out the password check (SQL injection)</b>
+<pre><code>curl.exe -s -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"admin@juice-sh.op'--\",\"password\":\"anything\"}"</code></pre>
+<p class="explain">The email field is concatenated into a query like <code>...WHERE email = 'admin@juice-sh.op'--' AND password = ...</code>. The <code>'--</code> closes the string and comments out the password clause, so the app authenticates you as that user. The response now carries a JWT <code>token</code> — you're admin without a password. (If the first user is the target, <code>' OR 1=1--</code> logs you in as whoever row 1 is.)</p></li>
+
+  <li><b>Try forced browsing to the admin area</b>
+<pre><code>curl.exe -s -i http://localhost:3000/rest/admin/application-version
+curl.exe -s -o nul -w "admin page -> %{http_code}`n" http://localhost:3000/#/administration</code></pre>
+<p class="explain">Request admin-scoped endpoints directly, unauthenticated. The question is whether the server <em>refuses</em> them or merely relies on the Angular router hiding the link. A protected endpoint should return <code>401</code>; one that returns data is a forced-browsing bypass — the exact abuse 8.3 names as "directly calling an internal page."</p></li>
+
+  <li><b>Think about parameter tampering</b>
+<pre><code><span class="c"># the classic flag-trust bug, shown against a hypothetical app</span>
+curl.exe -s -i "http://localhost:3000/account?authenticated=yes"</code></pre>
+<p class="explain">Juice Shop uses JWTs, not a trusted flag — so this won't bite here, and that's the teaching point. On a weaker app a fixed-value parameter (<code>authenticated=yes</code>, <code>isAdmin=1</code>) in the URL, a form, or a cookie is enough. Always test the flag in all three places; a proxy lets you flip one the UI never exposes.</p></li>
+
+  <li><b>Confirm it's real — use the access</b>
+<pre><code>curl.exe -s http://localhost:3000/rest/user/whoami -H "Authorization: Bearer &lt;token-from-step-2&gt;"</code></pre>
+<p class="explain">Beat 5: take the token the injection handed you and prove it's admin by hitting an authenticated endpoint. The finding isn't "the login errored on a quote" — it's that a single tampered field gave you a working admin session. That's a critical authentication-bypass, not a mere SQLi error.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You tried forced browsing, parameter tampering and SQL injection, and confirmed the one that worked by using the session. On Juice Shop the SQLi login bypass lands — write it in the TCS template with the injected request, the <code>200</code>+token, and the <code>whoami</code> proof. Against a hardened app where the query is parameterised, every flag is server-side, and direct requests are refused, you'd record "authentication schema sound."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{email:admin@juice-sh.op&#39;-- -,password:anything}"'>
+    <p class="task-text"><b>1.</b> Perform the SQL-injection login bypass: inject into the email field so the password check is commented out.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"rest/user/login|/login", "ok":"Hits the login endpoint", "miss":"Target the login endpoint"},
+        {"re":"'--|'#|' OR|%27", "ok":"Injects a comment / OR", "miss":"Inject SQL to comment out the password (e.g. '-- )"},
+        {"re":"admin", "ok":"Aims at the admin user", "miss":"Target the admin email"} ]
+    </script>
+    <p class="model-note">In MySQL <code>--</code> needs trailing whitespace: <code>admin'-- -</code>. <code>admin'#</code> works too. The password becomes irrelevant.</p>
+  </div>
+  <div class="task" data-model='curl.exe -i http://localhost:3000/rest/admin/application-version'>
+    <p class="task-text"><b>2.</b> Forced-browse an admin-scoped endpoint directly, with no authentication, to see if the server enforces the check.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"admin|administration", "ok":"Targets an admin resource", "miss":"Request an admin-scoped path"},
+        {"re":"-i|--include|-o|-v", "ok":"Shows the status/headers", "miss":"Include -i so you can read the status code"} ]
+    </script>
+    <p class="model-note">Read the <em>status</em>, not just the body: a real control answers <code>401</code>; returned data on a direct request is the bypass.</p>
+  </div>
+  <div class="task" data-model='curl.exe http://localhost:3000/rest/user/whoami -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>3.</b> Confirm the bypass is real: use the token from the injected login to ask the app who you are.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"whoami|rest/user", "ok":"Checks the current identity", "miss":"Call /rest/user/whoami"},
+        {"re":"Authorization|Bearer", "ok":"Sends the session token", "miss":"Add the Authorization: Bearer header"} ]
+    </script>
+    <p class="model-note">The finding is the working session, not the SQL error — this step turns a tampered request into proof of access.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What is the single test objective for bypassing the authentication schema?</p>
+    <ol class="q-options">
+      <li>Confirm that passwords are hashed with a modern algorithm</li>
+      <li>Confirm that the login page loads quickly under heavy load</li>
+      <li>Ensure that authentication is applied across all services that require it</li>
+      <li>Confirm that users cannot register more than one account</li>
+    </ol>
+    <div class="q-explain">WSTG states it plainly: the goal is to ensure authentication is enforced on every service that needs it. You hunt for any route that reaches protected functionality without valid credentials.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. A protected page redirects you to the login when you request it unauthenticated. When is that still a bypass?</p>
+    <ol class="q-options">
+      <li>Whenever the redirect takes longer than one second to fire</li>
+      <li>If the protected content is still returned in the response body before the redirect</li>
+      <li>Only if the redirect uses a 301 instead of a 302 status</li>
+      <li>Never — any redirect proves the page is properly protected</li>
+    </ol>
+    <div class="q-explain">A redirect is a client-side nudge. If the server still ships the protected content (and only the browser would have redirected), the real check was never enforced — read the body, not the Location header.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why does the username <code>admin'-- -</code> log an attacker in without a password?</p>
+    <ol class="q-options">
+      <li>The <code>'</code> closes the string and <code>-- -</code> comments out the password check in the query</li>
+      <li>It forces the database to reset the admin account's password to blank</li>
+      <li>It makes the server skip the database and trust the username directly</li>
+      <li>It triggers a buffer overflow that grants administrative rights</li>
+    </ol>
+    <div class="q-explain">The input is concatenated into <code>...WHERE username='admin'-- -' AND password=...</code>. The quote ends the string and the comment removes the password clause, so the row matches on username alone.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. A session cookie's value increases by a small, steady amount for each new login. Why does that matter?</p>
+    <ol class="q-options">
+      <li>Linear values make the cookie load faster in the browser</li>
+      <li>It proves the application is using encryption on the token</li>
+      <li>It means the cookie will expire sooner than a random one</li>
+      <li>A predictable session ID can be guessed to hijack another user's session</li>
+    </ol>
+    <div class="q-explain">If IDs climb linearly or change only in part, an attacker narrows the search and guesses a valid, active session — impersonating an authenticated user without ever logging in.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. In PHP, a remember-me cookie is checked with <code>$cookie['token'] == $user['remember_token']</code>. Why is sending <code>"token":true</code> dangerous?</p>
+    <ol class="q-options">
+      <li>Because <code>true</code> is always a valid 32-character token string</li>
+      <li>A loose <code>==</code> comparison treats a non-empty string as equal to boolean <code>true</code>, so the check passes</li>
+      <li>Because booleans cannot be stored in a database column</li>
+      <li>Because PHP automatically converts <code>true</code> into the real token</li>
+    </ol>
+    <div class="q-explain">With loose <code>==</code>, a non-empty stored string compared to boolean <code>true</code> evaluates true — so <code>{"userid":2,"token":true}</code> authenticates as user 2. The fix is <code>hash_equals()</code> or strict <code>===</code>.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 4.1)</span> How does bypassing the schema differ from the brute force you did in 4.1?</p>
+    <ol class="q-options">
+      <li>Bypassing is slower and needs a larger password word list</li>
+      <li>Brute force targets the session token; bypassing targets the password hash</li>
+      <li>Brute force attacks the credential; bypassing attacks where the check is missing or forgeable</li>
+      <li>There is no difference — both require guessing the correct password</li>
+    </ol>
+    <div class="q-explain">4.1 tries to <em>be</em> the right user by guessing a password. 8.3 sidesteps that entirely: it finds where authentication isn't enforced, or trusts something you can forge, so no correct password is needed.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 3.2)</span> Why does the idea that "the server reads inputs the UI never shows" matter for parameter tampering?</p>
+    <ol class="q-options">
+      <li>A hidden flag like <code>authenticated</code> is an input you can set, and if the server trusts it you're in</li>
+      <li>Hidden inputs are encrypted, so they cannot be tampered with</li>
+      <li>The UI always validates every parameter before sending it</li>
+      <li>Parameters not shown in the UI are ignored by the server</li>
+    </ol>
+    <div class="q-explain">Entry points are whatever the server consumes — including flags and cookies the interface never renders. A <code>?authenticated=yes</code> the back end believes is a bypass you reach precisely because you can send inputs the UI doesn't.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What does it mean to "bypass the authentication schema", and why is it possible?</p>
+  <p class="ivsay">"It means reaching protected functionality without going through valid authentication — either by skipping the login and calling an internal page directly, or by tricking the app into believing I'm already authenticated. It's possible because the login page is just UI; the real security is whether the server independently verifies identity on every protected request. When that check is missing, trusts a client-controlled value, or is built on a flawed comparison or an injectable query, the whole schema can be walked around."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">Name the ways you'd try to bypass a login without the password.</p>
+  <p class="ivsay">"Forced browsing — request a post-login page directly and see if the content still comes back. Parameter tampering — flip a trusted flag like <code>authenticated=yes</code> in the URL, a form field, or a cookie. Session prediction — collect tokens and look for linear or partial patterns to guess a valid one. SQL injection in the login query — <code>admin'-- -</code> to comment out the password check. And, if I have source, flawed comparisons — PHP loose <code>==</code>, magic hashes, or a same-length-password wildcard bug. I start with forced browsing because it's the fastest tell of a missing server-side check."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You changed a parameter and got a 200. How do you know it's a real bypass and not noise?</p>
+  <p class="ivsay">"I confirm I actually reached authenticated functionality as the target identity — I load the protected page, read data I shouldn't, or perform a privileged action — rather than trusting the status code. A <code>200</code> can come back from a login shell or an ignored parameter. If the server silently discarded my flag, there's no bypass. The evidence is the protected content in hand plus the exact tampered request that produced it; without that, I don't call it a bypass."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How do you fix and prevent authentication-schema bypasses?</p>
+  <p class="ivsay">"Enforce authentication server-side on every protected resource, deriving identity from trusted session state — never from a client-supplied flag, parameter or cookie. Use parameterised queries so a login can't be injected. Generate session tokens with a cryptographically strong random source so they can't be predicted. And compare secrets and hashes strictly — <code>hash_equals()</code> or <code>===</code>, and <code>password_verify()</code> for passwords — so loose comparisons and magic hashes can't slip through. Centralise the access check so no route can forget it."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client's admin dashboard loads its data even when you request it logged out, though the UI hides the menu. What do you report?</p>
+  <p class="ivsay">"That's a forced-browsing authentication bypass — the protection is client-side only, so the server serves admin data to an unauthenticated request. I'd confirm by hitting the admin endpoints directly and capturing the data they return, check whether it's read-only or whether privileged actions also fire, and document it as a critical: the control that matters was never enforced on the server. The fix is a server-side authorization check on every admin route, not a hidden link in the front end."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#authn">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 2, 3 and 5 against your Juice Shop and paste the injected login response (the one with the token) plus your forced-browse status codes. We'll decide which is the headline finding, write the authentication-bypass up in the TCS template, and talk through why a SQLi login bypass is reported as an auth bypass rather than "just" injection.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/08-Authentication/03-Bypassing_Authentication_Schema/">WSTG 8.3 — Bypassing Authentication Schema</a>. ~12 minutes. The "PHP Loose Comparison" and "PHP Magic Hashes" sections are the ones most testers skim and interviewers love — read the <code>{"userid":2,"token":true}</code> example slowly until the <code>==</code> trap is obvious.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/authenticationbypass">Authentication Bypass</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Covers username enumeration, logic flaws and cookie tampering end-to-end — the live version of this lesson's five doors. (No single PortSwigger lab maps to the whole schema-bypass family; its closest individual labs appear in 4.1 and in Chapter 7's SQL-injection login-bypass lab.)</p>
+</div>
+
+<div class="next">
+  <a href="0001-default-credentials-lockout.html">← 4.1 · Default credentials &amp; lockout</a>
+  <a href="0003-remember-me-browser-cache.html">Next: 4.3 · Remember-me &amp; browser cache →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

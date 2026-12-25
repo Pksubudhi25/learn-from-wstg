@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.4 · WSTG-CONF-05 · HTTP methods</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Lesson 2.4</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · Lesson 2.4 · WSTG-CONF-05</p>
+<h1>HTTP methods</h1>
+<p class="subtitle">The verb is an input too. Change it and a control that only watched <code>GET</code> may wave you straight through.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> enumerate supported methods, test for method-based access-control bypass, and test HTTP method overriding</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/05-HTTP_Methods/">WSTG 6.5</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> a surprising number of access controls only guard the verb the developer expected. Swap <code>GET</code> for <code>HEAD</code>, <code>POST</code>, or even a made-up <code>FOO</code>, and a check that redirected you to login may now return <code>200</code> and perform the action. It's a fast, high-impact finding that scanners rarely confirm.
+  <strong>Interviews:</strong> this is where you show you understand that the method is part of the request an attacker controls — the same mindset as the <code>TRACE</code> trick you used to reveal the injected <code>X-Custom-IP-Authorization</code> header. "How do you test which methods a server supports, and why does it matter?" is a common opener.
+  <strong>OSCP:</strong> a legacy <code>PUT</code> that writes a webshell, or a method-override that smuggles <code>DELETE</code> past a WAF, is a direct route to code execution or data loss.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.6, 2.1 &amp; 2.3)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.6 you learned headers and methods are "entry points." Why is the HTTP verb itself something an attacker controls?</li>
+    <li>In 2.1 your <code>OPTIONS</code> request returned an <code>Allow</code> header. Why isn't that list the final word on what methods work?</li>
+    <li>In 2.3 you found an admin interface. How might changing the <em>method</em> bypass the control protecting it?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The method is just part of the request line — you type it, so you can send any verb you like, standard or invented. 2. <code>OPTIONS</code> can be inaccurate or unanswered, and servers support different methods per path; the reliable test is to send the method and read the status. 3. If the control only guards <code>GET</code>, a <code>HEAD</code> or <code>POST</code> to the same admin path may return <code>200</code> and set a session or perform the action — a method-based access-control bypass.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: three questions about the verb</h2>
+<p>HTTP has many verbs beyond <code>GET</code> and <code>POST</code> — <code>PUT</code>, <code>DELETE</code>, <code>TRACE</code>, <code>CONNECT</code>, <code>PATCH</code>, <code>OPTIONS</code>, the WebDAV family, and the newer <code>QUERY</code>. WSTG's test asks three things of them. <strong>Enumerate</strong>: which methods does the server actually accept — and remember an <code>OPTIONS</code> <code>Allow</code> list can lie, servers vary per path, and some treat <em>unknown</em> methods as <code>GET</code> (useful for slipping past a filter). <strong>Access-control bypass</strong>: if a control only inspects one verb, a different verb on the same path may skip it — a page that <code>302</code>s you to login on <code>GET</code> might return <code>200</code> and set an admin cookie on <code>HEAD</code>. <strong>Method overriding</strong>: frameworks let a request <em>claim</em> to be a different method via headers (<code>X-HTTP-Method-Override</code>, <code>X-HTTP-Method</code>, <code>X-Method-Override</code>) or a <code>_method</code> parameter — so a verb the edge blocks can be smuggled through and honoured by the origin. The thread through all three: the method is attacker-controlled input, and controls that assume otherwise break.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test HTTP methods — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Enumerate the HTTP methods the server supports, test whether a different method bypasses an access control, and test whether HTTP method-overriding headers or parameters let a restricted verb through.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The <code>Allow</code> header on an <code>OPTIONS</code> response; any gated path (admin pages, state-changing actions); override headers <code>X-HTTP-Method-Override</code> / <code>X-HTTP-Method</code> / <code>X-Method-Override</code> and the <code>_method</code> query/body parameter; WebDAV verbs (<code>PROPFIND</code>, <code>MKCOL</code>, <code>COPY</code>, <code>MOVE</code>) where <code>mod_dav</code>/IIS WebDAV is enabled; and the edge-vs-origin boundary where a CDN/WAF filters methods differently from the origin.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Send <code>OPTIONS / HTTP/1.1</code> and read the <code>Allow</code> header for the advertised set — then don't trust it blindly: the reliable confirmation is to send each method of interest and read the status (<code>405 Method Not Allowed</code> means unsupported).</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Replay a gated request with <code>HEAD</code>, <code>POST</code> and an arbitrary verb (<code>FOO</code>) and compare the status — a <code>200</code> where <code>GET</code> gave <code>302</code> is a bypass. Where a verb returns <code>405</code>, replay it with an override header/parameter and see if the origin honours it. Test mixed-case (<code>DeLeTe</code>) and compare edge vs origin. If WebDAV verbs answer, probe <code>PROPFIND</code> and the <code>PUT</code>→<code>MOVE</code> upload-filter bypass.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>The bypass has to <em>do</em> something: the alternate method returns the protected content, sets a privileged cookie, or performs the state change — not just a different status on a harmless path. For overriding, show the origin acted on the overridden verb (e.g. the <code>DELETE</code> took effect) rather than merely returning <code>200</code>.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b><code>TRACE</code> being enabled (flagged by scanners, but Cross-Site Tracing is no longer exploitable in modern browsers — note it as hardening, not a live bug); <code>PUT</code>/<code>DELETE</code> on a REST API (normal, expected behaviour, not a vuln by itself); and a method that merely returns a different <em>error</em> without granting access.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Only the methods the app needs are enabled; gated paths enforce the same control across every verb (including <code>HEAD</code>, <code>POST</code> and arbitrary methods); override headers/parameters are not honoured by the origin; WebDAV is disabled or scoped; and edge and origin agree. Then record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A method-based access-control bypass gives an attacker privileged functionality the app thought was protected. A writable legacy <code>PUT</code> is arbitrary file upload — potentially a webshell and full compromise. A honoured method-override lets an attacker defeat a WAF or edge control the business is relying on.</div></div>
+</div>
+
+<h2><span class="num">03</span>The verbs, and what to watch for</h2>
+<table>
+  <thead><tr><th>Method</th><th>What it does</th><th>Test focus</th></tr></thead>
+  <tbody>
+    <tr><td><b>OPTIONS</b></td><td>Lists supported methods</td><td>Read <code>Allow</code> — but verify by sending each method; it can be inaccurate.</td></tr>
+    <tr><td><b>HEAD</b></td><td><code>GET</code> without a body</td><td>Classic access-control bypass — a control guarding <code>GET</code> may ignore <code>HEAD</code>.</td></tr>
+    <tr><td><b>PUT / DELETE</b></td><td>Write / delete (legacy) or create / delete objects (REST)</td><td>Legacy <code>PUT</code> = file upload / webshell; on REST, check access control, not presence.</td></tr>
+    <tr><td><b>PATCH</b></td><td>Modify an object</td><td>Weaker input validation on modify than on create — injection, role changes.</td></tr>
+    <tr><td><b>TRACE</b></td><td>Echoes the request back</td><td>XST no longer exploitable in modern browsers — flag as un-hardened, not a live bug.</td></tr>
+    <tr><td><b>CONNECT</b></td><td>Opens a tunnel to another host</td><td>Can proxy traffic to internal/localhost services if enabled.</td></tr>
+    <tr><td><b>WebDAV</b> (<code>PROPFIND</code>, <code>MOVE</code>…)</td><td>File/dir management</td><td>Directory listing via <code>PROPFIND</code>; <code>PUT</code>→<code>MOVE</code> to bypass upload filters.</td></tr>
+    <tr><td><b>Arbitrary</b> (<code>FOO</code>)</td><td>Undefined verb</td><td>Some servers treat it as <code>GET</code> — useful to evade a method-based filter.</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's access-control example: a <code>HEAD /admin/</code> returns <code>200</code> with <code>Set-Cookie: adminSessionCookie=…</code> where <code>GET /admin/</code> would have redirected to login — the control only watched <code>GET</code>. And the override trick: a <code>DELETE</code> blocked with <code>405</code> is re-sent as <code>GET … X-HTTP-Method: DELETE</code> and comes back <code>200</code>, because the origin trusts the client-supplied verb the edge never intended to allow.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 250" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="A GET to a protected path is redirected to login, but a HEAD to the same path returns 200 with an admin cookie because the access control only inspected the GET verb">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Same path, different verb — the control only watched one</text>
+  <g>
+    <rect x="30" y="44" width="250" height="64" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="155" y="68" text-anchor="middle" font-weight="700">GET /admin/</text>
+    <text x="155" y="88" text-anchor="middle" fill="var(--muted)" font-size="11">control fires →</text>
+    <text x="155" y="102" text-anchor="middle" fill="var(--muted)" font-size="11">302 redirect to /login</text>
+  </g>
+  <g>
+    <rect x="360" y="44" width="250" height="64" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="485" y="68" text-anchor="middle" font-weight="700">HEAD /admin/</text>
+    <text x="485" y="88" text-anchor="middle" fill="var(--muted)" font-size="11">control never checked HEAD →</text>
+    <text x="485" y="102" text-anchor="middle" fill="var(--muted)" font-size="11">200 OK + Set-Cookie: admin…</text>
+  </g>
+  <text x="320" y="84" text-anchor="middle" fill="var(--muted)" font-size="22">≠</text>
+  <rect x="80" y="130" width="480" height="40" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+  <text x="320" y="150" text-anchor="middle" font-weight="700">Override variant: GET + X-HTTP-Method: DELETE → origin performs DELETE</text>
+  <text x="320" y="165" text-anchor="middle" fill="var(--muted)" font-size="11">edge blocked DELETE (405); the origin trusted the header the edge let through</text>
+  <text x="320" y="124" text-anchor="middle" fill="var(--muted)">↓</text>
+  <rect x="120" y="190" width="400" height="36" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="212" text-anchor="middle" font-weight="700">Confirm: the bypass must load content, set a cookie, or change state</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — probe Juice Shop's methods</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop up in Docker. <code>curl.exe</code> does everything here. Juice Shop is an Express app, so <code>OPTIONS</code> returns an <code>Allow</code> header and you can replay verbs freely. The cleanest access-control-<em>bypass</em> demo lives in the PortSwigger lab below, so here you enumerate and test overriding on Juice Shop, and carry the bypass pattern into the lab.</p></div>
+
+<ol class="steps">
+  <li><b>Enumerate the advertised methods</b>
+<pre><code>curl.exe -i -X OPTIONS http://localhost:3000</code></pre>
+<p class="explain"><code>-X OPTIONS</code> asks the server which verbs it supports; read the <code>Allow</code> header. This is the advertised set — your starting list — but WSTG warns it can be inaccurate and varies per path, so you'll verify by sending methods directly.</p></li>
+
+  <li><b>Check whether TRACE is enabled</b>
+<pre><code>curl.exe -i -X TRACE http://localhost:3000</code></pre>
+<p class="explain">A <code>405</code> here is the <em>good</em> result — <code>TRACE</code> is disabled. If it echoed the request back, you'd note it as un-hardened (Cross-Site Tracing, no longer browser-exploitable but a sign the server wasn't locked down). This is the same <code>TRACE</code> that, in the auth-bypass lab from 1.6, revealed the server auto-appending your <code>X-Custom-IP-Authorization</code> header.</p></li>
+
+  <li><b>Send an arbitrary method</b>
+<pre><code>curl.exe -i -X FOO http://localhost:3000</code></pre>
+<p class="explain">Some servers treat an unknown verb as <code>GET</code> and answer normally — handy for evading a filter or WAF that only blocks named methods. Compare the status to a normal <code>GET</code>: if <code>FOO</code> is served like <code>GET</code>, note it; if it's rejected, the server distinguishes verbs properly.</p></li>
+
+  <li><b>Try a method-override header on a state-changing endpoint</b>
+<pre><code>curl.exe -i -X POST -H "X-HTTP-Method-Override: DELETE" http://localhost:3000/api/Feedbacks/1</code></pre>
+<p class="explain">You send <code>POST</code> but ask the framework to treat it as <code>DELETE</code> via the override header. The point is beat 5: did the origin <em>act</em> on the overridden verb (the feedback deleted) or ignore it? An honoured override is how a blocked verb slips past an edge control. Also test the <code>_method=DELETE</code> query/body variant.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You enumerated with <code>OPTIONS</code>, confirmed <code>TRACE</code> is off, checked the arbitrary-verb fallback, and tested method overriding. If gated paths enforce the same control on every verb, overrides aren't honoured, and only needed methods are enabled, you write "HTTP methods reviewed, no bypass." If a verb slipped a control or an override took effect, that request/response pair is your evidence.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="curl.exe -i -X OPTIONS http://localhost:3000">
+    <p class="task-text"><b>1.</b> Enumerate the server's supported methods and read the <code>Allow</code> header.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-X\\s*OPTIONS|OPTIONS", "ok":"Uses the OPTIONS method", "miss":"Send an OPTIONS request"},
+        {"re":"-i|-v|--include|--head", "ok":"Shows the headers", "miss":"Add -i so you can read the Allow header"} ]
+    </script>
+    <p class="model-note">Verify the list by actually sending each interesting method — <code>OPTIONS</code> can be inaccurate.</p>
+  </div>
+  <div class="task" data-model="curl.exe -i -X FOO http://localhost:3000">
+    <p class="task-text"><b>2.</b> Send a request with an arbitrary (made-up) method to probe for a <code>GET</code>-fallback you could use to evade a method filter.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-X\\s*\\w+", "ok":"Sets a custom method", "miss":"Specify a method with -X"},
+        {"re":"localhost:3000|https?://", "ok":"Targets the app", "miss":"Give it the target URL"} ]
+    </script>
+    <p class="model-note">Compare its status to a plain <code>GET</code>; if they match, the server treats the unknown verb as <code>GET</code>.</p>
+  </div>
+  <div class="task" data-model='curl.exe -X POST -H "X-HTTP-Method-Override: DELETE" http://localhost:3000/api/Feedbacks/1'>
+    <p class="task-text"><b>3.</b> Smuggle a <code>DELETE</code> through a method-override header on a <code>POST</code> request.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"X-HTTP-Method(-Override)?|X-Method-Override", "ok":"Adds a method-override header", "miss":"Add an X-HTTP-Method-Override header"},
+        {"re":"DELETE", "ok":"Overrides to DELETE", "miss":"Set the override value to DELETE"} ]
+    </script>
+    <p class="model-note">Also try the <code>?_method=DELETE</code> parameter variant — some filters only inspect headers.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why isn't an <code>OPTIONS</code> response's <code>Allow</code> header the definitive list of supported methods?</p>
+    <ol class="q-options">
+      <li>The <code>Allow</code> header is encrypted and can't be parsed</li>
+      <li>It can be inaccurate, unanswered, or differ per path — so you verify by sending methods</li>
+      <li>Browsers strip the <code>Allow</code> header before it reaches you</li>
+      <li>Only <code>POST</code> requests are ever allowed to return it</li>
+    </ol>
+    <div class="q-explain">WSTG notes not all servers answer <code>OPTIONS</code> accurately, and methods can vary per path. The reliable test is to send the method itself and read the status (<code>405</code> = unsupported).</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. A path redirects (<code>302</code>) to login on <code>GET</code> but returns <code>200</code> on <code>HEAD</code>. What is this?</p>
+    <ol class="q-options">
+      <li>Normal caching behaviour that needs no further checks</li>
+      <li>Proof the server is correctly hardened against all verbs</li>
+      <li>A TLS downgrade triggered by the <code>HEAD</code> method</li>
+      <li>A method-based access-control bypass worth confirming</li>
+    </ol>
+    <div class="q-explain">When a control only inspects one verb, another verb on the same path skips it. WSTG's example is <code>HEAD</code> returning <code>200</code> (and even setting an admin cookie) where <code>GET</code> redirected — confirm it loads content or performs the action.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. A scanner reports <code>TRACE</code> enabled. How should you treat it in 2026?</p>
+    <ol class="q-options">
+      <li>Note it as un-hardened — Cross-Site Tracing is no longer browser-exploitable</li>
+      <li>Report it as a critical, actively exploitable cookie-theft bug</li>
+      <li>Ignore it entirely — <code>TRACE</code> can never be relevant</li>
+      <li>Immediately upload a webshell using <code>TRACE</code></li>
+    </ol>
+    <div class="q-explain">WSTG says the XST technique has been blocked in browsers for years, so an enabled <code>TRACE</code> is no longer directly exploitable — but its presence suggests the server wasn't properly hardened, so it's still worth noting.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. A <code>DELETE</code> returns <code>405</code> at the edge, but <code>GET</code> + <code>X-HTTP-Method: DELETE</code> returns <code>200</code> and the object is gone. What happened?</p>
+    <ol class="q-options">
+      <li>The edge and origin are the same server, so nothing was bypassed</li>
+      <li><code>405</code> always means the request secretly succeeded</li>
+      <li>The origin honoured a client-supplied method-override the edge never intended to allow</li>
+      <li>The browser automatically converted the <code>GET</code> into a <code>DELETE</code></li>
+    </ol>
+    <div class="q-explain">Method overriding lets a request claim a different verb via a header or <code>_method</code> parameter. If the origin trusts it, a verb blocked at the edge is smuggled through — exactly the WAF-defeating case WSTG describes.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. On a modern REST API you see <code>PUT</code> and <code>DELETE</code> are supported. Is that a vulnerability?</p>
+    <ol class="q-options">
+      <li>Yes — any API supporting <code>PUT</code> is automatically critical</li>
+      <li>No — they're normal for REST; test their access control instead</li>
+      <li>Yes — <code>DELETE</code> is forbidden by the HTTP specification</li>
+      <li>No — REST APIs can only ever use <code>GET</code></li>
+    </ol>
+    <div class="q-explain">WSTG is explicit: <code>PUT</code>/<code>DELETE</code> on a REST API are expected and not a security issue in themselves. The real tests are weak access control and weaker input validation on these verbs.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 1.6)</span> How does the "method is an entry point" idea connect to the <code>TRACE</code> trick you used earlier?</p>
+    <ol class="q-options">
+      <li>Changing the verb is a tester-controlled input, just like the header <code>TRACE</code> echoed back</li>
+      <li>It proves methods and headers can never affect server behaviour</li>
+      <li>It means only <code>GET</code> requests are ever worth testing</li>
+      <li>It shows the browser, not the tester, chooses the method</li>
+    </ol>
+    <div class="q-explain">Entry points include the verb and the headers — both attacker-controlled. The same mindset that sent <code>TRACE</code> to surface an injected header sends <code>HEAD</code>/<code>FOO</code> to probe a control that only watched <code>GET</code>.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 2.3)</span> You found an admin path that redirects anonymous <code>GET</code>s to login. What method test is worth trying?</p>
+    <ol class="q-options">
+      <li>Re-request it a thousand times to overwhelm the redirect</li>
+      <li>Switch to HTTP/1.0 to disable all authentication</li>
+      <li>Replay it with <code>HEAD</code>, <code>POST</code> and an arbitrary verb and compare the status</li>
+      <li>Change the User-Agent to a mobile browser string</li>
+    </ol>
+    <div class="q-explain">An admin interface found in 2.3 is a prime target for a method-based bypass: if the control only guards <code>GET</code>, a <code>HEAD</code> or <code>POST</code> to the same path may return the protected content or set a privileged cookie.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why do HTTP methods matter from a security point of view?</p>
+  <p class="ivsay">"Because the method is part of the request the attacker controls, and a lot of controls quietly assume a particular verb. If an access control only inspects <code>GET</code>, a <code>HEAD</code> or <code>POST</code> to the same path can slip past it. Beyond that, dangerous verbs expand the attack surface — a writable legacy <code>PUT</code> is file upload, <code>CONNECT</code> can proxy to internal services, and <code>PATCH</code> often has weaker validation than create. So I treat the verb as another input to vary, not a fixed property of the request."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test the HTTP methods a server supports?</p>
+  <p class="ivsay">"First I enumerate — send <code>OPTIONS</code> and read <code>Allow</code>, but I don't trust it, because it can be inaccurate and varies per path, so I confirm by sending each method and reading the status. Then I test access-control bypass: replay a gated request with <code>HEAD</code>, <code>POST</code> and an arbitrary verb and compare the result. Then method overriding: where a verb returns <code>405</code>, I resend it with <code>X-HTTP-Method-Override</code> or a <code>_method</code> parameter and see if the origin honours it. Throughout, I compare the edge against the origin, since a CDN or WAF often filters methods differently from the back end."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">A scanner flags both <code>TRACE</code> enabled and <code>PUT</code>/<code>DELETE</code> on the API. Which, if either, is a real finding?</p>
+  <p class="ivsay">"Neither is automatically a finding. <code>TRACE</code> enabled is worth noting as un-hardened, but Cross-Site Tracing hasn't been browser-exploitable for years, so I don't rate it as a live bug — I flag it as configuration hygiene. <code>PUT</code>/<code>DELETE</code> on a REST API are normal and expected; the question is whether their access control is sound. So I'd pivot from the scanner output to actually testing authorization on those verbs — can a low-privilege user delete another user's object — because that's where a genuine finding would be."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should a team configure methods to prevent these issues?</p>
+  <p class="ivsay">"Allow only the methods the application actually needs and disable the rest, including WebDAV unless it's genuinely required — and if it is, scope it to just the paths that need it. Enforce access control on the resource regardless of verb, so a <code>HEAD</code> or an odd method can't skip a check that <code>GET</code> triggers. Don't trust client-supplied method-override headers or parameters at the origin unless the edge deliberately relies on them, and make sure the edge and origin agree on which methods are permitted so nothing is blocked in one place and honoured in the other."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You find that <code>PUT</code> can write a file to the web root on an older server. Walk me through it.</p>
+  <p class="ivsay">"That's potentially critical — arbitrary file write, and if the directory executes code, a webshell and full compromise. I'd first confirm it carefully and non-destructively: <code>PUT</code> a harmless, uniquely-named text file and retrieve it to prove the write landed, rather than dropping a shell straight away. If the server executes uploaded code and that's in scope, I'd demonstrate execution minimally — a benign command — to establish impact, then stop. I report it as remote code execution via writable <code>PUT</code>, with the request/response as evidence, and recommend disabling <code>PUT</code> (and WebDAV) on that path entirely."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#misconfig">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–4 against your Juice Shop and paste the <code>Allow</code> header and whatever the method-override request returned — we'll decide whether the override was honoured, and I'll walk you through the PortSwigger method-bypass lab, which is the same shape as the <code>X-Custom-IP-Authorization</code> trick you already did.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/05-HTTP_Methods/">WSTG 6.5 — HTTP Methods</a>. ~12 minutes. The "Access Control Bypass" and "HTTP Method Overriding" sections are the two you'll reach for most; the WebDAV and <code>QUERY</code> sections are good background for modern targets.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/access-control/lab-method-based-access-control-can-be-circumvented">Method-based access control can be circumvented</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/httpindetail">HTTP in Detail</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The PortSwigger lab is the exact "change the verb, skip the control" case; HTTP in Detail grounds the request/response basics. TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0003-admin-interfaces.html">← 2.3 · Admin interfaces</a>
+  <a href="0005-security-headers.html">Next: 2.5 · Security headers: HSTS, CSP &amp; friends →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

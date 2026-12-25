@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.5 · WSTG-APIT-09/10 · Webhooks &amp; gRPC</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 12 · API Testing</a>
+  <span>›</span><span>Lesson 12.5</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 12 · API Testing · Lesson 12.5 · WSTG-APIT-09 + WSTG-APIT-10</p>
+<h1>Webhooks &amp; gRPC</h1>
+<p class="subtitle">Two surfaces most testers skip: the callback that trusts whoever calls it, and the binary API that's too awkward to read.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> forge, replay and cross-tenant inbound webhooks, and recover and attack gRPC methods despite the binary format</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/16-API_Testing/09-Inbound_Webhooks/">WSTG 16.9</a> + <a href="https://wstg.owasp.org/latest/16-API_Testing/10-gRPC/">16.10</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> an inbound webhook is an API endpoint that trusts an <em>external system</em>, not a user — "payment captured," "repo updated," "identity event." If the receiver doesn't verify the sender's signature over the exact raw body and bind the event to the right tenant, you forge a <code>payment.succeeded</code> and unlock goods for free, or send one customer's event to another. gRPC is the opposite problem: it's binary protobuf over HTTP/2, so it's awkward to read in Burp and routinely gets <em>less</em> testing than REST — which is exactly why auth gaps live there. Both are the kind of surface a hurried engagement skips and an attacker doesn't.
+  <strong>Interviews:</strong> "How would you test a webhook receiver?" and "how do you attack a gRPC service you can't read in a proxy?" are differentiators — most candidates have never touched either.
+  <strong>OSCP / engagements:</strong> a gRPC port on <code>h2c</code> with reflection on, or a native port that bypasses the gateway's auth, is a direct foothold.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (12.3 &amp; 12.4)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 12.3 the question was "did the API authenticate the caller?" A webhook's caller is a <em>system</em>, not a user. What replaces the login?</li>
+    <li>gRPC "is exposed to the same flaws as other APIs" — BOLA, BFLA, injection. So why does it get its own lesson?</li>
+    <li>In 12.4 you set unused fields to escalate. How does that reappear in a protobuf message?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. A signature — usually an HMAC over the raw body with a per-tenant secret, sometimes mutual TLS — plus binding the event to the right tenant. 2. Because the binary format, server reflection, per-call-type interceptors and multiple entry points change <em>how</em> you find methods, build requests and read responses. 3. A protobuf message can define fields the client never sets (<code>role</code>, <code>owner_id</code>, <code>price</code>); set them and see if the server applies them — mass assignment through the message.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: trust the sender, then read the binary</h2>
+<p>These are two unrelated technologies joined by one theme — surfaces that evade normal testing. <a href="https://wstg.owasp.org/latest/16-API_Testing/09-Inbound_Webhooks/">Inbound webhooks are HTTP callbacks an external system sends when an event happens</a>, and the app acts on them: create an incident, update an order, provision an account. The caller isn't an end user, so the app must <strong>authenticate the sender</strong> (verify a signature over the exact raw bytes), <strong>bind the event to the right tenant</strong>, and make delivery <strong>idempotent</strong>. Miss any of those and you get forged events, cross-tenant impact and replay. <a href="https://wstg.owasp.org/latest/16-API_Testing/10-gRPC/">gRPC is a remote-procedure-call framework over HTTP/2 using binary Protocol Buffers</a>; each method is a <code>POST</code> to <code>/&lt;package&gt;.&lt;Service&gt;/&lt;Method&gt;</code>. It has the same flaws as any API — BOLA, BFLA, injection, mass assignment — but the binary format, optional server reflection, per-call-type interceptors and multiple entry points (native, gRPC-Web, a REST gateway) change how you find and hit the methods. The job: forge and replay the webhooks, and recover and exercise every gRPC method.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test inbound webhooks &amp; gRPC — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>For webhooks: confirm the receiver authenticates the sender, binds each event to the correct tenant and object, handles replay and duplicates idempotently, and stops accepting events after uninstall or secret rotation. For gRPC: recover the service definitions and confirm authentication and authorization are enforced on every method, call type and entry point, with safe message handling and sane limits.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Webhooks: paths like <code>/webhooks/</code>, <code>/callbacks/</code>, <code>/hooks/</code>; signature headers (<code>X-Hub-Signature-256</code>, <code>Stripe-Signature</code>); tenant/object IDs in the body. gRPC: <code>content-type: application/grpc</code> / <code>grpc-web</code>, <code>POST /pkg.Service/Method</code>, <code>grpc-status</code> trailers, <code>h2c</code> ports, generated gRPC-Web client code in JS bundles, and <code>.proto</code> files.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Webhook: capture one legitimate delivery to a receiver you control, then replay it with the signature stripped and see whether the app still acts on it. gRPC: query <em>server reflection</em> with <code>grpcurl &lt;host&gt; list</code> and <code>describe</code> to recover every service and method, including ones the client never calls.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Webhook: replay with an empty or attacker-chosen signature; flip one body byte while keeping the original signature; downgrade to a weaker legacy algorithm; swap a non-secret tenant ID to another tenant you own; replay duplicates and concurrent deliveries; replay after secret rotation and after uninstalling the integration. gRPC: recover defs from JS/<code>.proto</code> if reflection is off; probe built-in services (reflection, <code>health</code>, <code>channelz</code>); call each method unauthenticated, with an expired token, and as a low-priv user across all four call types; hit every entry point (native, gRPC-Web, REST gateway); set unused message fields; send negative, oversized and undefined-enum values; run injection through string fields.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Webhook: the forged, tampered, cross-tenant or replayed event must actually cause the side effect — an order created, an account provisioned, a workflow unlocked — for a tenant whose secret did not sign it. gRPC: the method must genuinely execute or return data for an unauthenticated or under-privileged caller, or an entry point must genuinely bypass the gateway's controls.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>An IP allowlist mistaken for real authentication (weak, defence-in-depth only); server reflection enabled in production (information, not a vuln by itself); a reordered-JSON HMAC failure, which only proves byte-exact verification, not that every consumed field was signed; <code>OPTIONS</code>/CORS preflight answered without auth; and a weaker companion signature the server actually rejects on downgrade.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "enforced"</b>Webhooks reject unauthenticated, tampered, downgraded, stale, cross-tenant and replayed deliveries, apply each event once, and stop on uninstall or rotation. gRPC enforces auth and authz on every method, call type and entry point, validates every field, bounds message size, streams and call duration, and keeps reflection/channelz off the public surface. Then both are sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A forged webhook writes fraudulent truth into the system — a fake "payment captured" ships goods, a forged identity event provisions an account — and cross-tenant events breach other customers. An unauthenticated gRPC method, or a native port that skips the gateway, is the same BOLA/BFLA/injection impact as REST, on a surface that usually gets far less scrutiny.</div></div>
+</div>
+
+<h2><span class="num">03</span>gRPC — what's different, and where to look</h2>
+<table>
+  <thead><tr><th>Aspect</th><th>Why it matters</th><th>What you do</th></tr></thead>
+  <tbody>
+    <tr><td><b>Binary protobuf</b></td><td>Hard to read/edit in a proxy → under-tested</td><td>Use <code>grpcurl</code>/<code>grpcui</code>; Burp with a protobuf extension (Blackbox Protobuf)</td></tr>
+    <tr><td><b>Server reflection</b></td><td>Hands an attacker the whole API</td><td><code>grpcurl host list</code> / <code>describe</code> — note internal/admin/debug methods</td></tr>
+    <tr><td><b>Defs without reflection</b></td><td>Reflection often off in prod</td><td>Recover <code>.proto</code> from JS bundle, mobile apps, repos; infer from captured messages</td></tr>
+    <tr><td><b>Built-in services</b></td><td>Leak internals</td><td>Check <code>reflection</code>, <code>grpc.health.v1.Health</code>, <code>channelz</code> reachability</td></tr>
+    <tr><td><b>Per-call-type auth</b></td><td>Interceptors registered separately</td><td>Test unary <em>and</em> all three streaming types; a unary-only guard leaves streams open</td></tr>
+    <tr><td><b>Multiple entry points</b></td><td>Controls may live only in the proxy</td><td>Repeat authz tests on native, gRPC-Web, and the REST gateway; try the native port directly</td></tr>
+    <tr><td><b>Message handling</b></td><td>proto3 defaults, unknown enums, unused fields</td><td>Set unused fields (mass assignment), send <code>0</code>/negative/undefined-enum, inject via string fields</td></tr>
+  </tbody>
+</table>
+<p class="muted">The theme for both tests: a surface that resists casual inspection gets casual security. Reflection on a prod gRPC server isn't itself a bug, but it, plus a method that skips its auth interceptor, is a finding.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="An external sender posts an event to a webhook receiver; the receiver must verify the HMAC signature over the raw body and bind the event to the signing tenant, otherwise a forged or cross-tenant event causes a side effect">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Inbound webhook — verify the sender, bind the tenant</text>
+
+  <g>
+    <rect x="18" y="60" width="130" height="48" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="83" y="80" text-anchor="middle" font-weight="700">Attacker</text>
+    <text x="83" y="96" text-anchor="middle" fill="var(--muted)" font-size="11">forged event, no secret</text>
+  </g>
+  <text x="235" y="76" text-anchor="middle" fill="var(--muted)" font-size="11">POST /webhooks/payment</text>
+  <text x="235" y="90" text-anchor="middle" fill="var(--muted)" font-size="10">{"event":"payment.succeeded"}</text>
+  <path d="M148 84 L 300 84" stroke="var(--muted)" stroke-width="1.1" marker-end="url(#w1)"/>
+
+  <g>
+    <rect x="300" y="56" width="170" height="60" rx="6" fill="var(--accent)" opacity="0.1" stroke="var(--accent)"/>
+    <text x="385" y="78" text-anchor="middle" font-weight="700">Verify HMAC over</text>
+    <text x="385" y="94" text-anchor="middle" font-weight="700">raw body + tenant</text>
+    <text x="385" y="109" text-anchor="middle" fill="var(--muted)" font-size="10">constant-time, per-tenant secret</text>
+  </g>
+
+  <g>
+    <rect x="300" y="166" width="170" height="46" rx="6" fill="none" stroke="var(--ok)"/>
+    <text x="385" y="186" text-anchor="middle" font-weight="700" fill="var(--ok)">Present → reject</text>
+    <text x="385" y="202" text-anchor="middle" fill="var(--muted)" font-size="11">bad/absent signature = 401</text>
+  </g>
+  <path d="M360 116 L 375 166" stroke="var(--ok)" stroke-width="1.1" marker-end="url(#wok)"/>
+
+  <g>
+    <rect x="486" y="166" width="140" height="46" rx="6" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="556" y="186" text-anchor="middle" font-weight="700" fill="var(--bad)">Missing → acted on</text>
+    <text x="556" y="202" text-anchor="middle" fill="var(--muted)" font-size="11">goods shipped free</text>
+  </g>
+  <path d="M430 116 L 540 166" stroke="var(--bad)" stroke-width="1.1" marker-end="url(#wbad)"/>
+
+  <text x="150" y="150" text-anchor="middle" fill="var(--muted)" font-size="11">Also test: flip one body byte + keep sig (byte-exact?),</text>
+  <text x="150" y="166" text-anchor="middle" fill="var(--muted)" font-size="11">swap tenant ID, replay twice (idempotent?),</text>
+  <text x="150" y="182" text-anchor="middle" fill="var(--muted)" font-size="11">downgrade the algorithm, replay after rotation.</text>
+
+  <defs>
+    <marker id="w1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--muted)"/></marker>
+    <marker id="wok" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--ok)"/></marker>
+    <marker id="wbad" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 z" fill="var(--bad)"/></marker>
+  </defs>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — forge a webhook, then enumerate gRPC</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>There's no Juice Shop target for these, so use a local lab. For webhooks, stand up a receiver you own (or use <a href="https://webhook.site/">webhook.site</a> with test data only) and replay with <code>curl.exe</code>. For gRPC, run a local demo in Docker — <code>docker run -p 9000:9000 -p 9001:9001 moul/grpcbin</code> gives you a reflection-enabled server on <code>localhost:9001</code> — and drive it from WSL with <code>grpcurl</code> (<code>sudo apt install grpcurl</code> or the Go install). These are the techniques; point them at the engagement's real receiver and gRPC host in scope.</p></div>
+
+<ol class="steps">
+  <li><b>Capture a legitimate webhook delivery</b>
+<pre><code><span class="c"># point the integration at your receiver; save the exact headers and raw body</span>
+curl.exe -s https://webhook.site/token/&lt;id&gt;/requests | jq ".data[0] | {headers, content}"</code></pre>
+<p class="explain">Beat 3: you need the <em>exact</em> raw body and the signature header the sender really sends (<code>X-Hub-Signature-256</code>, <code>Stripe-Signature</code>, etc.). Signatures are computed over the raw bytes, so a re-serialised JSON won't match — capture, don't reconstruct.</p></li>
+
+  <li><b>Replay it with the signature stripped</b>
+<pre><code><span class="c"># post the captured body to the real receiver with NO signature header</span>
+curl.exe -s -X POST http://localhost:8080/webhooks/payment -H "Content-Type: application/json" --data "@event.json"</code></pre>
+<p class="explain">Beat 3/4: if the receiver acts on an unsigned event — creates the order, marks the invoice paid — it isn't authenticating the sender at all. Next, try an empty and an attacker-chosen signature; a secure receiver rejects all of them.</p></li>
+
+  <li><b>Tamper one byte, keep the original signature; then replay twice</b>
+<pre><code><span class="c"># change one byte of the body but send the ORIGINAL signature header</span>
+curl.exe -s -X POST http://localhost:8080/webhooks/payment -H "X-Hub-Signature-256: sha256=&lt;original&gt;" -H "Content-Type: application/json" --data "@event-tampered.json"</code></pre>
+<p class="explain">Beat 4: verification must run over the exact raw bytes received. If the tampered body is accepted, the server isn't verifying byte-for-byte. Also send the <em>same</em> valid event twice — if the side effect happens twice, delivery isn't idempotent, so an attacker can replay a real "payment captured."</p></li>
+
+  <li><b>gRPC — recover the service definitions via reflection</b>
+<pre><code><span class="c"># list every service, then describe one to see its methods and messages</span>
+grpcurl -plaintext localhost:9001 list
+grpcurl -plaintext localhost:9001 describe grpcbin.GRPCBin</code></pre>
+<p class="explain">Beat 3 for gRPC: server reflection hands you the whole API — including methods the client never calls. Note anything that looks internal (admin, debug, migration). If reflection is off in a real target, recover the <code>.proto</code> from the JS bundle, mobile app or repos instead.</p></li>
+
+  <li><b>gRPC — call a method without credentials, across call types</b>
+<pre><code><span class="c"># invoke a method with no auth metadata; repeat for streaming methods too</span>
+grpcurl -plaintext -d "{\"greeting\":\"hi\"}" localhost:9001 grpcbin.GRPCBin/DummyUnary</code></pre>
+<p class="explain">Beat 4: call each method unauthenticated, with an expired token, and as a low-priv user — and test unary <em>and</em> all three streaming types, because interceptors are often registered per call type (a unary-only auth guard leaves streaming methods open). On a real target, also hit the native port directly to bypass a gateway's controls.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">If an unsigned or tampered webhook caused a side effect, or a duplicate was applied twice, or a cross-tenant ID crossed over — capture the request and the resulting state change; that's a webhook finding (API-level forgery / API10 territory). If a gRPC method ran without credentials, or a streaming method skipped the guard, or the native port bypassed the gateway — capture the <code>grpcurl</code> call and response. If webhooks rejected every forged/replayed/cross-tenant delivery and gRPC enforced auth on every method and call type, write "enforced" and move on.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="grpcurl -plaintext localhost:9001 list">
+    <p class="task-text"><b>1.</b> Use server reflection to list every gRPC service on a local target.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"grpcurl", "ok":"Uses grpcurl", "miss":"Use grpcurl"},
+        {"re":"\\blist\\b", "ok":"Lists the services", "miss":"Ask for the service list with list"},
+        {"re":"localhost|:\\d{2,5}|\\d+\\.\\d+", "ok":"Names a host:port", "miss":"Give it a host:port target"} ]
+    </script>
+    <p class="model-note"><code>-plaintext</code> for an <code>h2c</code> (no-TLS) port; drop it for a TLS endpoint. Then <code>describe</code> a service to see its methods.</p>
+  </div>
+  <div class="task" data-model='curl.exe -X POST http://localhost:8080/webhooks/payment -H "Content-Type: application/json" --data "@event.json"'>
+    <p class="task-text"><b>2.</b> Replay a captured webhook event to the receiver (here, with no signature header).</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-X\\s*POST|POST", "ok":"POSTs the event", "miss":"Webhooks are delivered by POST"},
+        {"re":"webhook|/hooks|callback", "ok":"Targets the receiver path", "miss":"Target the webhook receiver path"},
+        {"re":"--data|-d |@", "ok":"Sends the captured body", "miss":"Send the captured raw body (--data @file)"} ]
+    </script>
+    <p class="model-note">If it acts on the unsigned event, the receiver isn't authenticating the sender. Then try a tampered body with the original signature.</p>
+  </div>
+  <div class="task" data-model='grpcurl -plaintext -d "{}" localhost:9001 shop.v1.OrderService/GetOrder'>
+    <p class="task-text"><b>3.</b> Call a specific gRPC method with no authentication metadata to test for missing auth.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"grpcurl", "ok":"Uses grpcurl", "miss":"Use grpcurl"},
+        {"re":"-d\\b", "ok":"Sends a request message", "miss":"Pass the message body with -d"},
+        {"re":"/\\w+|Service/|\\.[A-Z]\\w+", "ok":"Names a Service/Method", "miss":"Give it a package.Service/Method path"},
+        {"re":"localhost|:\\d{2,5}", "ok":"Names the target", "miss":"Give it a host:port target"} ]
+    </script>
+    <p class="model-note">No <code>-H "authorization: Bearer ..."</code> is the point — repeat for streaming methods, which often skip the guard.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What authenticates the sender of an inbound webhook, given the caller is a system not a user?</p>
+    <ol class="q-options">
+      <li>A CAPTCHA on the callback URL</li>
+      <li>The receiver's own session cookie</li>
+      <li>A signature — typically an HMAC over the raw body with a per-tenant secret (or mutual TLS)</li>
+      <li>The <code>User-Agent</code> header matching the vendor name</li>
+    </ol>
+    <div class="q-explain">Webhook authenticity rests on a signature the sender computes over the exact raw bytes with a shared per-tenant secret, verified in constant time — not on anything the caller can simply claim.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. You flip one byte of a webhook body but keep the original signature, and the server still acts on it. What's the flaw?</p>
+    <ol class="q-options">
+      <li>The server isn't verifying the signature over the exact raw bytes it received</li>
+      <li>The server is rate-limiting correctly</li>
+      <li>The webhook uses HTTP/2</li>
+      <li>The tenant ID is a UUID</li>
+    </ol>
+    <div class="q-explain">A valid HMAC covers the precise bytes. If a tampered body passes with the old signature, verification is broken or not running over the raw body — forged content gets through.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Why does gRPC often receive less security testing than an equivalent REST API?</p>
+    <ol class="q-options">
+      <li>Because gRPC has no authentication mechanisms</li>
+      <li>Because gRPC can't carry sensitive data</li>
+      <li>Because browsers refuse to connect to it</li>
+      <li>Because its binary protobuf format is awkward to read and edit in an intercepting proxy</li>
+    </ol>
+    <div class="q-explain">gRPC has the same flaws as any API, but the binary format makes requests hard to inspect, so services get less scrutiny — which is exactly why auth gaps survive there.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">4. A gRPC server has reflection enabled in production. Is that, on its own, a vulnerability?</p>
+    <ol class="q-options">
+      <li>Yes — reflection is always a critical finding</li>
+      <li>No — it's information disclosure that hands over the full API, but the finding is a method that also skips its auth check</li>
+      <li>Yes — reflection disables TLS automatically</li>
+      <li>No — reflection cannot be queried remotely</li>
+    </ol>
+    <div class="q-explain">WSTG is explicit: reflection in production isn't a vuln by itself, but it gives an attacker every method, including internal ones — the finding is when one of those methods lacks authorization.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">5. Why test a gRPC method's streaming call types separately from its unary call?</p>
+    <ol class="q-options">
+      <li>Interceptors for unary and streaming calls are often registered separately, so a unary-only auth guard leaves streams open</li>
+      <li>Streaming calls use a different TLS certificate</li>
+      <li>Unary calls can't carry authentication metadata</li>
+      <li>Streaming methods are always public by design</li>
+    </ol>
+    <div class="q-explain">In several gRPC libraries, unary and streaming interceptors are wired up independently. A server that adds an auth interceptor only for unary calls leaves its streaming methods unauthenticated.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 12.3)</span> Webhook sender authentication is the system-to-system version of what you tested in 12.3. What's the shared idea?</p>
+    <ol class="q-options">
+      <li>Both rely on the client's IP address as the only control</li>
+      <li>Both are about rate limiting the caller</li>
+      <li>The receiver must verify the caller's credential (a signature, like a token) rather than trusting a claimed identity</li>
+      <li>Both only matter for GraphQL</li>
+    </ol>
+    <div class="q-explain">Same principle as API authentication: don't trust a claimed identity — verify a credential. For a user it's a token; for a sending system it's a signature over the raw body, bound to a tenant.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">7. <span class="muted">(from 12.4)</span> A protobuf message defines an <code>owner_id</code> field the client never sets. What test from 12.4 applies?</p>
+    <ol class="q-options">
+      <li>Rate-limit bypass via IP header spoofing</li>
+      <li>Mass assignment — set the unused field and check whether the server applies it</li>
+      <li>Excessive data exposure on the login endpoint</li>
+      <li>CORS origin reflection</li>
+    </ol>
+    <div class="q-explain">A message field the client never populates is the protobuf version of a mass-assignment candidate: set <code>owner_id</code> (or add a protected field to a <code>FieldMask</code>) and see whether the server binds it.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What makes an inbound webhook receiver a security-sensitive endpoint?</p>
+  <p class="ivsay">"Because it's an API endpoint that acts on instructions from an external system, not an authenticated user — it creates orders, provisions accounts, unlocks workflows. So the app has to authenticate the <em>sender</em>, usually an HMAC signature over the exact raw body with a per-tenant secret, bind the event to the right tenant, and make delivery idempotent. If any of those is missing I can forge a 'payment succeeded', replay a real event, or send one customer's event into another's account — all without ever logging in."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a webhook receiver, and how do you test a gRPC service?</p>
+  <p class="ivsay">"For a webhook I capture a legitimate delivery to a receiver I control — exact headers and raw body — then replay it with no signature, an empty signature, and a tampered body with the original signature to check byte-exact verification; I swap a tenant ID to another tenant I own, replay duplicates and concurrent deliveries for idempotency, and replay after secret rotation and uninstall. For gRPC I recover the definitions with server reflection via grpcurl, or from the JS bundle and proto files if reflection's off, then call every method — unauthenticated, expired, low-priv — across unary and all three streaming types, on each entry point including the native port, and I fuzz the message fields for mass assignment and injection."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">Your reordered-JSON webhook payload failed the signature check. Does that mean the receiver is secure?</p>
+  <p class="ivsay">"No — it only proves the HMAC is computed over the exact raw bytes, which is one good property, not a clean bill of health. It doesn't tell me that <em>every field the handler consumes</em> is actually inside the signed material. So I keep the signature valid and change a field the scheme might not cover, or add an unused field, and see whether the handler still acts on that unsigned data. I also check tenant binding, replay/idempotency, and algorithm downgrade. And an IP allowlist isn't authentication — it's defence in depth. The single passing test isn't the conclusion."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should a webhook receiver and a gRPC service be secured?</p>
+  <p class="ivsay">"Webhook: authenticate every delivery with a per-tenant secret, HMAC over the raw body and relevant headers, compared in constant time; include a timestamp and delivery ID in the signed material and reject stale and duplicate deliveries; derive the tenant from the verified credential, not from mutable body fields; make handlers idempotent bound to the event identity and payload; and invalidate verification material on uninstall and rotation. gRPC: enforce auth and authorization on every method and call type with interceptors for both unary and streaming, apply the same controls on every entry point, don't expose the native port when a gateway is expected, validate every field including enums and ranges, bound message size, streams and call duration, and disable reflection and channelz on public servers."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">An e-commerce app marks orders paid via a Stripe webhook. How would you attack it — safely?</p>
+  <p class="ivsay">"I'd register my own test integration and point it at a receiver I control to capture a genuine <code>payment_intent.succeeded</code> delivery, headers and raw body included. Then, strictly against a test order I own, I'd replay it to the real endpoint with the signature stripped and with a garbage signature to see whether it marks the order paid without verification, flip one body byte while keeping the original <code>Stripe-Signature</code> to test byte-exact checking, and replay the genuine event twice for idempotency. If any of those flips an unpaid test order to paid, that's a critical payment-forgery finding — I'd capture the request and the order state change, and recommend verifying the Stripe signature over the raw body with the endpoint secret plus idempotent handling. I'd never do this against a real customer's order."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#api">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Spin up <code>moul/grpcbin</code> and paste your <code>grpcurl list</code> / <code>describe</code> output — we'll pick a method and walk the auth and message-field tests together. If you have a webhook integration handy (Stripe CLI test events work well), bring a captured delivery and we'll replay it against a local receiver.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/16-API_Testing/09-Inbound_Webhooks/">WSTG 16.9 — Inbound Webhooks</a> and <a href="https://wstg.owasp.org/latest/16-API_Testing/10-gRPC/">16.10 — gRPC</a>. ~15 minutes. 16.9's "Sender Authentication" and "Replay and Idempotency" sections and 16.10's "Entry Points" and "Message Handling" sections are the parts that turn into findings. Outbound-webhook SSRF belongs with the SSRF test, not here.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/owaspapisecuritytop10d0">OWASP API Security Top 10 - 2</a> <span class="tier tier-P">Premium</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Neither platform ships a dedicated webhook or gRPC lab, so practise webhooks with the Stripe CLI against a local receiver (or <a href="https://webhook.site/">webhook.site</a>) and gRPC against a local <code>moul/grpcbin</code> container. The THM room (Premium — on your subscription) covers API10 Unsafe Consumption, the inbound-trust theme behind webhooks. (No PortSwigger lab maps to these tests.)</p>
+</div>
+
+<div class="next">
+  <a href="0004-rate-limiting-mass-assignment.html">← 12.4 · Rate limiting &amp; API mass assignment</a>
+  <a href="0006-graphql.html">Next: 12.6 · GraphQL →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

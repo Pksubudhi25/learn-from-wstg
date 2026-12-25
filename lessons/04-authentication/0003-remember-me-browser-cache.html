@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.3 · WSTG-ATHN-04/05 · Remember-me &amp; browser cache</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Lesson 4.3</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · Lesson 4.3 · WSTG-ATHN-04 + WSTG-ATHN-05</p>
+<h1>Remember-me &amp; browser cache</h1>
+<p class="subtitle">Convenience leaves evidence. What the app lets the browser keep is what an attacker later finds.</p>
+<div class="meta">
+  <span><b>Time</b> ~35 min</span>
+  <span><b>You'll be able to</b> judge whether a "remember me" token is safe, and whether sensitive pages leak into the browser's cache and history</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/08-Authentication/04-Vulnerable_Remember_Password/">WSTG 8.4</a> + <a href="https://wstg.owasp.org/latest/08-Authentication/05-Browser_Cache_Weaknesses/">8.5</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> a "remember me" cookie that carries the password (even base64'd or hashed) is a report finding every time — it turns a stolen cookie or a cracked hash into a permanent login. And a banking or insurance page that caches a statement means the next person on a shared PC hits <em>Back</em> and reads it. These are low-effort, high-trust findings clients act on.
+  <strong>Interviews:</strong> "Where shouldn't credentials be stored, and why?" and "how do you stop a logged-out page from showing on Back?" are quick authentication questions. The answer — nothing identity-bearing on the client, and <code>Cache-Control: no-store</code> on sensitive responses — is what they're checking for.
+  <strong>OSCP:</strong> a persistent cookie that decodes to <code>user:hash</code> is an offline-cracking goldmine — pull it, crack it, log in as anyone.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (4.2 &amp; 1.2)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 4.2 you forged a remember-me cookie of <code>{"userid":2,"token":true}</code>. What made the cookie trustworthy to the server — and what should it have held instead?</li>
+    <li>In 1.2 you noticed an <code>Expires: …1981</code> header. Which response directive is its modern cousin for keeping sensitive pages out of the cache?</li>
+    <li>Why is a long-lived remember-me token a bigger problem than a short session cookie?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The server trusted a client-held value directly; it should hold an opaque, server-generated token mapped to session state — never the password or a user-controlled flag. 2. <code>Cache-Control: no-store</code> — it tells the browser to keep no copy in cache or history. 3. A long-lived token widens the window: steal it once and you're in for weeks or forever, and many remember-me tokens never expire at all.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the client remembers more than you'd like</h2>
+<p>Both tests in this lesson are about <strong>what stays on the client after the user is done</strong>, and whether the application told the browser to keep it. <strong>Vulnerable remember-me</strong> (8.4) looks at the convenience features — "remember me", auto-login, stored credentials — that <em>increase the attack surface area</em> in exchange for not re-typing a password. The danger is an app that stores credentials in the browser (encoded is not safe), or issues a token that never expires, so a single theft is a permanent login. <strong>Browser cache weaknesses</strong> (8.5) looks at the pages themselves: <em>browsers can store information for caching and history</em>, so if a sensitive page isn't marked <code>no-store</code>, it lingers on disk or reappears on the <em>Back</em> button — readable by the next person at a shared machine, long after logout. The unifying rule is the same: identity-bearing data belongs server-side, and sensitive responses must forbid the browser from keeping a copy.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom wherever the app offers "remember me" or shows sensitive data.</p>
+<div class="method">
+  <div class="mhead">Test remember-me &amp; browser cache — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Validate that any persistent-login token is managed securely and never puts the user's credentials at risk; and review whether the application stores sensitive information client-side where it could be read without authorization.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The "remember me"/"keep me signed in" checkbox and the cookie or <code>localStorage</code>/<code>sessionStorage</code> entry it creates. Auto-fill of credentials into forms. Any authenticated page showing personal or financial data. The evidence is in the token's contents and lifetime, and in the response headers (<code>Cache-Control</code>, <code>Expires</code>) on sensitive pages.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Tick "remember me", log in, then inspect what landed on the client: decode the persistent cookie and read browser storage. Does any part look like the username, the password, or a hash of them? In parallel, capture the response headers of one page that shows sensitive data and check for <code>Cache-Control: no-store</code>.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>For 8.4: decode/base64 the token and test its structure (<code>user:md5(pass)</code> is crackable offline); check expiry by replaying the token far in the future and after a logout — a token that still works has no real lifetime; and consider whether auto-injected credentials are reachable by <em>clickjacking</em> or <em>CSRF</em>. For 8.5: log in, enter sensitive data, log out, then press <em>Back</em> and watch for the page reappearing; and proxy the session to confirm every sensitive response carries <code>no-store</code>, re-testing with a mobile <code>User-Agent</code> since mobile caching can differ.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>For remember-me: demonstrate the harm — crack the hash in the token, or replay a never-expiring token to log in again after logout, and capture both. For cache: show the sensitive page retrieved from the on-disk cache or via <em>Back</em> while unauthenticated, with the response headers proving <code>no-store</code> was missing. Evidence is the recovered secret or the page you shouldn't still see.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>An opaque, random, server-side-mapped token that happens to be long is <em>not</em> a leak — only credential-bearing or crackable tokens are. A <em>Back</em> button that shows an old page but can't reach new ones is a history nuisance, not an auth bypass — unless that page holds sensitive data. And <code>Cache-Control: no-store</code> already present makes extra directives like <code>Pragma: no-cache</code> largely redundant on modern browsers; their absence isn't a finding if <code>no-store</code> is set.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The persistent token is opaque, random, server-mapped and expiring (and revoked on logout); no credential or crackable hash lives on the client; auto-fill isn't abusable; and every sensitive response sets <code>Cache-Control: no-store</code> over HTTPS so nothing survives in cache or history. Then the client-retention surface is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A credential-bearing or never-expiring remember-me token turns one stolen cookie or cracked hash into a permanent account takeover. Cached sensitive pages expose personal and financial data to anyone with later access to the device — a shared or public computer, a resold laptop — which for regulated clients (insurance, banking) is a direct privacy and compliance breach.</div></div>
+</div>
+
+<h2><span class="num">03</span>Two places the client keeps secrets</h2>
+<table>
+  <thead><tr><th>Surface</th><th>What can go wrong (8.4 / 8.5)</th><th>What "good" looks like</th></tr></thead>
+  <tbody>
+    <tr><td><b>Persistent token</b></td><td>Holds the password or a crackable hash; encoded (base64) ≠ protected; never expires</td><td>Opaque random value, mapped server-side, expiring and revoked on logout</td></tr>
+    <tr><td><b>Browser storage</b></td><td>Credentials in <code>localStorage</code>/cookies; auto-fill abusable via clickjacking / CSRF</td><td>Only server-side session tokens; sensitive actions need re-auth</td></tr>
+    <tr><td><b>Browser cache</b></td><td>Sensitive page written to disk; readable later from the cache folder</td><td><code>Cache-Control: no-store</code> on every sensitive response</td></tr>
+    <tr><td><b>History (Back)</b></td><td>Logged-out page redisplays with personal/financial data on <em>Back</em></td><td><code>no-store</code> + HTTPS so the page isn't retained</td></tr>
+  </tbody>
+</table>
+<p class="muted">The crisp control for 8.5 is one header: <code>Cache-Control: no-store</code> <em>instructs the browser not to store the response in any cache or history storage.</em> With it set, <code>must-revalidate</code>, <code>max-age</code> and a 1981-style <code>Expires</code> are generally unnecessary on modern browsers.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="After logout, what the application let the browser keep is what the next person can read">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">What survives logout on a shared machine</text>
+
+  <g>
+    <rect x="30" y="44" width="150" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="105" y="62" text-anchor="middle" font-weight="700">User logs in</text>
+    <text x="105" y="77" text-anchor="middle" fill="var(--muted)" font-size="11">ticks "remember me"</text>
+  </g>
+  <text x="196" y="68" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="212" y="44" width="200" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="312" y="62" text-anchor="middle" font-weight="700">Views sensitive page</text>
+    <text x="312" y="77" text-anchor="middle" fill="var(--muted)" font-size="11">statement · profile · card</text>
+  </g>
+  <text x="428" y="68" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="444" y="44" width="166" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="527" y="62" text-anchor="middle" font-weight="700">Logs out / walks away</text>
+    <text x="527" y="77" text-anchor="middle" fill="var(--muted)" font-size="11">session ended</text>
+  </g>
+
+  <text x="320" y="108" text-anchor="middle" fill="var(--muted)" font-size="11">but the client still holds…</text>
+
+  <!-- left: insecure -->
+  <g>
+    <rect x="30" y="128" width="275" height="130" rx="8" fill="none" stroke="var(--accent)"/>
+    <text x="167" y="148" text-anchor="middle" font-weight="700" fill="var(--accent)">No no-store · credential token</text>
+    <text x="167" y="172" text-anchor="middle" font-size="11" fill="var(--muted)">• remember-me cookie = base64(user:md5(pw))</text>
+    <text x="167" y="190" text-anchor="middle" font-size="11" fill="var(--muted)">• statement cached on disk</text>
+    <text x="167" y="208" text-anchor="middle" font-size="11" fill="var(--muted)">• Back button re-renders the page</text>
+    <text x="167" y="232" text-anchor="middle" font-weight="700" font-size="12">next person: cracks hash, reads data</text>
+    <text x="167" y="249" text-anchor="middle" font-size="11" fill="var(--accent)">account takeover + data exposure ✗</text>
+  </g>
+
+  <!-- right: secure -->
+  <g>
+    <rect x="335" y="128" width="275" height="130" rx="8" fill="none" stroke="var(--rule)"/>
+    <text x="472" y="148" text-anchor="middle" font-weight="700">no-store · opaque token</text>
+    <text x="472" y="172" text-anchor="middle" font-size="11" fill="var(--muted)">• token = random, server-mapped, expiring</text>
+    <text x="472" y="190" text-anchor="middle" font-size="11" fill="var(--muted)">• sensitive responses: Cache-Control: no-store</text>
+    <text x="472" y="208" text-anchor="middle" font-size="11" fill="var(--muted)">• Back shows nothing sensitive</text>
+    <text x="472" y="232" text-anchor="middle" font-weight="700" font-size="12">next person: finds nothing usable</text>
+    <text x="472" y="249" text-anchor="middle" font-size="11" fill="var(--muted)">surface sound ✓</text>
+  </g>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — inspect the token, then the cache headers</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop at <code>http://localhost:3000</code>. <code>curl.exe</code> and your browser's DevTools (<code>F12</code> → Application → Storage) are all you need. For a classic credential-bearing remember-me cookie to practise cracking, the PortSwigger "stay-logged-in cookie" labs below are the cleanest target; here we examine what Juice Shop keeps and whether its pages forbid caching.</p></div>
+
+<ol class="steps">
+  <li><b>Log in and read what lands on the client</b>
+<pre><code>curl.exe -s -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" --data "{\"email\":\"admin@juice-sh.op\",\"password\":\"admin123\"}"</code></pre>
+<p class="explain">Watch the response for the <code>token</code> and any <code>Set-Cookie</code>. Juice Shop hands back a JWT and stores it client-side; in the browser, <code>F12 → Application → Local Storage</code> shows the same token. The 8.4 question is: is this an opaque server-mapped token, or does it embed anything credential-like?</p></li>
+
+  <li><b>Decode the token and judge its lifetime</b>
+<pre><code><span class="c"># a JWT is three base64url parts; decode the middle (payload) to read exp</span>
+$jwt="&lt;token-from-step-1&gt;"; $p=$jwt.Split(".")[1].Replace('-','+').Replace('_','/'); while($p.Length % 4){$p+="="}; [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p))</code></pre>
+<p class="explain">Read the payload's <code>exp</code> (expiry) claim. A token with no expiry, or one that still authenticates long after you'd expect, is the 8.4 red flag — a never-expiring token means one theft is permanent. Note whether the payload leaks user data too (Juice Shop's does, which is its own lesson).</p></li>
+
+  <li><b>Look for credentials in a remember-me cookie (the crackable pattern)</b>
+<pre><code><span class="c"># generic: if a persistent cookie decodes to user:hash, that's the finding</span>
+echo "d2llbmVyOjUxZGMzMGRkYzQ3M2Q0M2E2MDExZTllYmJhNmNhNzcw" | base64 -d</code></pre>
+<p class="explain">This is the shape PortSwigger's lab uses: base64 of <code>username:md5(password)</code>. If a real app's "stay logged in" cookie decodes like this, you pull the hash and crack it offline with <code>hashcat</code> / <code>john</code> — the password never had to be guessed online. Encoding is <em>not</em> protection; only an opaque server-side token is.</p></li>
+
+  <li><b>Check cache headers on a sensitive page (8.5)</b>
+<pre><code>curl.exe -s -D - -o nul http://localhost:3000/rest/user/whoami -H "Authorization: Bearer &lt;token&gt;"</code></pre>
+<p class="explain"><code>-D -</code> dumps the response headers. Look for <code>Cache-Control: no-store</code>. If a page that returns personal data instead says <code>max-age=…</code> or sends no cache directive, the browser may write it to disk — the 8.5 finding. Repeat for any page showing a profile, an order, or payment info.</p></li>
+
+  <li><b>Prove the Back-button leak by hand</b>
+<pre><code><span class="c"># in the browser, not curl:</span>
+<span class="c"># 1) log in, open a page with personal data  2) log out  3) press Back</span></code></pre>
+<p class="explain">If the sensitive page re-renders with its data while you're logged out, the app failed to forbid caching/history. That's the demonstrable harm for the report: anyone at the same machine after the user reads it. Confirm it's the data, not just a login shell, that reappears.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You decoded the persistent token (credential-bearing? expiring?), checked browser storage, inspected <code>Cache-Control</code> on sensitive responses, and tried the Back-button leak. Where a token is opaque and expiring and every sensitive page sets <code>no-store</code>, write "client-retention sound." Where a cookie decodes to <code>user:hash</code> or a statement caches to disk, you have findings — capture the decoded token / cracked secret and the header evidence for the TCS template.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s -D - -o nul http://localhost:3000/rest/user/whoami -H "Authorization: Bearer TOKEN"'>
+    <p class="task-text"><b>1.</b> Dump the response headers of an authenticated page to check for <code>Cache-Control: no-store</code>.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-D|--dump-header|-i|-I|-v", "ok":"Shows the response headers", "miss":"Dump the headers (-D - or -i)"},
+        {"re":"Authorization|Bearer", "ok":"Authenticates the request", "miss":"Send the Authorization token so the real page loads"} ]
+    </script>
+    <p class="model-note">You're hunting a header, so capture headers (<code>-D -</code>) and read for <code>no-store</code> on any page with personal data.</p>
+  </div>
+  <div class="task" data-model='echo "d2llbmVyOjUxZGMzMGRkYzQ3M2Q0M2E2MDExZTllYmJhNmNhNzcw" | base64 -d'>
+    <p class="task-text"><b>2.</b> Decode a base64 "stay logged in" cookie to reveal whether it carries a username and password hash.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"base64|FromBase64String|[dD]ecode", "ok":"Decodes base64", "miss":"Base64-decode the cookie value"},
+        {"re":"-d|--decode|-D", "ok":"Decode mode", "miss":"Use the decode flag (base64 -d)"} ]
+    </script>
+    <p class="model-note">If it decodes to <code>user:hash</code>, that's the finding — base64 is encoding, not encryption.</p>
+  </div>
+  <div class="task" data-model='hashcat -m 0 -a 0 hash.txt rockyou.txt'>
+    <p class="task-text"><b>3.</b> Crack the MD5 hash pulled from the cookie offline with a word list.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"hashcat|john", "ok":"Uses a cracker", "miss":"Use hashcat (or john)"},
+        {"re":"-m 0|--hash-type|MD5|raw-md5|format", "ok":"Targets MD5", "miss":"Tell it the hash is MD5 (-m 0)"},
+        {"re":"rockyou|wordlist|\\.txt", "ok":"Uses a word list", "miss":"Point it at a word list like rockyou.txt"} ]
+    </script>
+    <p class="model-note">Offline cracking never touches the login, so lockout and rate limits don't apply — another reason credentials must never reach the client.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Where should a "remember me" feature keep the thing that logs the user back in?</p>
+    <ol class="q-options">
+      <li>In the browser's localStorage, base64-encoded for safety</li>
+      <li>Server-side, mapped to an opaque random token held by the client</li>
+      <li>In a cookie as <code>username:password</code> so it can re-authenticate</li>
+      <li>In the page's HTML as a hidden field the server reads back</li>
+    </ol>
+    <div class="q-explain">Credentials should never live on the client. The client holds only an opaque, server-generated token mapped to session state — so theft reveals no password and the token can be revoked.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">2. A persistent cookie decodes (from base64) to <code>wiener:51dc30ddc473d43a6011e9ebba6ca770</code>. Why is this critical?</p>
+    <ol class="q-options">
+      <li>Base64 makes the cookie too large and slows the site down</li>
+      <li>The cookie will expire before the user can log in again</li>
+      <li>It proves the site is using HTTPS incorrectly</li>
+      <li>It carries a username and a password hash you can crack offline</li>
+    </ol>
+    <div class="q-explain">Encoding is not protection. The cookie hands you <code>user:md5(password)</code>; you crack the hash offline with no lockout or rate limit in the way, then log in as that user.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Which single response header best keeps a sensitive page out of the browser's cache <em>and</em> history?</p>
+    <ol class="q-options">
+      <li><code>Cache-Control: no-store</code></li>
+      <li><code>Content-Type: text/html</code></li>
+      <li><code>X-Frame-Options: DENY</code></li>
+      <li><code>Set-Cookie: Secure</code></li>
+    </ol>
+    <div class="q-explain"><code>no-store</code> tells the browser to keep no copy in any cache or history storage. With it set, legacy helpers like <code>Pragma: no-cache</code> and an <code>Expires</code> in the past are largely redundant on modern browsers.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">4. After logout you press <em>Back</em> and the account page redisplays. When is that a reportable finding?</p>
+    <ol class="q-options">
+      <li>Always — any page reachable via Back is a vulnerability</li>
+      <li>Never — the Back button is outside the application's control</li>
+      <li>When the redisplayed page contains sensitive data the app failed to mark no-store</li>
+      <li>Only when the page is served over plain HTTP without a certificate</li>
+    </ol>
+    <div class="q-explain">A Back-button that shows an old page but can't reach new ones is a history nuisance — unless that page holds sensitive data, which means the app didn't forbid the browser from storing it.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Why is a never-expiring remember-me token worse than a short-lived session cookie?</p>
+    <ol class="q-options">
+      <li>It makes the login page render more slowly for every user</li>
+      <li>One theft grants indefinite access, since the token never stops being valid</li>
+      <li>It forces the user to re-enter their password on every request</li>
+      <li>It can only be used from the IP address that created it</li>
+    </ol>
+    <div class="q-explain">Lifetime bounds the damage. A token with no expiry (and not revoked on logout) means a single stolen cookie is a permanent login — exactly what 8.4 warns against.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 4.2)</span> The forged cookie <code>{"userid":2,"token":true}</code> from 4.2 and a credential-bearing remember-me cookie share what root flaw?</p>
+    <ol class="q-options">
+      <li>The server trusts identity data held and controlled on the client</li>
+      <li>Both rely on the browser refusing to cache the login page</li>
+      <li>Both only work when the account lockout is disabled</li>
+      <li>Both require the attacker to know the victim's real password</li>
+    </ol>
+    <div class="q-explain">Each puts identity in the client's hands — a forgeable flag in 4.2, a credential/hash in 8.4. The fix is the same: identity lives server-side, the client holds only an opaque token.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">7. <span class="muted">(from 1.2)</span> You saw <code>Expires: Thu, 19 Nov 1981</code> in a response during recon. What was that doing?</p>
+    <ol class="q-options">
+      <li>Recording the date the web server software was first released</li>
+      <li>Setting the session cookie to expire in the distant past</li>
+      <li>Telling search engines not to index the page</li>
+      <li>A legacy way to force the browser not to cache the response</li>
+    </ol>
+    <div class="q-explain">A past <code>Expires</code> date (the PHP 1981 default) is the old no-cache trick. Its modern, reliable replacement is <code>Cache-Control: no-store</code> — the control 8.5 looks for on sensitive pages.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">Why do "remember me" and browser caching expand an application's attack surface?</p>
+  <p class="ivsay">"Both leave something behind on the client that outlives the session. Remember-me trades a re-typed password for a persistent token — if that token embeds credentials or never expires, one theft becomes a lasting login. Caching and history keep copies of pages so they load fast or redisplay on Back — convenient, but if a sensitive page isn't marked no-store it sits on disk or reappears after logout for the next person at that machine. The surface grows because data that should have been transient is now retained where an attacker can reach it."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a remember-me feature and the caching of sensitive pages?</p>
+  <p class="ivsay">"I tick remember-me, log in, and inspect what's stored — decode the persistent cookie and read local storage, looking for anything that resembles the username, password or a hash. I test the token's lifetime by replaying it in the future and after logout; if it still works it has no real expiry. For caching I proxy the session and confirm every sensitive response sets <code>Cache-Control: no-store</code>, then I log out and press Back to see if a data-bearing page redisplays, and I re-test with a mobile user-agent since mobile caching differs. Evidence is the decoded secret or the page I shouldn't still see."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You find a long, random-looking remember-me cookie. Is that automatically a finding?</p>
+  <p class="ivsay">"No. If it's an opaque, server-mapped token that reveals no credentials, resists prediction across samples, and expires or is revoked on logout, it's doing its job — length alone isn't a flaw. It becomes a finding only if it decodes to a credential or crackable hash, or if it never expires. Likewise for caching: a missing <code>Pragma: no-cache</code> isn't a finding when <code>no-store</code> is already set. I confirm actual harm — a recovered secret or a retained sensitive page — before I report."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should remember-me and sensitive-page caching be implemented?</p>
+  <p class="ivsay">"For remember-me, store nothing identity-bearing on the client: issue an opaque random token mapped to server-side session state, give it a sensible expiry, rotate it, and revoke it on logout — never the password or a hash. Follow good password-storage practice server-side. For caching, send <code>Cache-Control: no-store</code> on every response that contains sensitive data and serve it over HTTPS, so the browser keeps no cache or history copy. And require re-authentication for sensitive actions so an auto-filled or lingering session can't be ridden by clickjacking or CSRF."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">On a client's insurance portal, policy statements load from the browser cache after the user logs out. What do you report?</p>
+  <p class="ivsay">"A browser-cache weakness exposing sensitive personal and financial data. I'd confirm it by logging in, opening a statement, logging out, and retrieving the page from the on-disk cache or via Back while unauthenticated, capturing the response headers that show <code>no-store</code> was missing. I'd rate it on the data's sensitivity and the likelihood of shared or public devices — for a regulated insurer that's a privacy and compliance issue. The fix is <code>Cache-Control: no-store</code> on every statement and account response over HTTPS, which I'd show prevents the retrieval."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#authn">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Paste the decoded payload of your Juice Shop token (its <code>exp</code> claim) and the <code>Cache-Control</code> header from a <code>whoami</code> response. We'll judge whether the token lifetime and the caching posture would be findings on a real client portal, and practise cracking a <code>user:md5(pass)</code> cookie with hashcat on the PortSwigger lab.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/08-Authentication/04-Vulnerable_Remember_Password/">WSTG 8.4 — Vulnerable Remember Password</a> and <a href="https://wstg.owasp.org/latest/08-Authentication/05-Browser_Cache_Weaknesses/">8.5 — Browser Cache Weaknesses</a>. ~10 minutes. In 8.5, note the cache-folder locations per browser and the <code>about:cache</code> tip — they're how you actually prove the leak to a client rather than asserting it.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/authentication/other-mechanisms/lab-brute-forcing-a-stay-logged-in-cookie">Brute-forcing a stay-logged-in cookie</a> <span class="lvl lvl-P">Practitioner</span> &nbsp;·&nbsp; <a href="https://portswigger.net/web-security/authentication/other-mechanisms/lab-offline-password-cracking">Offline password cracking</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">Both are exactly this lesson: the stay-logged-in cookie encodes <code>user:md5(pass)</code>, and the second lab has you crack it offline. A PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0002-bypassing-authentication-schema.html">← 4.2 · Bypassing the authentication schema</a>
+  <a href="0004-weak-methods-security-questions.html">Next: 4.4 · Weak methods &amp; security questions →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

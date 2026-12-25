@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.10 · WSTG-ATHN-13 · OpenID Connect relying party</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Lesson 4.10</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · Lesson 4.10 · WSTG-ATHN-13</p>
+<h1>OpenID Connect relying party</h1>
+<p class="subtitle">"Log in with Google" is only as safe as the way your app reads the token Google sends back.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> test an OIDC relying party's ID-token validation, issuer binding, account linking and step-up enforcement</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/08-Authentication/13-OpenID_Connect_Relying_Party/">WSTG 8.13</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> social login and enterprise SSO over OIDC are everywhere, and relying-party bugs — trusting an email claim, keying accounts on email instead of <code>(iss, sub)</code>, not validating <code>aud</code>, confused-deputy account linking — are account takeover. These are high-value findings that OAuth-focused testing often misses because it stops at authorization.
+  <strong>Interviews:</strong> being able to say <em>why OIDC is authentication and OAuth is authorization</em>, and list the ID-token claims an RP must check, is a senior-level differentiator.
+  <strong>OSCP / engagements:</strong> the ID-token validation matrix (wrong <code>iss</code>, wrong <code>aud</code>, expired, replayed <code>nonce</code>, substituted token) is a reusable checklist you'll run on every "sign in with…" you meet.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (4.8 &amp; 4.4)</h4>
+  <p class="muted" style="margin-top:0;">This is the last lesson of the chapter. Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 4.8 the SAML SP had to verify the assertion. State the OIDC equivalent the relying party must verify before it trusts an ID Token.</li>
+    <li>In 4.4 you learned an email claim isn't proof of ownership. Why is keying a local account on <code>email</code> alone an account-takeover bug here?</li>
+    <li>OAuth gave the app a token. Why is "the OAuth flow worked" not the same as "the user is authenticated"?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The ID Token's claims: issuer (<code>iss</code>), audience (<code>aud</code>), expiry (<code>exp</code>), and the <code>nonce</code> it sent — plus the JWT signature — before creating a session. 2. Because a different (or malicious) OP, or an unverified email, can assert that address; if the RP merges on email, an attacker who controls an account with the victim's email claim takes over the victim's local account. The stable key is <code>(iss, sub)</code>. 3. OAuth is delegated <em>authorization</em> — it proves an app got a token; OIDC is <em>authentication</em> — it proves <em>who</em> the user is, and only if the RP validates the ID Token correctly.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: OIDC is authentication layered on OAuth — and the relying party must prove identity</h2>
+<p><strong>OpenID Connect</strong> layers identity on top of OAuth 2.0. <em>An OAuth client that accepts an ID Token, UserInfo claims, or a social-login assertion to create or recover a local session is an OpenID Connect relying party (RP), not only an OAuth client.</em> That distinction is the whole lesson: OAuth's chapters cover delegated <em>authorization</em> — grant types, PKCE, redirect URIs, token leakage — but they don't tell the RP how to <em>authenticate a user from an ID Token</em>. The failures are relying-party failures: <em>account takeover, account linking to the wrong local user, and login with unverified identity claims.</em> Five things decide whether the RP is safe — it validates discovery and the authentication claims before making a session; it binds the local account to <code>(iss, sub)</code> rather than email; its account-linking and recovery can't attach an attacker's identity to someone else's account; it defends against OP mix-up when more than one provider is allowed; and it enforces the authentication-strength claims (<code>acr</code>/<code>amr</code>/<code>auth_time</code>) it asked for. You test the RP; treat the OpenID Provider as a separate system unless it's in scope.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom — on tester-owned accounts only, never production users.</p>
+<div class="method">
+  <div class="mhead">Test the OIDC relying party — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm the RP validates issuer discovery and authentication claims before creating a session; binds identity to <code>(iss, sub)</code> not email; prevents account-linking and recovery from attaching an attacker-controlled identity to another user; defends against OP mix-up; and enforces requested authentication-strength claims.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Authorization requests with <code>scope=openid</code> or that return an <code>id_token</code>; the discovery document at <code>/.well-known/openid-configuration</code> (<code>issuer</code>, <code>jwks_uri</code>, <code>authorization_endpoint</code>, <code>token_endpoint</code>); the ID Token's claims (<code>iss</code>, <code>aud</code>, <code>azp</code>, <code>exp</code>, <code>nonce</code>, <code>sub</code>, <code>email</code>, <code>email_verified</code>, <code>acr</code>, <code>amr</code>, <code>auth_time</code>); the UserInfo endpoint; and three distinct flows — login with an external OP, linking an external identity to a logged-in local account, and recovery that trusts an OP email claim.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Get a legitimate ID Token for a tester account, then mutate one claim at a time and resend before the RP consumes it: a wrong <code>iss</code> must be rejected. That single mutation shows whether the RP checks the issuer at all — the foundation every other claim check rests on.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Run the ID-token matrix: wrong <code>iss</code>, wrong/missing <code>aud</code> (or unexpected <code>azp</code>), expired <code>exp</code>, replayed or missing <code>nonce</code>, and a token substituted from another tester account — each must be rejected or must not create a session under the victim. Send UserInfo claims for subject B while the ID Token is subject A (the RP must correlate <code>sub</code>). Test discovery/issuer binding: a metadata <code>issuer</code> that differs even slightly must be rejected, and the RP must pin the issuer and not follow attacker-controlled endpoints; start login toward OP A and complete the callback as OP B (mix-up). Test the email/linking lifecycle: unverified email, pre-account collision, confused-deputy linking across browsers, identifier change invalidating old tokens, and whether two OPs with the same email merge. Finally step-up: can an OP path skip MFA, and are <code>acr</code>/<code>amr</code>/<code>auth_time</code> enforced when <code>acr_values</code>/<code>max_age</code> were requested?</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Create or take over a session you shouldn't have: log in under the victim's local account via a substituted token or an email-keyed merge; attach your OP identity to their account through the linking flow; or elevate without the required <code>acr</code>/<code>amr</code>. Capture the mutated token or the callback that did it, and the resulting authenticated session. Use only tester accounts, and don't forge production OP signatures — replay against a lab OP or a local RP build.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b><code>alg=none</code>, algorithm-allowlist and wrong-key failures are <em>JWT</em> findings (Chapter 6), not OIDC claim checks — keep the matrix on authentication claims. <code>iat</code> validation is optional and <code>nbf</code> isn't an ID-Token requirement unless documented, so don't flag their absence. An RP that accepts a valid, correctly scoped token is fine. And account linking that completes only when the callback's <code>state</code>/<code>nonce</code> belongs to the same browser/session is working — a bearer <code>state</code> an attacker can move between browsers is the bug.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The RP validates <code>iss</code>, <code>aud</code>, <code>exp</code> and <code>nonce</code> (plus JWT signature) before any session; keys accounts on <code>(iss, sub)</code> and treats email as a contact attribute needing verification; binds linking/login to the user agent and session that started them; invalidates stale verification/reset/linking artifacts on identifier change; implements mix-up defences for multiple OPs; and enforces <code>acr</code>/<code>amr</code>/<code>auth_time</code> when requested. Then the RP is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A relying-party validation flaw is account takeover through the login the user trusts most — "sign in with" becomes "sign in as anyone", often silently and without touching the victim. Email-keyed merges and confused-deputy linking quietly bind an attacker's identity to a real user's account, and a skipped step-up means the OP path becomes the MFA bypass for the whole application.</div></div>
+</div>
+
+<h2><span class="num">03</span>The ID-token validation matrix — mutate one claim at a time</h2>
+<table>
+  <thead><tr><th>Mutation</th><th>Secure result</th><th>Why it matters</th></tr></thead>
+  <tbody>
+    <tr><td>Wrong <code>iss</code></td><td><b>Reject</b></td><td>A token from another/attacker OP must not be trusted</td></tr>
+    <tr><td>Wrong/missing <code>aud</code> (or odd <code>azp</code>)</td><td><b>Reject</b></td><td>A token minted for a different client is being reused</td></tr>
+    <tr><td>Expired <code>exp</code></td><td><b>Reject</b></td><td>Old tokens must not log anyone in</td></tr>
+    <tr><td>Replayed / missing <code>nonce</code></td><td><b>Reject</b></td><td>Binds the token to this login request; stops replay</td></tr>
+    <tr><td>Token from another tester account</td><td><b>No session as the victim</b></td><td>Substitution must not create the victim's session</td></tr>
+  </tbody>
+</table>
+<p class="muted">Two more that catch real RPs: send the <b>UserInfo</b> response for subject B while the ID Token's <code>sub</code> is A — the RP must correlate them. And in <b>discovery</b>, a metadata document whose <code>issuer</code> differs even by a trailing slash, scheme or case must be rejected by exact string match. Keep <code>alg=none</code> and signature/key attacks in the JWT lesson (Chapter 6); this matrix is only the OIDC authentication claims.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 285" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The OIDC relying party validating an ID token and binding the account to issuer and subject, with the two main failure modes">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The RP turns an ID Token into a local session — if it validates it</text>
+
+  <g>
+    <rect x="30" y="46" width="120" height="44" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="90" y="66" text-anchor="middle" font-weight="700">OP (Google)</text>
+    <text x="90" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">issues ID Token</text>
+  </g>
+  <text x="162" y="70" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="178" y="40" width="190" height="56" rx="6" fill="none" stroke="var(--accent)"/>
+    <text x="273" y="59" text-anchor="middle" font-weight="700">RP validates claims</text>
+    <text x="273" y="76" text-anchor="middle" fill="var(--muted)" font-size="11">iss · aud · exp · nonce · sig</text>
+    <text x="273" y="90" text-anchor="middle" fill="var(--muted)" font-size="11">key account on (iss, sub)</text>
+  </g>
+  <text x="380" y="70" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="396" y="46" width="214" height="44" rx="6" fill="var(--accent)" opacity="0.1" stroke="var(--accent)"/>
+    <text x="503" y="65" text-anchor="middle" font-weight="700">Local session created</text>
+    <text x="503" y="81" text-anchor="middle" fill="var(--muted)" font-size="11">only after every check passes</text>
+  </g>
+
+  <!-- failure 1: email key -->
+  <g>
+    <rect x="30" y="120" width="285" height="70" rx="8" fill="none" stroke="var(--accent)" opacity="0.75"/>
+    <text x="172" y="140" text-anchor="middle" font-weight="700" fill="var(--accent)">Failure 1 — keyed on email</text>
+    <text x="172" y="160" text-anchor="middle" fill="var(--muted)" font-size="11">attacker's OP asserts victim@corp (unverified</text>
+    <text x="172" y="173" text-anchor="middle" fill="var(--muted)" font-size="11">or from another OP) → merged into victim's account</text>
+    <text x="172" y="186" text-anchor="middle" font-size="11" fill="var(--accent)">takeover · fix: key on (iss, sub)</text>
+  </g>
+
+  <!-- failure 2: confused deputy -->
+  <g>
+    <rect x="325" y="120" width="285" height="70" rx="8" fill="none" stroke="var(--accent)" opacity="0.75"/>
+    <text x="467" y="140" text-anchor="middle" font-weight="700" fill="var(--accent)">Failure 2 — confused-deputy link</text>
+    <text x="467" y="160" text-anchor="middle" fill="var(--muted)" font-size="11">attacker's callback (state they hold) delivered to</text>
+    <text x="467" y="173" text-anchor="middle" fill="var(--muted)" font-size="11">victim's logged-in browser → attacker ID attached</text>
+    <text x="467" y="186" text-anchor="middle" font-size="11" fill="var(--accent)">fix: bind to the UA/session that started it</text>
+  </g>
+
+  <rect x="30" y="210" width="580" height="54" rx="8" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="320" y="232" text-anchor="middle" font-weight="700">OAuth = authorization (got a token) · OIDC = authentication (who the user is)</text>
+  <text x="320" y="251" text-anchor="middle" fill="var(--muted)" font-size="11">"the OAuth flow worked" is not "the user is authenticated" — the RP's claim validation is what makes it true</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — run the ID-token matrix</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>OIDC needs an RP and an OP, so this is a <b>Burp</b>/<b>jwt_tool</b> test against an app you're authorized to assess, ideally with a <em>lab</em> OP (Keycloak in Docker) so you can mint and mutate tokens. <code>jwt_tool</code> decodes and tampers the ID Token; <code>curl.exe</code> hits the discovery and UserInfo endpoints. Use only tester accounts, and don't forge production OP signatures — replay against a lab OP or a local RP build. The PortSwigger lab below gives you the dynamic-client-registration SSRF safely.</p></div>
+
+<ol class="steps">
+  <li><b>Map the OIDC surface (beat 2)</b>
+<pre><code>curl.exe -s https://op.lab.test/.well-known/openid-configuration | python -m json.tool</code></pre>
+<p class="explain">Pull the discovery document and record <code>issuer</code>, <code>jwks_uri</code>, <code>authorization_endpoint</code> and <code>token_endpoint</code>. Identify which flow you're testing — external login, identity linking, or email-trusting recovery — because each has different abuse cases.</p></li>
+
+  <li><b>Decode a legitimate ID Token</b>
+<pre><code>python jwt_tool.py &lt;id_token&gt;</code></pre>
+<p class="explain">Read the claims: <code>iss</code>, <code>aud</code>, <code>exp</code>, <code>nonce</code>, <code>sub</code>, <code>email</code>, <code>email_verified</code>. This is your baseline — every matrix test mutates exactly one of these and watches whether the RP still creates a session.</p></li>
+
+  <li><b>Run the claim mutations, one at a time</b>
+<pre><code><span class="c"># against a lab OP / local RP: re-sign with the lab key after each change</span>
+python jwt_tool.py &lt;id_token&gt; -T   <span class="c"># tamper mode: edit iss, then aud, then exp, then nonce</span></code></pre>
+<p class="explain">Wrong <code>iss</code> → reject. Wrong/missing <code>aud</code> → reject. Expired <code>exp</code> → reject. Replayed or missing <code>nonce</code> (when the RP sent one) → reject. Any mutation the RP accepts is a validation gap — the RP is trusting an identity claim it never properly checked.</p></li>
+
+  <li><b>Test the account key: (iss, sub) vs email (ties to 4.4)</b>
+<pre><code><span class="c"># with a lab OP: set email_verified=false, or assert the victim's email from a 2nd OP</span></code></pre>
+<p class="explain">The 4.4 lesson made concrete: if the RP merges or creates accounts from an <em>email</em> claim — especially an unverified one, or one from a different OP — you attach your login to the victim's account. A sound RP keys on <code>(iss, sub)</code> and treats email as a contact attribute needing verification. This is the classic social-login takeover.</p></li>
+
+  <li><b>Test confused-deputy account linking</b>
+<pre><code><span class="c"># log in as victim V in browser 1; in browser 2 get an attacker OP callback (state bound to A)</span>
+<span class="c"># deliver that callback URL to V's browser — does the RP attach A's identity to V?</span></code></pre>
+<p class="explain">The linking transaction must be bound to the <em>same</em> browser and RP session that started it, not just to a bearer <code>state</code> an attacker can move between browsers. If delivering the attacker's callback to the victim's session attaches the attacker's OP identity, that's a confused-deputy account-linking takeover. Check the callback response itself — it should error with no session change.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You mapped the surface, ran the full claim matrix, tested the account key and the linking flow, and (if requested) checked <code>acr</code>/<code>max_age</code> step-up enforcement. Any accepted mutation, an email-keyed merge, or a movable-callback link is account takeover — a critical for the TCS template, with the mutated token or callback and the resulting session as proof. Where the RP validates every claim, keys on <code>(iss, sub)</code>, and binds linking to the session, write "OIDC relying party sound." That closes Chapter 4.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s https://op.lab.test/.well-known/openid-configuration'>
+    <p class="task-text"><b>1.</b> Retrieve the OIDC discovery document to map the issuer and endpoints.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"\\.well-known/openid-configuration|openid-configuration", "ok":"Hits the discovery endpoint", "miss":"Request /.well-known/openid-configuration"} ]
+    </script>
+    <p class="model-note">Record <code>issuer</code>, <code>jwks_uri</code>, <code>authorization_endpoint</code>, <code>token_endpoint</code> — the RP must pin the issuer by exact match.</p>
+  </div>
+  <div class="task" data-model='python jwt_tool.py ID_TOKEN -T   (tamper iss, aud, exp, nonce one at a time)'>
+    <p class="task-text"><b>2.</b> Decode and tamper an ID Token's claims to run the validation matrix.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"jwt_tool|jwt-tool|jwt\\.io|jwt", "ok":"Uses a JWT tool", "miss":"Use jwt_tool (or decode the JWT)"},
+        {"re":"-T|tamper|edit|modify|mutate", "ok":"Tampers the token", "miss":"Tamper the token claims"},
+        {"re":"iss|aud|exp|nonce|claim", "ok":"Targets the OIDC claims", "miss":"Mutate iss / aud / exp / nonce" } ]
+    </script>
+    <p class="model-note">Change one claim per test; each of wrong <code>iss</code>/<code>aud</code>, expired <code>exp</code>, replayed <code>nonce</code> must be rejected.</p>
+  </div>
+  <div class="task" data-model='With a lab OP set email_verified=false (or assert the victim email from a second OP) and attempt login/link to test (iss,sub) keying'>
+    <p class="task-text"><b>3.</b> Describe the test that proves whether the RP keys accounts on email instead of <code>(iss, sub)</code>.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"email|email_verified|verified", "ok":"Targets the email claim", "miss":"Manipulate the email / email_verified claim"},
+        {"re":"iss.?sub|sub|issuer|second OP|another OP|link|merge", "ok":"Tests account keying/linking", "miss":"Test whether it merges on email vs (iss, sub)"},
+        {"re":"victim|another|attacker|lab OP", "ok":"Uses a distinct identity", "miss":"Assert a victim/other identity from a controlled OP"} ]
+    </script>
+    <p class="model-note">If an unverified or cross-OP email merges into the victim's account, that's social-login account takeover.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. What makes an application an OpenID Connect relying party rather than just an OAuth client?</p>
+    <ol class="q-options">
+      <li>It uses HTTPS for the authorization request</li>
+      <li>It stores the access token in a secure cookie</li>
+      <li>It accepts an ID Token or identity claims to create or recover a local session</li>
+      <li>It requests more than one OAuth scope</li>
+    </ol>
+    <div class="q-explain">OAuth is authorization; OIDC adds authentication. An app that turns an ID Token, UserInfo claims or a social-login assertion into a logged-in user is a relying party and must validate those claims.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">2. Which set of ID-Token claims must the RP validate before creating a session?</p>
+    <ol class="q-options">
+      <li><code>iat</code>, <code>nbf</code> and <code>jti</code> only</li>
+      <li><code>iss</code>, <code>aud</code>, <code>exp</code>, and <code>nonce</code> (when sent)</li>
+      <li>Only the <code>email</code> and <code>name</code> claims</li>
+      <li>Only the token's length and encoding</li>
+    </ol>
+    <div class="q-explain">OIDC Core requires validating issuer, audience, expiry and the nonce (plus the JWT signature). <code>iat</code> is optional and <code>nbf</code> isn't required unless documented.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">3. Why should an RP key local accounts on <code>(iss, sub)</code> rather than on the email claim?</p>
+    <ol class="q-options">
+      <li>Because email addresses are too long to index efficiently</li>
+      <li>Because <code>sub</code> values are always human-readable</li>
+      <li>Because email claims are encrypted and can't be compared</li>
+      <li>Because an email can be unverified or asserted by another OP, letting an attacker merge into a victim's account</li>
+    </ol>
+    <div class="q-explain">Email isn't a stable primary key — a malicious or different OP can assert it, and unverified emails can be set freely. <code>(iss, sub)</code> is the stable, OP-scoped identity.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">4. In a discovery document, the <code>issuer</code> differs from the expected one only by a trailing slash. What must the RP do?</p>
+    <ol class="q-options">
+      <li>Reject it — the issuer must match by exact string comparison</li>
+      <li>Accept it, since a trailing slash is cosmetic</li>
+      <li>Follow whichever <code>token_endpoint</code> the document lists</li>
+      <li>Merge the two issuers into a single trusted entry</li>
+    </ol>
+    <div class="q-explain">The RP must compare the issuer by exact string match and pin the expected value; even a trailing slash, scheme or case difference must be rejected, and attacker-controlled endpoints must never be followed.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. What's the fix for confused-deputy account linking?</p>
+    <ol class="q-options">
+      <li>Use a longer <code>state</code> value in the callback URL</li>
+      <li>Bind the linking transaction to the user agent and RP session that started it, not just a movable <code>state</code></li>
+      <li>Email the user a copy of the ID Token after linking</li>
+      <li>Allow linking only from mobile devices</li>
+    </ol>
+    <div class="q-explain">If <code>state</code> is just a bearer value, an attacker can deliver their callback to the victim's session. The link must be bound to the same browser/session (and <code>nonce</code>/PKCE verifier) that began it.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 4.8)</span> How is validating an ID Token the same principle as the SAML signature check in 4.8?</p>
+    <ol class="q-options">
+      <li>Both require the RP/SP to verify the proof and its claims before trusting the identity it carries</li>
+      <li>Both require the user to re-enter their password</li>
+      <li>Both only protect against brute-force attacks</li>
+      <li>Both store the token in the browser cache</li>
+    </ol>
+    <div class="q-explain">SAML's SP verifies the signed assertion; OIDC's RP verifies the signed ID Token and its claims. Same principle across the chapter: verify what you trust — signature plus the conditions that scope it.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 4.4)</span> How does the 4.4 lesson "an email claim isn't proof of ownership" show up in OIDC?</p>
+    <ol class="q-options">
+      <li>It forces every ID Token to expire within one minute</li>
+      <li>It means the RP must send an SMS code after login</li>
+      <li>An RP that creates or merges accounts from an email claim lets an attacker take over by asserting that email</li>
+      <li>It prevents the OP from issuing a refresh token</li>
+    </ol>
+    <div class="q-explain">Same idea, new context: trusting an email claim (especially unverified, or from another OP) to identify a local account is account takeover. Treat email as a contact attribute needing verification; key on <code>(iss, sub)</code>.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What's the difference between OAuth and OpenID Connect, and why does it matter for testing?</p>
+  <p class="ivsay">"OAuth is delegated authorization — it lets an app obtain a token to act on a resource. OpenID Connect layers authentication on top: the OP issues an ID Token that tells the relying party <em>who</em> the user is, and the RP creates a local session from it. It matters because 'the OAuth flow completed' only proves the app got a token, not that the user is authenticated. The security lives in the RP correctly validating the ID Token's claims before trusting the identity — which is a different test from the OAuth grant and redirect-URI issues."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test an OIDC relying party?</p>
+  <p class="ivsay">"I map the surface — the discovery document, the ID Token, UserInfo, and whether it's login, linking, or email-trusting recovery. Then I run the ID-token matrix against a lab OP or local build, mutating one claim at a time: wrong <code>iss</code>, wrong or missing <code>aud</code>, expired <code>exp</code>, replayed or missing <code>nonce</code>, and a token substituted from another account — each must be rejected. I check UserInfo <code>sub</code> correlation, issuer pinning and OP mix-up, the account key — <code>(iss, sub)</code> versus email — the account-linking flow for confused-deputy attacks, and whether <code>acr</code>/<code>amr</code>/<code>auth_time</code> are enforced for step-up. Signature and <code>alg=none</code> I handle as JWT tests."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">The RP correctly rejects a token with a bad signature. Is its authentication safe?</p>
+  <p class="ivsay">"No — signature verification is necessary but not sufficient, and it's really a JWT concern. A correctly signed token can still be wrong for this login: the wrong audience, an expired token, a replayed nonce, or a token for another subject. And even with perfect token validation, the RP can key accounts on email and merge an attacker in, or have a confused-deputy linking flow. So a good signature is the start; I still run the full claim matrix, check the account key is <code>(iss, sub)</code>, and test linking binding before I call the RP safe."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an OIDC relying party be built securely?</p>
+  <p class="ivsay">"Validate the ID Token per OIDC Core — <code>iss</code>, <code>aud</code>, <code>exp</code>, and <code>nonce</code> when used — with proper JWT signature and algorithm checks, before creating any session. Key local accounts on <code>(iss, sub)</code> and treat email as a contact attribute that needs verification before linking or recovery. Bind account-linking and login transactions to the user agent and session that started them, and invalidate outstanding verification, reset and linking artifacts when the primary identifier changes. Pin the issuer by exact match, implement mix-up defences for multiple OPs, and enforce <code>acr</code>/<code>amr</code>/<code>auth_time</code> whenever you request step-up or a recent login."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client's app lets users "sign in with Google" and creates the local account from the Google <code>email</code> claim. What do you test and report?</p>
+  <p class="ivsay">"I'd test whether it keys on email rather than <code>(iss, sub)</code>, and whether it trusts unverified or cross-OP email. On a lab OP I'd assert a victim's email — unverified, or from a second provider — and see if it logs me into or merges with the victim's local account. If it does, that's social-login account takeover: an attacker who can get any OP to assert the victim's email owns their account. I'd capture the token and the resulting session, rate it critical, and recommend keying on <code>(iss, sub)</code>, requiring <code>email_verified</code> before any linking, and never auto-merging two OPs that share an email."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#authn">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Stand up a Keycloak lab OP (or use an in-scope RP you own), capture a real ID Token, and paste its decoded claims. We'll run the full validation matrix together, test whether the app keys on email or <code>(iss, sub)</code>, and write any accepted mutation up as a social-login account-takeover finding for the TCS template. This is the last lesson — we'll also pull the whole chapter together with the cheat sheet.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/08-Authentication/13-OpenID_Connect_Relying_Party/">WSTG 8.13 — OpenID Connect Relying Party</a>. ~15 minutes. The "ID Token Validation Matrix" and "Email and Account-Linking Lifecycle" sections are the core; read them alongside Chapter 6's JSON Web Tokens for the signature side and Chapter 5's OAuth Weaknesses for the grant-type side.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/oauth/openid/lab-oauth-ssrf-via-openid-dynamic-client-registration">SSRF via OpenID dynamic client registration</a> <span class="lvl lvl-P">Practitioner</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">An OpenID-specific lab abusing dynamic client registration. A PortSwigger lab needs a free Academy account. For the account-takeover side, pair it with PortSwigger's OAuth labs (covered in Chapter 5) and a local Keycloak RP for the ID-token matrix.</p>
+</div>
+
+<div class="next">
+  <a href="0009-passkeys-webauthn.html">← 4.9 · Passkeys &amp; WebAuthn</a>
+  <span class="muted">Next: Chapter 5 · Authorization</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 4 complete</span>
+  <p>That's all ten Authentication lessons. You can now hunt default and weak credentials and test lockout (4.1), bypass the schema (4.2), judge remember-me and caching (4.3), assess password policy and security questions (4.4), break password change and reset (4.5), find weaker alternative channels (4.6), bypass MFA (4.7), and test the three modern SSO/identity standards — SAML (4.8), passkeys/WebAuthn (4.9) and OIDC (4.10). The thread through all of it: verify what you trust, and remember an attacker takes the weakest path in. Next is <strong>Chapter 5 · Authorization</strong> — once you <em>are</em> authenticated, what are you actually allowed to do? Want a quick interleaved review of Chapter 4 first?</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

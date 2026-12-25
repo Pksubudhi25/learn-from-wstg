@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.18 · WSTG-INPV-12/13/27 · Format strings, incubated bugs &amp; ReDoS</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 7 · Injection</a>
+  <span>›</span><span>Lesson 7.18</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 7 · Injection · Lesson 7.18 · WSTG-INPV-12 + 13 + 27</p>
+<h1>Format strings, incubated bugs &amp; ReDoS</h1>
+<p class="subtitle">Three tail-end injections: a specifier that leaks memory, a payload that detonates later, and a regex that hangs the CPU.</p>
+<div class="meta">
+  <span><b>Time</b> ~45 min</span>
+  <span><b>You'll be able to</b> inject format specifiers, recognise incubated (stored/second-order) vulnerabilities, and detect catastrophic regex backtracking</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/11-Injection/09-Format_String_Injection/">WSTG Format String Injection</a> + <a href="https://wstg.owasp.org/latest/11-Injection/25-Regular_Expression_Denial_of_Service/">ReDoS</a> + <a href="https://wstg.owasp.org/latest/11-Injection/">Injection chapter (incubated)</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> these are the ones most testers skip, so finding them stands out. A format-string sink can leak secrets (Python <code>str.format</code> reaching config) or crash a service. An incubated bug is the stored/second-order payload a point-and-shoot scanner never connects — you plant it in one request and it fires in another, often in an admin context. ReDoS is a one-request denial of service that takes a whole Node event loop down.
+  <strong>Interviews:</strong> "What's a second-order injection?" and "Why does <code>(a+)+</code> hang?" are the depth questions that show you understand injection beyond the obvious sinks.
+  <strong>OSCP:</strong> a Python format-string that reaches <code>__globals__</code> can leak a secret key — a quiet but real foothold.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (7.1 &amp; 7.5)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In stored XSS (7.1) the payload executed when <em>another</em> page rendered it. How is that the same shape as an "incubated" vulnerability?</li>
+    <li>In command injection (7.5) you confirmed with a time delay. Why is a <em>time</em> signal also the natural detector for ReDoS?</li>
+    <li>Why is a denial-of-service test something you run carefully, with a time cap, and only with permission?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Both are second-order: the injection is stored on one request and detonates later when a different function processes it — stored XSS is one species of incubated bug. 2. Catastrophic backtracking makes the match take exponentially longer as input grows, so rising response time is the tell — just like a blind time-based probe. 3. Because it can take the service down for real users; you probe with small inputs, a strict timeout, and stop at the first clear super-linear jump, with the owner's agreement.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: three injections that don't look like injections</h2>
+<p>The chapter closes with three bugs that share the injection DNA but fire in unusual ways. <strong>Format string injection</strong> (11.12) is user input used <em>as</em> a format string — <code>printf(userName)</code> in C, or a user-controlled template in Python <code>str.format</code>. Extra conversion specifiers (<code>%s</code>, <code>%x</code>, <code>%n</code>) read or write memory in C, or in Python leak other variables in the formatting context, up to a secret key. <strong>Incubated vulnerability</strong> (11.13) is the second-order / stored class: you inject a payload in one request, it's stored, and it detonates later when a <em>different</em> function reads it — stored XSS, stored SQLi, a poisoned log that an admin tool parses. <strong>ReDoS</strong> (11.27) is regular-expression denial of service: a pattern with nested or overlapping quantifiers backtracks catastrophically on crafted input, so a short string pins the CPU for seconds and (on a single-threaded runtime like Node) blocks everyone. Three different sinks — a format function, a deferred reader, a regex engine — one theme: untrusted input reaching an interpreter that does more with it than the developer expected.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Test format strings, incubated bugs &amp; ReDoS — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether user input is used as a format string (leaking or corrupting memory/variables), whether a stored payload detonates later in a different function (incubated/second-order), and whether any regex processing user input backtracks super-linearly enough to deny service.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Format strings: any value echoed through a formatting function — log messages, error text, <code>printf</code>-style output, Python <code>str.format</code>/f-strings built from input. Incubated: anywhere input is stored then rendered or processed elsewhere — profile fields shown in an admin panel, logs parsed by a tool, a name used later in a query. ReDoS: format-validated fields (email, URL, username), client-side <code>RegExp</code>/<code>pattern</code> attributes, search/filter features, and header parsers; check third-party regex library versions.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Format string: send conversion specifiers in a string field — <code>%s%s%s%n</code> or <code>%p%p%p</code> — and watch for a crash, a 500, a <code>MissingFormatArgumentException</code>, or leaked values. Incubated: store a unique marker payload in a field, then exercise the features that later read it and watch where it surfaces. ReDoS: send a short "evil" input (a long run of an accepted character then one that forces failure) and measure the response time against a baseline.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Format string: try the Python <code>str.format</code> leak <code>{event.__init__.__globals__[CONFIG][SECRET_KEY]}</code> and fuzz a specifier wordlist, comparing response sizes. Incubated: chain to the real sink — store an XSS/SQLi/log payload and trigger the admin/report function that processes it; think about which later consumer trusts the stored value. ReDoS: ramp input length (10, 14, 18, 20, 22…) one request at a time with a <code>--max-time</code> cap, watch for doubling, and test user-supplied patterns with a known-bad regex like <code>^(a+)+$</code>.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Format string: show leaked data or a reproducible crash tied to the specifiers (not an unrelated 500). Incubated: show the stored payload actually executing/processing in the second function — the admin panel pops the XSS, the report runs the SQL. ReDoS: show response time growing super-linearly with input length and stepping back down for benign input of the same length, reproduced. Capture request, response/timing and the downstream effect.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Format string: a 500 that is ordinary input rejection, not specifier processing; an app that returns errors with status 200, so you must compare response <em>sizes</em>. Incubated: a marker that is reflected immediately (that's first-order, test it there) rather than stored and deferred. ReDoS: timing jitter, a short input length limit that makes exploitation impractical, or a backtrack-limit that returns false (benign) rather than hanging — confirm with repeats.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Format strings use a constant format with input as an argument (<code>printf("%s", name)</code>), stored values are encoded/parameterised everywhere they are later read, and regexes run in linear time or under a strict timeout with length limits. You sent specifiers, planted and chased a stored marker, and ramped ReDoS inputs with no effect. Then record all three as tested and sound.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Format strings can leak secrets (a Python <code>SECRET_KEY</code>) or crash the service, and in C/Perl corrupt memory toward code execution. Incubated bugs carry the impact of their eventual sink — stored XSS in an admin panel is admin account takeover, stored SQLi is data compromise. ReDoS is a denial of service: one crafted request can block a whole Node event loop, taking the application offline for every user.</div></div>
+</div>
+
+<h2><span class="num">03</span>The three, with their probes</h2>
+<table>
+  <thead><tr><th>Bug</th><th>Probe / signature</th><th>What a hit looks like</th></tr></thead>
+  <tbody>
+    <tr><td><b>Format string</b> (11.12)</td><td><code>%s%s%s%n</code>, <code>%p%p%p%p</code>; Python <code>{...__globals__[CONFIG][SECRET_KEY]}</code></td><td>500 / <code>MissingFormatArgumentException</code> / segfault, or leaked values; compare response <em>sizes</em>, not just status</td></tr>
+    <tr><td><b>Incubated</b> (11.13)</td><td>store a unique marker payload, then trigger the later reader</td><td>the marker executes/processes in a <em>different</em> function (admin panel, report, log viewer)</td></tr>
+    <tr><td><b>ReDoS</b> (11.27)</td><td>evil input for an evil regex: <code>^(a+)+$</code> with <code>"a"×28 + "!"</code></td><td>response time doubles every 1–2 extra characters; benign input of the same length stays fast</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's format-string fuzz list mixes C-style specifiers and a Python <code>str.format</code> payload; it notes some apps return errors with status 200, so you compare response sizes. Risky regex patterns to spot in source: nested quantifiers <code>(a+)+</code>/<code>(a*)*</code>, overlapping alternation <code>(a|a)*</code>/<code>(a|ab)*</code>, and adjacent quantifiers over the same text <code>.*.*=.*</code>. The classic C fix is <code>printf("%s", userName)</code> instead of <code>printf(userName)</code>.</p>
+
+<div class="callout warn" style="margin:1rem 0;"><p><strong>Note on the incubated-vulnerability page.</strong> In the current WSTG "latest", the standalone <em>Incubated Vulnerability</em> test has been folded into the chapter rather than kept as its own page, so the primary-source link above points at the Injection chapter index. The concept — second-order / stored injection — is unchanged and still very much testable; treat stored XSS (7.1) and stored SQLi as its most common instances.</p></div>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 300" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Three tail-end injections: format specifier leaks memory, incubated payload detonates later, evil regex backtracks">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Three injections, three unusual sinks</text>
+
+  <g>
+    <rect x="20" y="38" width="190" height="120" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="115" y="57" text-anchor="middle" font-weight="700">Format string</text>
+    <rect x="35" y="68" width="160" height="22" rx="4" fill="var(--code-bg)" stroke="var(--rule)"/>
+    <text x="45" y="83" font-family="var(--mono)" font-size="9.5">name = "%s%s%n"</text>
+    <text x="115" y="108" text-anchor="middle" fill="var(--muted)" font-size="10">printf(name)</text>
+    <text x="115" y="124" text-anchor="middle" fill="var(--muted)" font-size="10">reads the stack</text>
+    <text x="115" y="146" text-anchor="middle" fill="var(--bad)" font-weight="700" font-size="10.5">leak / crash</text>
+  </g>
+
+  <g>
+    <rect x="225" y="38" width="190" height="120" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="320" y="57" text-anchor="middle" font-weight="700">Incubated (2nd-order)</text>
+    <rect x="240" y="68" width="75" height="22" rx="4" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="277" y="83" text-anchor="middle" font-size="9.5">store now</text>
+    <text x="320" y="83" text-anchor="middle" fill="var(--muted)" font-size="14">⋯</text>
+    <rect x="325" y="68" width="80" height="22" rx="4" fill="var(--bad-soft)" stroke="var(--bad)"/>
+    <text x="365" y="83" text-anchor="middle" font-size="9.5">fire later</text>
+    <text x="320" y="112" text-anchor="middle" fill="var(--muted)" font-size="10">admin panel / report</text>
+    <text x="320" y="127" text-anchor="middle" fill="var(--muted)" font-size="10">reads the stored value</text>
+    <text x="320" y="147" text-anchor="middle" fill="var(--bad)" font-weight="700" font-size="10.5">detonates elsewhere</text>
+  </g>
+
+  <g>
+    <rect x="430" y="38" width="190" height="120" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="525" y="57" text-anchor="middle" font-weight="700">ReDoS</text>
+    <rect x="445" y="68" width="160" height="22" rx="4" fill="var(--code-bg)" stroke="var(--rule)"/>
+    <text x="455" y="83" font-family="var(--mono)" font-size="9.5">^(a+)+$  vs  aaaa…a!</text>
+    <text x="525" y="108" text-anchor="middle" fill="var(--muted)" font-size="10">catastrophic</text>
+    <text x="525" y="123" text-anchor="middle" fill="var(--muted)" font-size="10">backtracking</text>
+    <text x="525" y="146" text-anchor="middle" fill="var(--bad)" font-weight="700" font-size="10.5">CPU pinned → DoS</text>
+  </g>
+
+  <text x="320" y="182" text-anchor="middle" fill="var(--accent)" font-weight="700" font-size="11.5">ReDoS detection = a timing curve</text>
+  <polyline points="60,270 150,266 230,260 290,250 330,232 355,200 370,178" fill="none" stroke="var(--bad)" stroke-width="2"/>
+  <line x1="60" y1="270" x2="600" y2="270" stroke="var(--rule)"/>
+  <line x1="60" y1="270" x2="60" y2="176" stroke="var(--rule)"/>
+  <text x="330" y="286" text-anchor="middle" fill="var(--muted)" font-size="10">input length →</text>
+  <text x="48" y="200" text-anchor="end" fill="var(--muted)" font-size="10" transform="rotate(-90 48 200)">time</text>
+  <text x="420" y="210" fill="var(--muted)" font-size="10">doubles every 1–2 chars = exponential</text>
+  <text x="430" y="250" fill="var(--muted)" font-size="10">cap each probe (--max-time) &amp; stop at ~2s</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — specifiers, a stored marker, and a timing curve</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows + WSL)</span><p>No PortSwigger/THM lab targets these three, so practise locally. Stand up a tiny vulnerable app in <code>wsl</code> — a Python endpoint that does <code>return template.format(**ctx)</code> for format strings, any app with a stored-then-displayed field for the incubated test, and an endpoint that validates input with an evil regex for ReDoS. Drive it with <code>curl.exe</code>. The ReDoS step can take a service down — run it only on your own lab, with a timeout, and with permission on anything else.</p></div>
+
+<ol class="steps">
+  <li><b>Format string — fire conversion specifiers (beat 3)</b>
+<pre><code><span class="c"># URL-encoded %s%s%s%n — if input is used AS a format string it errors or leaks</span>
+curl.exe -s "http://localhost:3000/userinfo?username=%25s%25s%25s%25n"</code></pre>
+<p class="explain"><code>%25</code> decodes to <code>%</code>, so the server sees <code>%s%s%s%n</code>. A 500, a <code>MissingFormatArgumentException</code>, or a segfault means your input is being treated as the format string, not an argument. Compare the response size to a benign <code>username=alice</code>, because some apps return errors with status 200.</p></li>
+
+  <li><b>Format string — the Python <code>str.format</code> secret leak</b>
+<pre><code><span class="c"># if the server does template.format(...), this walks to the app config</span>
+curl.exe -s "http://localhost:3000/userinfo?username={event.__init__.__globals__[CONFIG][SECRET_KEY]}"</code></pre>
+<p class="explain">Python's <code>str.format</code> lets a field expression traverse attributes, so a user-controlled template can reach <code>__globals__</code> and read the app's <code>SECRET_KEY</code>. A larger response containing config data confirms the leak — a high-impact information disclosure with no memory corruption needed.</p></li>
+
+  <li><b>Incubated — plant a marker, then trigger the later reader (beat 4)</b>
+<pre><code><span class="c"># store a unique XSS marker in a profile field now...</span>
+curl.exe -s http://localhost:3000/api/profile -X PUT --data "bio=&lt;script&gt;/*INC-7A3*/alert(1)&lt;/script&gt;"
+<span class="c"># ...then open the ADMIN view that renders user bios — that's where it detonates</span>
+curl.exe -s http://localhost:3000/admin/users</code></pre>
+<p class="explain">The injection and the execution are in <em>different</em> requests and often different privilege contexts. The unique tag <code>INC-7A3</code> lets you find exactly where the stored value surfaces. If the admin page renders it unescaped, that's stored XSS firing in an admin context — account takeover of a higher-privileged user.</p></li>
+
+  <li><b>ReDoS — establish a baseline, then ramp (beat 3)</b>
+<pre><code><span class="c"># time a benign input against an endpoint that validates with ^(a+)+$</span>
+curl.exe -s -o NUL -w "%{time_total}\n" --max-time 5 "http://localhost:3000/check?v=aaaaaaaaaa"</code></pre>
+<p class="explain"><code>-w "%{time_total}"</code> prints how long the request took; <code>--max-time 5</code> stops it hanging forever. Ten benign <code>a</code>s should return fast — that's your baseline. The evil regex <code>^(a+)+$</code> only explodes when the match ultimately <em>fails</em>.</p></li>
+
+  <li><b>ReDoS — drive the input to failure and watch time double</b>
+<pre><code><span class="c"># a long run of a's then a '!' forces the regex to backtrack catastrophically</span>
+curl.exe -s -o NUL -w "%{time_total}\n" --max-time 5 "http://localhost:3000/check?v=aaaaaaaaaaaaaaaaaaaaaaaaaaaa!"</code></pre>
+<p class="explain">The trailing <code>!</code> can't match <code>^(a+)+$</code>, so the engine tries every way to partition the <code>a</code>s — exponential work. Ramp the length (24, 26, 28…) one request at a time; if the time roughly doubles per extra character while a same-length benign input stays fast, that's catastrophic backtracking. Stop at the first clear jump — don't actually take the service down.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You fired format specifiers and a Python <code>str.format</code> leak, planted a stored marker and watched it detonate in the admin view, and drew a super-linear timing curve for the evil regex. If input had been a format <em>argument</em> not the format string, stored values had been encoded everywhere they're later read, and regexes ran in linear time with length caps, you'd write "tested, not vulnerable". Where they didn't, document the specifier output/leak, the stored-payload detonation point, and the timing curve in the TCS template — rating the <code>SECRET_KEY</code> leak and admin stored-XSS high.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the probe</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model="%s%s%s%n">
+    <p class="task-text"><b>1.</b> Write a classic C-style format-string detection payload using conversion specifiers.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"%", "ok":"Uses a conversion specifier", "miss":"Use % conversion specifiers"},
+        {"re":"%s|%x|%p", "ok":"Includes a read specifier", "miss":"Include a read specifier like %s, %x or %p"},
+        {"re":"%n", "ok":"Includes the write specifier %n", "miss":"Add %n to probe for a memory write"} ]
+    </script>
+    <p class="model-note">URL-encode the <code>%</code> as <code>%25</code> when sending it in a query string.</p>
+  </div>
+  <div class="task" data-model="^(a+)+$ with input aaaaaaaaaaaaaaaaaaaaaaaaaaaa!">
+    <p class="task-text"><b>2.</b> Name an evil regex and the shape of input that makes it backtrack catastrophically.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"\\(a\\+\\)\\+|\\(a\\*\\)\\*|nested", "ok":"Gives a nested-quantifier regex", "miss":"Use a nested-quantifier regex like (a+)+"},
+        {"re":"a{3,}|aaaa|long|run", "ok":"Uses a long run of the accepted char", "miss":"Feed it a long run of a's"},
+        {"re":"!|fail|mismatch|[^a]$", "ok":"Ends with a forcing-failure char", "miss":"End with a char that forces the match to fail, e.g. !"} ]
+    </script>
+    <p class="model-note">The failure at the end is what triggers the exponential backtracking.</p>
+  </div>
+  <div class="task" data-model="curl.exe -o NUL -w %{time_total} --max-time 5 http://localhost:3000/check?v=aaaaaaaaaaaaaaaaaaaa!">
+    <p class="task-text"><b>3.</b> Write a curl command that times a ReDoS probe and caps the request so it can't hang.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"time_total|-w ", "ok":"Measures response time", "miss":"Measure time with -w %{time_total}"},
+        {"re":"--max-time|-m ", "ok":"Caps the request duration", "miss":"Cap it with --max-time so it can't hang"},
+        {"re":"a{4,}|aaaa", "ok":"Sends an evil input", "miss":"Send a long run of a's as the input"} ]
+    </script>
+    <p class="model-note">Ramp the length one request at a time and stop at the first clear time jump.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. What makes <code>printf(userName)</code> a format-string vulnerability?</p>
+    <ol class="q-options">
+      <li>It always runs as root</li>
+      <li>User input is used as the format string, so specifiers like <code>%n</code>/<code>%s</code> are interpreted</li>
+      <li>It sends the username over HTTP</li>
+      <li>It stores the username in a cookie</li>
+    </ol>
+    <div class="q-explain">When input is the format string itself, conversion specifiers read the stack (<code>%x</code>/<code>%s</code>) or write memory (<code>%n</code>). The fix is <code>printf("%s", userName)</code> — input as an argument.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. What defines an incubated (second-order) vulnerability?</p>
+    <ol class="q-options">
+      <li>It only affects newly deployed applications</li>
+      <li>It requires two attackers working together</li>
+      <li>The payload is stored in one request and detonates later when a different function reads it</li>
+      <li>It is a vulnerability that fixes itself over time</li>
+    </ol>
+    <div class="q-explain">Injection and execution are separated in time and place — stored XSS firing in an admin panel is the classic example. Scanners that test one request at a time often miss it.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. Why does <code>^(a+)+$</code> hang on input like <code>"aaaa…a!"</code>?</p>
+    <ol class="q-options">
+      <li>The trailing <code>!</code> forces a mismatch, so the engine tries exponentially many ways to split the a's</li>
+      <li>The regex allocates infinite memory immediately</li>
+      <li>The input is too long to fit in a buffer</li>
+      <li>The engine contacts a remote server for each character</li>
+    </ol>
+    <div class="q-explain">Nested quantifiers create many equivalent ways to match the a's; when the final character can't match, the engine backtracks through all of them — catastrophic, exponential work.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. Why compare response <em>sizes</em>, not just status codes, when fuzzing format strings?</p>
+    <ol class="q-options">
+      <li>Because status codes are encrypted</li>
+      <li>Because size determines the TLS version</li>
+      <li>Because larger responses load faster</li>
+      <li>Because some apps return errors with status 200, so a size change reveals the leak/error</li>
+    </ol>
+    <div class="q-explain">WSTG notes apps that wrap errors in a 200; a bigger response (leaked data or an error body) is the real signal when the status is unhelpful.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Why is ReDoS especially damaging on a Node.js server?</p>
+    <ol class="q-options">
+      <li>Node regexes always run as administrator</li>
+      <li>Its single event loop blocks, so one hanging match stalls every request</li>
+      <li>Node cannot use regular expressions</li>
+      <li>Node automatically retries the regex forever</li>
+    </ol>
+    <div class="q-explain">A single-threaded event loop means a CPU-bound regex match freezes the whole process — one crafted request denies service to all users.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 7.1)</span> How does stored XSS relate to incubated vulnerabilities?</p>
+    <ol class="q-options">
+      <li>Stored XSS is a species of incubated bug — the payload is stored and fires later in another view</li>
+      <li>They are unrelated</li>
+      <li>Stored XSS only works on the same page it's submitted</li>
+      <li>Incubated bugs cannot involve JavaScript</li>
+    </ol>
+    <div class="q-explain">The incubated/second-order pattern — inject now, detonate later elsewhere — is exactly how stored XSS behaves, often in a higher-privilege admin view.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 7.5)</span> Why is a time signal the natural ReDoS detector, as it was for blind command injection?</p>
+    <ol class="q-options">
+      <li>Because regexes send their output by email</li>
+      <li>Because timing is the only thing HTTPS reveals</li>
+      <li>Because catastrophic backtracking makes response time grow with input length — a measurable, blind signal</li>
+      <li>Because the regex prints the time to the page</li>
+    </ol>
+    <div class="q-explain">Like a blind time-based command-injection probe, you infer the bug from rising response time as input grows — no visible output needed.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What is a format string vulnerability?</p>
+  <p class="ivsay">"It's when user input is used as the format string itself rather than as an argument — <code>printf(userName)</code> instead of <code>printf(\"%s\", userName)</code>. Conversion specifiers the attacker adds then get interpreted: <code>%x</code>/<code>%s</code> read the stack, <code>%n</code> writes memory in C and Perl. In Python, a user-controlled <code>str.format</code> template can traverse attributes to reach <code>__globals__</code> and leak a secret key. So it ranges from information disclosure and crashes to memory corruption."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test for these three?</p>
+  <p class="ivsay">"Format string: send <code>%s%s%s%n</code> and the Python <code>__globals__</code> payload in string fields and compare response sizes, since errors can be 200s. Incubated: plant a unique marker payload, then exercise the features that read it later — admin panels, reports, log viewers — and see where it detonates. ReDoS: identify regex-validated inputs, send a long run of an accepted character followed by a failing one against a pattern like <code>^(a+)+$</code>, and ramp the length with a timeout, watching for the time to double per extra character."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You get a 500 from a format-string probe. Finding or not?</p>
+  <p class="ivsay">"Not automatically. A 500 can just be ordinary input rejection. I need the error tied to the <em>specifiers</em> — a <code>MissingFormatArgumentException</code>, a segfault, or leaked stack/variable data that changes with the specifiers I send — and I compare response sizes because some apps wrap errors in a 200. For ReDoS the equivalent discriminator is proving the time curve: super-linear growth with input length, and a same-length benign input staying fast, reproduced — not a single slow response that could be jitter."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How are they fixed?</p>
+  <p class="ivsay">"Format strings: never pass user input as the format — use a constant format and input as an argument (<code>printf(\"%s\", x)</code>), and in Python don't let users control the template or use safe substitution. Incubated: encode or parameterise stored values at <em>every</em> point they're later read, not just where they're first shown — output-encode in the admin view too. ReDoS: avoid nested/overlapping quantifiers, use linear-time engines (RE2) or a regex timeout, cap input length, and don't run user-supplied regexes without limits."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A profile field is stored and later shown in an admin dashboard. What's your concern and test?</p>
+  <p class="ivsay">"My concern is an incubated/second-order injection — stored XSS that fires in the admin's higher-privilege context. I store a unique, tagged payload in the bio field, then get the admin view to render it and watch whether it executes unescaped. If it does, that's stored XSS leading to admin account takeover, which I rate high because the victim is privileged. I report both the injection request and the admin render point, and recommend output-encoding the field everywhere it's displayed — including the admin tool, which is the part teams forget."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#injection">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Build the tiny Python <code>str.format</code> endpoint, fire the <code>__globals__</code> payload, and paste what leaks. Then show me your ReDoS timing table (length vs seconds) — we'll confirm the curve is exponential and write the <code>SECRET_KEY</code> leak and the DoS as two TCS findings.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/11-Injection/09-Format_String_Injection/">WSTG Format String Injection</a> and <a href="https://wstg.owasp.org/latest/11-Injection/25-Regular_Expression_Denial_of_Service/">Regular Expression Denial of Service</a>, plus the <a href="https://wstg.owasp.org/latest/11-Injection/">Injection chapter index</a> for the incubated/second-order concept. ~12 minutes. Read the ReDoS risky-pattern list and the format-string fuzz guidance (compare response sizes) closely — they're the practical core.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="muted" style="margin:.25rem 0;">Neither PortSwigger Academy nor TryHackMe has a dedicated room for format-string, incubated, or ReDoS testing. Practise locally: a tiny Python <code>str.format</code> endpoint for the format-string leak; any stored-then-displayed field for the incubated/second-order test (re-use your stored-XSS lab from 7.1); and an endpoint validating with an evil regex like <code>^(a+)+$</code> for the ReDoS timing curve. Always cap your probes and never run the DoS against anything but your own lab.</p>
+</div>
+
+<div class="next">
+  <a href="0017-parser-tricks-unicode-json-differentials.html">← 7.17 · Parser tricks: Unicode and JSON differentials</a>
+  <span class="muted">Next: Chapter 8 · Error Handling</span>
+</div>
+
+<div class="callout mission" style="margin-top:1.5rem;">
+  <span class="label">🎉 Chapter 7 complete</span>
+  <p>That's the whole Injection chapter. You can now reason about injection as a <strong>class</strong> — untrusted input reaching an interpreter — across SQL and NoSQL, command and code, SSTI and SSRF and XXE (7.1–7.9), the non-SQL query languages and parameter/binding bugs (7.10–7.12), the message-boundary and object attacks (7.13–7.15), and the downstream, parser and tail-end injections you just finished (7.16–7.18). The habit is always the same: find where your input reaches an interpreter, prove it with a canary, speak that interpreter's dialect, and confirm the real effect before you report it. Next up is <strong>Chapter 8 · Error Handling</strong>: how the messages an app leaks when things go wrong become findings of their own. Want a short interleaved review of Chapter 7 first?</p>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

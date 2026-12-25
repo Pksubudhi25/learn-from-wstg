@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.3 · WSTG-CONF-04 · Admin interfaces</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 2 · Configuration &amp; Deployment</a>
+  <span>›</span><span>Lesson 2.3</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 2 · Configuration &amp; Deployment · Lesson 2.3 · WSTG-CONF-04</p>
+<h1>Admin interfaces</h1>
+<p class="subtitle">Find the panel that runs the app — then see whether anything is actually stopping you from using it.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> enumerate hidden admin, orchestration and CI/CD interfaces and test each for default credentials and unintended exposure</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/04-Enumerate_Infrastructure_and_Application_Admin_Interfaces/">WSTG 6.4</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> an admin panel reachable without authentication, or still on its vendor default password, is a top-severity finding and an OSCP staple. The modern versions are worse: a Jenkins script console, an unauthenticated Kubernetes Dashboard, or a Kong Admin API on port 8001 is effectively remote code execution over the whole deployment.
+  <strong>Interviews:</strong> "How would you find an admin interface that isn't linked anywhere?" and the follow-up "you found the login page — is that the finding?" test whether you separate <em>discovery</em> from <em>access</em>. The panel existing is not the vuln; reaching its functionality is.
+  <strong>OSCP:</strong> default-cred admin consoles and exposed management ports are among the most reliable footholds there are.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (1.5, 2.1 &amp; 2.2)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 1.5 you read <code>main.js</code> and saw the Angular routes, including an <code>administration</code> one. How is that the first step of this lesson?</li>
+    <li>In 2.2 you inferred <code>/user/edit</code> from <code>/user/view</code>. How does that same thinking find admin paths?</li>
+    <li>In 2.1 you probed <code>/actuator</code> and <code>/metrics</code>. Why are those "admin interfaces" too, not just info leaks?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. The SPA ships its whole route table; an <code>administration</code> route tells you the panel exists and where it lives — discovery for free. 2. Naming-scheme inference: <code>/app/user</code> implies <code>/app/admin</code>, <code>/app/manager</code>. 3. WSTG treats Spring Actuator as a management interface in its own right — <code>/actuator/env</code> leaks secrets and some versions let you reconfigure the app, so a reachable Actuator is an admin-interface exposure, not only a leak.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: discovery is half the test — access is the other half</h2>
+<p>Admin interfaces exist so privileged users can provision accounts, change the site, manipulate data and alter configuration. WSTG's test has two halves, and keeping them separate is the whole skill. First, <strong>discovery</strong>: admin functionality is often present but not linked — you find it by guessing paths (<code>/admin</code>, <code>/administrator</code>), reading the client source for admin links, consulting vendor defaults, checking alternate ports, and tampering hidden parameters or cookies. Second, <strong>access</strong>: for every interface you find, you check whether it's actually protected — default or weak credentials, reachable from a network or by a user it shouldn't be, or exposing privileged functionality with no authentication at all. The modern surface is bigger than a login page: cloud consoles, Kubernetes Dashboards, Spring Actuator, API gateway admin APIs, and CI/CD systems like Jenkins — the last of which, if exposed, is usually as good as code execution across every environment it deploys to.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every target.</p>
+<div class="method">
+  <div class="mhead">Enumerate admin interfaces — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Identify hidden administrator interfaces and functionality — including cloud, container-orchestration, API-management and CI/CD consoles — and check each discovered interface for default, weak or reused credentials, and for exposure to networks or users beyond those intended.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Guessable paths (<code>/admin</code>, <code>/administrator</code>, <code>wp-admin/</code>, Joomla <code>/administrator/index.php</code>, Tomcat <code>/manager/html</code>, phpMyAdmin); client source comments and links; vendor docs and default configs; alternate ports (Tomcat admin on <code>8080</code>); hidden fields or cookies (<code>&lt;input type="hidden" name="admin" value="no"&gt;</code>, <code>useradmin=0</code>); and modern consoles — Spring <code>/actuator</code>, Kubernetes Dashboard, Jenkins <code>/script</code>, Kong Admin API on <code>8001</code>.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Request the obvious paths (<code>/admin</code>, <code>/administrator</code>) and read the client source for admin routes/links. The single highest-yield move on an SPA: grep the JS bundle for an <code>admin</code>/<code>administration</code> route, exactly as in lesson 1.5.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Brute-force content with a <code>Web-Content</code> wordlist (ZAP Forced Browse, <code>ffuf</code>, or <code>nuclei</code> with <code>exposed-panels</code>/<code>default-logins</code>); enumerate framework-default admin paths; probe modern consoles (<code>/actuator/*</code>, the k8s Dashboard ingress, Jenkins <code>/script</code>, the Kong Admin port); and tamper hidden parameters or cookies to flip an interface on.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Finding the login page is <em>not</em> the finding. Confirm the interface is genuinely exploitable: it accepts a documented default credential, is reachable from a position it shouldn't be, or exposes privileged functionality with no auth at all. Demonstrate a privileged action or an unauthenticated load — then you have a finding.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A login page that exists but is properly authenticated and IP-restricted; a <code>403</code> that genuinely blocks; a panel that's public by design (a customer portal); a setup/first-run wizard that's already been completed; and a brute-force "hit" that's really a soft-<code>404</code>.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>You've enumerated classic and modern admin paths and alternate ports, read the source for links, tried a small authorized list of documented defaults, and confirmed every panel is authenticated, unreachable from your position, and free of default credentials. Record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>An unprotected admin interface is privileged control handed to an attacker — accounts, data and configuration. A CI/CD or orchestration console (Jenkins, Kubernetes Dashboard, a cloud console reached via leaked keys) is usually equivalent to remote code execution and theft of deployment credentials across every environment it touches.</div></div>
+</div>
+
+<h2><span class="num">03</span>Where admin panels hide, by platform</h2>
+<table>
+  <thead><tr><th>Platform</th><th>Typical interface / path</th><th>First check</th></tr></thead>
+  <tbody>
+    <tr><td><b>Generic app</b></td><td><code>/admin</code>, <code>/administrator</code>, <code>/login.php</code>, <code>/dbadmin</code></td><td>Reachable? Authenticated? IP-restricted?</td></tr>
+    <tr><td><b>WordPress / Joomla</b></td><td><code>wp-admin/</code>, <code>/administrator/index.php</code></td><td>Default or weak admin password; user enumeration.</td></tr>
+    <tr><td><b>Tomcat</b></td><td><code>/manager/html</code>, <code>/host-manager/html</code> (often port <code>8080</code>)</td><td>Default <code>tomcat</code>/<code>tomcat</code>; deploy-WAR = RCE.</td></tr>
+    <tr><td><b>Spring Boot</b></td><td><code>/actuator</code>, <code>/actuator/env</code>, <code>/actuator/heapdump</code></td><td>Reachable unauthenticated? Secrets in <code>/env</code>? (tie to 2.1)</td></tr>
+    <tr><td><b>Kubernetes</b></td><td>Dashboard ingress/NodePort, kubelet <code>10250</code>, etcd <code>2379</code></td><td>Anonymous access; over-privileged service account.</td></tr>
+    <tr><td><b>API gateway</b></td><td>Kong Admin API (<code>:8001</code>), Tyk/Apigee consoles</td><td>Unauthenticated by default on a separate port.</td></tr>
+    <tr><td><b>CI/CD</b></td><td>Jenkins <code>/login</code>, <code>/script</code>; GitLab/Argo CD admin</td><td>Anonymous read/build; script console = RCE.</td></tr>
+  </tbody>
+</table>
+<p class="muted">WSTG's parameter-tampering tell is worth memorising: a hidden field <code>&lt;input type="hidden" name="admin" value="no"&gt;</code> or a cookie <code>useradmin=0</code> is an invitation to flip the value — an admin interface gated by nothing more than client-side state.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 250" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="Discovery finds the admin interface, then three access checks decide whether it is a finding: default credentials, unintended exposure, or unauthenticated functionality">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">Discover the panel → then run three access checks</text>
+  <rect x="210" y="36" width="220" height="40" rx="6" fill="none" stroke="var(--rule)"/>
+  <text x="320" y="55" text-anchor="middle" font-weight="700">Admin interface discovered</text>
+  <text x="320" y="70" text-anchor="middle" fill="var(--muted)" font-size="11">paths · source · ports · params</text>
+  <text x="320" y="90" text-anchor="middle" fill="var(--muted)">↓ existence is NOT the finding ↓</text>
+  <g>
+    <rect x="30" y="104" width="180" height="58" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="120" y="126" text-anchor="middle" font-weight="700">1 · Default creds?</text>
+    <text x="120" y="144" text-anchor="middle" fill="var(--muted)" font-size="11">documented vendor logins,</text>
+    <text x="120" y="156" text-anchor="middle" fill="var(--muted)" font-size="11">never rotated</text>
+  </g>
+  <g>
+    <rect x="230" y="104" width="180" height="58" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="320" y="126" text-anchor="middle" font-weight="700">2 · Over-exposed?</text>
+    <text x="320" y="144" text-anchor="middle" fill="var(--muted)" font-size="11">reachable from the internet</text>
+    <text x="320" y="156" text-anchor="middle" fill="var(--muted)" font-size="11">or by a low-priv user</text>
+  </g>
+  <g>
+    <rect x="430" y="104" width="180" height="58" rx="6" fill="var(--accent)" opacity="0.12" stroke="var(--accent)"/>
+    <text x="520" y="126" text-anchor="middle" font-weight="700">3 · No auth at all?</text>
+    <text x="520" y="144" text-anchor="middle" fill="var(--muted)" font-size="11">privileged functions load</text>
+    <text x="520" y="156" text-anchor="middle" fill="var(--muted)" font-size="11">without logging in</text>
+  </g>
+  <rect x="120" y="186" width="400" height="44" rx="6" fill="var(--rule)" opacity="0.18" stroke="var(--rule)"/>
+  <text x="320" y="206" text-anchor="middle" font-weight="700">Any one true (and demonstrated) = finding</text>
+  <text x="320" y="223" text-anchor="middle" fill="var(--muted)" font-size="11">all false = "admin interface present, access control enforced"</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — find Juice Shop's admin panel, then test the door</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>Juice Shop up in Docker. <code>curl.exe</code> plus (in PowerShell) <code>Select-String</code> for grepping; <code>ffuf</code> from your toolkit with a SecLists <code>Web-Content</code> list. Juice Shop's admin area is a client-side Angular route — so discovery is a source-reading exercise, and the <em>access</em> check is the interesting part: the panel is reachable but its data is gated server-side, which teaches you the "present but protected" result.</p></div>
+
+<ol class="steps">
+  <li><b>Find the admin route in the SPA bundle (ties to 1.5)</b>
+<pre><code>curl.exe -s http://localhost:3000/main.js | Select-String "administration"</code></pre>
+<p class="explain">The Angular bundle ships every route, including <code>administration</code>. That one grep is the discovery step — you now know an admin interface exists and its client path (<code>/#/administration</code>), without it being linked anywhere in the UI.</p></li>
+
+  <li><b>Brute-force server-side admin paths too</b>
+<pre><code>ffuf -w Discovery/Web-Content/common.txt -u http://localhost:3000/FUZZ -ac</code></pre>
+<p class="explain">SPAs still have server endpoints. A <code>Web-Content</code> wordlist catches classic paths and API routes the bundle doesn't advertise; <code>-ac</code> auto-calibrates to filter Juice Shop's soft-<code>404</code> so you aren't drowned in false <code>200</code>s (the calibration habit from lesson 1.4).</p></li>
+
+  <li><b>Open the panel and watch the access check</b>
+<pre><code>curl.exe -i http://localhost:3000/rest/admin/application-version</code></pre>
+<p class="explain">The admin UI calls admin APIs. Hit one directly, unauthenticated, and read the response. This is beat 5 — testing <em>access</em>, not just existence. Does the privileged data load, or does the server reject you?</p></li>
+
+  <li><b>Interpret the result honestly</b>
+<p class="explain" style="font-family:var(--sans);">Juice Shop renders the admin <em>page</em> to anyone, but enforces authorization on the admin <em>data</em> server-side — so the sensitive endpoints reject an anonymous caller. That makes this a "present but protected" result here, which is the correct, honest write-up. The genuinely <em>unprotected</em> case — where the admin page loads and its functions work with no login — is exactly what the PortSwigger lab below gives you.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You discovered the interface (source + wordlist), checked it for default creds (Juice Shop's admin account is a separate credential-strength test), for over-exposure, and for unauthenticated functionality. Server-side authorization held, so you write "admin interface discovered at <code>/#/administration</code>; access control enforced on admin APIs." Had any check failed, you'd capture the unauthenticated load or the default-cred login as the evidence.</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='curl.exe -s http://localhost:3000/main.js | Select-String "administration"'>
+    <p class="task-text"><b>1.</b> Discover the admin route by grepping the SPA bundle for an admin/administration reference.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Fetches the bundle", "miss":"Use curl.exe to fetch main.js"},
+        {"re":"main\\.js", "ok":"Targets the JS bundle", "miss":"Fetch main.js"},
+        {"re":"admin|administration|Select-String|grep", "ok":"Searches for the admin route", "miss":"Grep the bundle for admin/administration"} ]
+    </script>
+    <p class="model-note">In Git Bash use <code>| grep -i admin</code> instead of <code>Select-String</code>.</p>
+  </div>
+  <div class="task" data-model="ffuf -w common.txt -u http://localhost:3000/FUZZ -ac">
+    <p class="task-text"><b>2.</b> Brute-force server-side paths for hidden admin endpoints, auto-filtering the soft-404.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"ffuf|gobuster|dirsearch", "ok":"Uses a content-discovery tool", "miss":"Use ffuf (or gobuster/dirsearch)"},
+        {"re":"-w", "ok":"Supplies a wordlist", "miss":"Provide a wordlist with -w"},
+        {"re":"FUZZ", "ok":"Marks the fuzz position", "miss":"Add the FUZZ keyword"},
+        {"re":"-ac|-fc|-fs|-fw", "ok":"Filters the soft-404", "miss":"Add -ac (or -fc/-fs/-fw) to filter the catch-all 200"} ]
+    </script>
+    <p class="model-note"><code>-ac</code> auto-calibrates; manual filters (<code>-fs</code>/<code>-fw</code>/<code>-fc</code>) work too once you've seen the soft-404's shape.</p>
+  </div>
+  <div class="task" data-model="curl.exe -i http://localhost:3000/rest/admin/application-version">
+    <p class="task-text"><b>3.</b> Test <em>access</em>: request an admin API endpoint unauthenticated and keep the status code visible.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"curl|Invoke-WebRequest", "ok":"Makes the request", "miss":"Use curl.exe"},
+        {"re":"-i|-v|--include", "ok":"Shows the status code", "miss":"Add -i so you can read the status (200 vs 401/403)"},
+        {"re":"admin", "ok":"Targets an admin endpoint", "miss":"Target an admin path/endpoint"} ]
+    </script>
+    <p class="model-note">The status code is the access check: a <code>200</code> with privileged data is the finding; a <code>401</code>/<code>403</code> is enforcement working.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="3">
+    <p class="q-text">1. You discover an admin login page at <code>/admin</code>. Is that, by itself, a finding?</p>
+    <ol class="q-options">
+      <li>Yes — any page at <code>/admin</code> is automatically a critical vulnerability</li>
+      <li>Yes — but only if the page uses HTTP rather than HTTPS</li>
+      <li>No — not until you show default creds, over-exposure, or unauthenticated access</li>
+      <li>No — admin pages are never in scope for a web assessment</li>
+    </ol>
+    <div class="q-explain">Discovery and access are separate. WSTG's test is to reveal the interface <em>and then</em> show privileged functionality is reachable — via default creds, exposure, or missing auth. The login page existing is only the start.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">2. Why is an exposed Jenkins or Kubernetes Dashboard rated so much higher than a typical app admin panel?</p>
+    <ol class="q-options">
+      <li>CI/CD and orchestration consoles hold deploy creds and can run arbitrary code</li>
+      <li>They always run on port 443 so they bypass firewalls</li>
+      <li>They are the only interfaces that use cookies for sessions</li>
+      <li>They automatically disable logging for every request</li>
+    </ol>
+    <div class="q-explain">WSTG flags these as especially high-impact: they typically hold deployment credentials and source access, and a script console or free job creation is equivalent to remote code execution across environments.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">3. A page contains <code>&lt;input type="hidden" name="admin" value="no"&gt;</code>. What does WSTG suggest?</p>
+    <ol class="q-options">
+      <li>The field is encrypted and cannot be altered by the client</li>
+      <li>Try changing the value — admin functionality may be gated on client state</li>
+      <li>The form is broken and should be reported as a bug, not a vuln</li>
+      <li>The field proves the site is fully hardened against tampering</li>
+    </ol>
+    <div class="q-explain">WSTG lists parameter/cookie tampering as a discovery vector: a hidden <code>admin=no</code> field or <code>useradmin=0</code> cookie is a prompt to flip the value and see whether privileged functionality turns on.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. Why check an alternate port such as <code>8080</code> when hunting admin interfaces?</p>
+    <ol class="q-options">
+      <li>Port 8080 is the only port browsers are allowed to use</li>
+      <li>Admin panels legally must run on a non-standard port</li>
+      <li>Higher ports are always faster to brute-force</li>
+      <li>Management interfaces often listen on a different port than the main app</li>
+    </ol>
+    <div class="q-explain">WSTG notes admin interfaces may appear on a different port on the host — Tomcat's manager on <code>8080</code> is the classic example — so the main app's port isn't the whole attack surface.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. Before trying a vendor-default password on a discovered console, what's the responsible constraint?</p>
+    <ol class="q-options">
+      <li>Try every password in a 10-million-entry leaked list at full speed</li>
+      <li>Keep to a small, documented default list unless broader brute force is authorized</li>
+      <li>Default creds are safe to spray because they aren't "real" brute force</li>
+      <li>Credential testing is never allowed in any engagement</li>
+    </ol>
+    <div class="q-explain">WSTG says to attempt documented defaults for that product/version but not to brute force beyond a small, documented list without authorization — and to watch for account lockout.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">6. <span class="muted">(from 2.2)</span> How does naming-scheme inference help find admin functionality?</p>
+    <ol class="q-options">
+      <li>It decrypts the admin session cookie automatically</li>
+      <li>It forces the server to list every directory it has</li>
+      <li>A found <code>/app/user</code> suggests also trying <code>/app/admin</code> and <code>/app/manager</code></li>
+      <li>It proves the admin panel must be on a subdomain</li>
+    </ol>
+    <div class="q-explain">The same inference that found backup siblings works here: apps name by function, so a user directory implies an admin/manager directory worth requesting directly.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">7. <span class="muted">(from 2.1)</span> Why does WSTG treat a reachable <code>/actuator/env</code> as an admin-interface finding, not just an info leak?</p>
+    <ol class="q-options">
+      <li>It's a management endpoint that can expose secrets and sometimes reconfigure the app</li>
+      <li>It only ever returns the server's uptime in seconds</li>
+      <li>It is required by the HTTP specification on every Java app</li>
+      <li>It encrypts the environment variables before returning them</li>
+    </ol>
+    <div class="q-explain">Spring Actuator endpoints are management interfaces: <code>/actuator/env</code> can expose credentials and some configurations allow changing log levels or state, so a reachable, unauthenticated Actuator is an admin-interface exposure, not merely a leak.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What makes an exposed administrative interface a security problem?</p>
+  <p class="ivsay">"An admin interface is concentrated privilege — it provisions accounts, changes the site, manipulates data and alters configuration. If it's reachable by someone who shouldn't have it, whether through missing authentication, a default password, or exposure to the wrong network, that person inherits all of that power. And the modern consoles — CI/CD, orchestration, cloud — are worse than a classic app panel, because they typically also mean code execution and theft of deployment credentials across every environment they touch."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you enumerate admin interfaces on a target?</p>
+  <p class="ivsay">"I discover first: request the obvious paths like <code>/admin</code> and <code>/administrator</code>, read the client source and comments for admin routes and links, check framework defaults — <code>wp-admin</code>, Tomcat's <code>/manager/html</code>, Joomla's <code>/administrator</code> — and alternate ports. Then I run a <code>Web-Content</code> wordlist with a tool like ffuf or ZAP's Forced Browse, and use nuclei's exposed-panels and default-logins templates to catch modern consoles — Actuator, the Kubernetes Dashboard, Jenkins, Kong's admin port. For each one I find, I run the access checks: documented default creds, whether it's reachable from a position it shouldn't be, and whether any privileged function loads with no auth."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You found an admin login that existing — how do you decide if it's actually a finding?</p>
+  <p class="ivsay">"The page existing isn't the vuln; a properly authenticated, IP-restricted admin login is working as intended. I look for one of three things and demonstrate it: it accepts a documented default or weak credential; it's reachable from a network or by a user that shouldn't reach it — including directly by IP even if it's not linked; or privileged functionality loads with no authentication at all. If none of those hold, I write 'admin interface present, access control enforced.' I also rule out soft-404s from the brute-force and setup wizards that are already completed."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should an admin interface be protected?</p>
+  <p class="ivsay">"Don't rely on it being unlinked — obscurity isn't access control. Require strong authentication, ideally with MFA, and change every default credential on install. Restrict it to the networks and users that genuinely need it — an internal-only panel should be unreachable from the internet, enforced at the network layer and by IP, not just hidden. Put management consoles like Actuator or a Kubernetes Dashboard behind authentication and on a separate, restricted interface, and make sure first-run setup wizards can't be re-triggered to claim an admin account after deployment."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">You reach a Jenkins instance that allows anonymous read and the <code>/script</code> console loads. What do you do?</p>
+  <p class="ivsay">"That's critical — the Groovy script console is remote code execution on the Jenkins host, which usually holds deployment credentials and source. I confirm it's genuinely reachable and that I can see it would execute, capturing the evidence, but I don't run arbitrary commands or pull secrets unless that's explicitly authorized and scoped — a benign, non-destructive proof is enough. Then I report it as remote code execution via an exposed CI/CD console, spell out the blast radius — every environment Jenkins deploys to — and recommend disabling anonymous access, enforcing authentication and authorization, and restricting the console to trusted admins."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#misconfig">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Run steps 1–3 against your Juice Shop and paste what the <code>main.js</code> grep finds and what the admin API endpoint returns unauthenticated — we'll decide together whether it's "present but protected" or a real exposure, and I'll show you how the PortSwigger lab's unprotected panel differs.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/04-Enumerate_Infrastructure_and_Application_Admin_Interfaces/">WSTG 6.4 — Enumerate Infrastructure and Application Admin Interfaces</a>. ~12 minutes. The "Modern Admin, API Management, Container, and CI/CD Interfaces" section is the part that separates a 2015 checklist from a 2026 engagement — read it closely.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/access-control/lab-unprotected-admin-functionality">Unprotected admin functionality</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">PortSwigger</span> <a href="https://portswigger.net/web-security/access-control/lab-unprotected-admin-functionality-with-unpredictable-url">Unprotected admin functionality with unpredictable URL</a> <span class="lvl lvl-A">Apprentice</span></p>
+  <p class="practice thm" style="margin:.25rem 0;"><span class="plabel">TryHackMe</span> <a href="https://tryhackme.com/room/owaspbrokenaccesscontrol">Broken Access Control</a> <span class="tier tier-F">Free</span></p>
+  <p class="muted" style="margin:.4rem 0 0;">The second PortSwigger lab shows why "unlinked" isn't "protected" — the URL leaks in <code>robots.txt</code> / JS. TryHackMe rooms marked Free / Premium; a PortSwigger lab needs a free Academy account.</p>
+</div>
+
+<div class="next">
+  <a href="0002-backup-unreferenced-files.html">← 2.2 · Old backup &amp; unreferenced files</a>
+  <a href="0004-http-methods.html">Next: 2.4 · HTTP methods →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>

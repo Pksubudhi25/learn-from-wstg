@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 6 · Session Management — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/06-session-management/index.html">Ch 6 · Session Management</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 6 · Session Management · WSTG-SESS-01 → 11</p>
+<h1>Session Management — cheat sheet</h1>
+<p class="subtitle">All six lessons on one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The session-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>can I become a user I'm not — by forging, stealing, planting, or outliving their session token?</b></p>
+<pre><code><span class="c"># 1. Read the token AND its wrapper (6.1) — value vs cookie flags</span>
+curl.exe -i http://localhost:3000/rest/user/login -H "Content-Type: application/json" \
+  --data "{email:admin@juice-sh.op,password:admin123}"     <span class="c"># Set-Cookie: Secure? HttpOnly? SameSite?</span>
+echo $JWT | cut -d. -f2 | base64 -d                        <span class="c"># payload is readable — never secret</span>
+
+<span class="c"># 2. Fixation (6.2): does the token change on login? / Exposure: forced HTTP, token-in-URL</span>
+curl.exe -c j.txt URL ; curl.exe -b j.txt -c j2.txt URL --data "..." ; fc j.txt j2.txt
+
+<span class="c"># 3. CSRF (6.3): is there a validated anti-CSRF token? build the auto-submit PoC</span>
+&lt;form action="https://app/change-email" method="POST"&gt;&lt;input name="email" value="evil@x"&gt;&lt;/form&gt;
+&lt;script&gt;document.forms[0].submit();&lt;/script&gt;
+
+<span class="c"># 4. Logout / timeout / concurrent (6.4): REPLAY the token after it should be dead</span>
+curl.exe -s URL/whoami -H "Authorization: Bearer $TOKEN"    <span class="c"># 200 after logout = not invalidated</span>
+
+<span class="c"># 5. Puzzling (6.5): entry point sets a session var a privileged page trusts (source review)</span>
+<span class="c">#    Hijacking: capture a valid cookie, replay from a clean client = you are the user</span>
+
+<span class="c"># 6. JWT (6.6): attack the signature</span>
+python3 jwt_tool.py $TOKEN -X a          <span class="c"># alg:none</span>
+python3 jwt_tool.py $TOKEN -X k -pk public.pem   <span class="c"># RS256 -> HS256 key confusion</span>
+hashcat -a 0 -m 16500 $TOKEN rockyou.txt         <span class="c"># weak HMAC secret</span></code></pre>
+<p class="muted"><b>Golden discipline:</b> a missing flag, a readable payload, a <code>role</code> you changed, a <code>200</code> response, or a token you replayed is <em>nothing</em> until you confirm the consequence — the cookie really travels over HTTP, the forged token really loads the admin page, the replayed token really acts as the victim.</p>
+
+<h2><span class="num">02</span>The six lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/06-session-management/0001-session-schema-cookie-attributes.html">6.1</a><br><span class="muted" style="font-weight:400;">SESS-01/02</span></td>
+      <td>Session schema &amp; cookie attributes</td>
+      <td>Split into <b>value</b> (random? clear-text? unsigned structure? decode the JWT payload) and <b>wrapper</b> (<code>Secure</code>, <code>HttpOnly</code>, <code>SameSite</code>, <code>Domain</code>/<code>Path</code>, <code>Expires</code>, <code>__Host-</code>). Confirm by consequence: <code>document.cookie</code> for HttpOnly, Sequencer for entropy. <b>A readable payload is leakage, not forgeability</b>.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/06-session-management/0002-session-fixation-exposed-variables.html">6.2</a><br><span class="muted" style="font-weight:400;">SESS-03/04</span></td>
+      <td>Session fixation &amp; exposed session variables</td>
+      <td>Fixation = token <b>not regenerated on login</b>: capture before, compare after; forced-cookie test across two browsers. Exposure: force HTTPS→HTTP, swap <code>POST</code>→<code>GET</code> (token in URL), check <code>Cache-Control: no-store</code>. <b>Full HSTS / <code>__Host-</code> prefix closes the network path</b>.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/06-session-management/0003-cross-site-request-forgery.html">6.3</a><br><span class="muted" style="font-weight:400;">SESS-05</span></td>
+      <td>Cross-site request forgery (CSRF)</td>
+      <td>Needs auto-sent creds + known request + session = browser-known info. Remove/alter the token, swap method, drop to <code>GET</code>. Build <code>&lt;img&gt;</code>/auto-submit <code>&lt;form&gt;</code> PoC; deliver to a victim session. <b>Read real <code>SameSite</code> — Lax allows top-level GET &amp; a 2-min POST window</b>. Bearer/custom-header = not CSRF-able.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/06-session-management/0004-logout-timeout-concurrent-sessions.html">6.4</a><br><span class="muted" style="font-weight:400;">SESS-06/07/11</span></td>
+      <td>Logout, timeout &amp; concurrent sessions</td>
+      <td>One move: <b>replay the token after it should be dead</b>. Logout must invalidate server-side (not just clear the cookie). Idle + absolute timeouts enforced server-side. <code>exp</code> tamper proves signature, not timeout — replay untampered after <code>exp</code>. Concurrency: limit / notify / revoke per requirement.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/06-session-management/0005-session-puzzling-hijacking.html">6.5</a><br><span class="muted" style="font-weight:400;">SESS-08/09</span></td>
+      <td>Session puzzling &amp; hijacking</td>
+      <td>Puzzling = one session var, two purposes: public entry point sets identity, privileged page trusts it → auth bypass (<b>source review surest</b>). Hijacking = capture a valid cookie (no <code>Secure</code>/HSTS) and replay from a clean client. Two browsers to beat fingerprint binding.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/06-session-management/0006-json-web-tokens.html">6.6</a><br><span class="muted" style="font-weight:400;">SESS-10</span></td>
+      <td>JSON Web Tokens</td>
+      <td><code>header.payload.signature</code>, base64url. Decode for leaked claims. Attack the signature: tamper-without-resign (<b>decode() vs verify()</b>), <code>alg:none</code>/<code>NoNe</code>, RS256→HS256 confusion (public key as HMAC secret), weak-secret brute-force, <code>kid</code>/<code>jku</code> injection. Confirm the forged token loads <code>/admin</code>.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every vuln</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every test, in every chapter</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>What are you actually looking for?</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b><code>Set-Cookie</code> (pre/post login), the token in cookie or <code>Bearer</code> header, anti-CSRF token or custom header, logout request, <code>exp</code> claim, session variables per context.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Read the whole <code>Set-Cookie</code> and decode the token; or capture one sensitive request and look for a validated anti-CSRF value.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Forge / replay / plant: tamper claims &amp; flags, forced-cookie, PoC the CSRF, replay past logout &amp; timeout, climb the JWT ladder (none → confusion → weak secret).</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Forged token loads the admin page · cookie travels over HTTP · replayed token acts as the victim · PoC changes the victim's data. Prove the consequence.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Signed-but-readable payload (leak, not forge); full-HSTS / <code>__Host-</code> closes fixation &amp; network-hijack; <code>SameSite</code> Lax exceptions; <code>exp</code> tamper proves signature; fingerprint binding; present-but-unvalidated CSRF token.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>Token random &amp; opaque, all flags set, login regenerates it, logout &amp; timeouts invalidate server-side, CSRF needs a validated token, every JWT forgery rejected and the secret strong.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Forged/stolen/planted/outlived token = account takeover with no password; against an admin = full application compromise.</div></div>
+</div>
+
+<h2><span class="num">04</span>Quick reference <span class="muted" style="font-weight:400;font-size:.8em;">— flags, CSRF defences, JWT attacks</span></h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>Secure</b></td><td>HTTPS only</td>
+        <td><b>HttpOnly</b></td><td>no <code>document.cookie</code></td></tr>
+    <tr><td><b>SameSite</b></td><td>Strict/Lax/None (CSRF)</td>
+        <td><b>__Host-</b></td><td>Secure + host-only + Path=/</td></tr>
+    <tr><td><b>CSRF fix</b></td><td>validated per-session token</td>
+        <td><b>+ defence</b></td><td>SameSite, custom header, re-auth</td></tr>
+    <tr><td><b>JWT: none</b></td><td><code>alg:none</code>/<code>NoNe</code>, strip sig</td>
+        <td><b>JWT: confusion</b></td><td>RS256→HS256, public key = secret</td></tr>
+    <tr><td><b>JWT: weak key</b></td><td>hashcat <code>-m 16500</code></td>
+        <td><b>JWT: no verify</b></td><td>change claim, keep sig</td></tr>
+    <tr><td><b>Fixation fix</b></td><td>regenerate ID on login</td>
+        <td><b>Logout fix</b></td><td>invalidate server-side</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical command</th></tr></thead>
+  <tbody>
+    <tr><td>curl.exe</td><td>read Set-Cookie, replay tokens, PoC requests</td><td><code>curl.exe -i URL</code> · <code>curl.exe -b jar.txt URL</code></td></tr>
+    <tr><td>Burp Repeater</td><td>replay a token after logout / past timeout</td><td>send request, edit cookie/Bearer, resend</td></tr>
+    <tr><td>Burp Sequencer</td><td>estimate session-token entropy</td><td>capture login response → analyze randomness</td></tr>
+    <tr><td>Burp JWT Editor</td><td>decode, tamper &amp; re-sign JWTs</td><td>BApp store extension; Inspector / JSON Web Token tab</td></tr>
+    <tr><td>jwt_tool</td><td>decode &amp; run every JWT attack</td><td><code>python3 jwt_tool.py $TOKEN -X a</code></td></tr>
+    <tr><td>hashcat</td><td>brute-force weak HMAC secret</td><td><code>hashcat -a 0 -m 16500 $TOKEN rockyou.txt</code></td></tr>
+    <tr><td>exploit server / PoC host</td><td>deliver a CSRF PoC to a victim session</td><td>PortSwigger "Store" + "Deliver to victim"</td></tr>
+    <tr><td>second browser / profile</td><td>replay cookie, beat fingerprint binding</td><td>load captured cookie into a clean profile</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>The token is the identity</b> — forging, stealing, planting or outliving it all equal account takeover; test the value <em>and</em> the cookie wrapper (6.1).</li>
+  <li><b>A JWT payload is readable, not secret</b> — signing proves integrity, not confidentiality; never put secrets or trust unverified claims (6.1, 6.6).</li>
+  <li><b>Confirm by consequence, never by absence</b> — a missing flag is proven when the cookie travels over HTTP or shows up in <code>document.cookie</code>, not by reading the header (6.1).</li>
+  <li><b>Fixation is one comparison</b> — token before login vs after; regenerate the ID on every privilege change (6.2).</li>
+  <li><b>CSRF is auto-sent credentials</b> — a bearer token or custom header isn't CSRF-able; the fix is a validated anti-CSRF token, with <code>SameSite</code> as defence-in-depth (6.3).</li>
+  <li><b>Never conclude "safe" from one failed PoC</b> — read the real <code>SameSite</code>, mind the Lax top-level-GET and 2-minute-POST exceptions, and retest (6.3).</li>
+  <li><b>Replay to prove a session is dead</b> — logout and timeouts must invalidate server-side; a cleared cookie or an <code>exp</code> tamper proves nothing (6.4).</li>
+  <li><b>Full HSTS / <code>__Host-</code> closes the network paths</b> — no forced-cookie fixation and no over-HTTP hijacking where cookie integrity holds (6.2, 6.5).</li>
+  <li><b>Puzzling is one variable, two meanings</b> — don't let a public flow write state a privileged page trusts; source review finds it fastest (6.5).</li>
+  <li><b>Verify, never just decode</b> — pin the algorithm server-side so <code>none</code> and RS→HS confusion die; use a strong secret and enforce <code>exp</code> (6.6).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/06-session-management/0006-json-web-tokens.html">← 6.6 · JSON Web Tokens</a>
+  <span class="muted">Chapter 6 complete · Next: Chapter 7 · Injection</span>
+</div>
+
+</main>
+</body>
+</html>

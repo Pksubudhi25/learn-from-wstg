@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 9 · Cryptography — Cheat Sheet</title>
+<link rel="stylesheet" href="../assets/course.css">
+<style>
+  .cheat-grid { font-size: .92rem; }
+  .cheat-grid td { vertical-align: top; }
+  .cheat-grid td:first-child { white-space: nowrap; font-weight: 700; }
+  .tells td code { font-size: .82rem; }
+  .rules li { margin-bottom: .35rem; }
+  @media print {
+    .no-print { display: none !important; }
+    body { font-size: 10.5pt; }
+    h2 { page-break-after: avoid; }
+    table, .panel, .method { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<nav class="topnav no-print">
+  <a href="../index.html">WSTG course</a>
+  <span>›</span><a href="../lessons/09-cryptography/index.html">Ch 9 · Cryptography</a>
+  <span>›</span><span>Cheat sheet</span>
+  <span class="spacer"></span>
+  <a href="../reference/interview-bank.html">Interview bank</a>
+  <a href="../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 9 · Cryptography · WSTG-CRYP-01 → 04</p>
+<h1>Cryptography — cheat sheet</h1>
+<p class="subtitle">Both lessons on one page. Print it, keep it next to the keyboard.</p>
+
+<h2><span class="num">01</span>The TLS-testing flow</h2>
+<p class="muted" style="margin-top:-.3rem;">One question runs through the chapter: <b>is the data actually protected in transit and at rest — and did the app pick a broken algorithm or leak a decryption side channel?</b></p>
+<pre><code><span class="c"># 1. Grade the server config (protocols + ciphers), fast</span>
+sslscan localhost:4443
+nmap --script ssl-enum-ciphers -p 4443 localhost
+docker run --rm -ti drwetter/testssl.sh https://host.docker.internal:4443
+
+<span class="c"># 2. Confirm a legacy protocol by hand (check your openssl supports it!)</span>
+openssl s_client -connect host:443 -tls1        <span class="c"># false negative if unsupported</span>
+
+<span class="c"># 3. Check the app's USE of TLS (13.3): redirect? HSTS? Secure cookie?</span>
+curl.exe -is -D - http://localhost:3000/login   <span class="c"># 200 over http = plaintext finding</span>
+
+<span class="c"># 4. Spot ECB: identical blocks -> identical ciphertext</span>
+python3 -c "import sys;sys.stdout.buffer.write(b'A'*32)" | openssl enc -aes-128-ecb -nosalt -K 00..ff | xxd
+
+<span class="c"># 5. Padding-oracle candidate? block-size multiple after base64</span>
+echo -n "Dg6W8OiWMIdVokIDH15T/A==" | base64 -d | wc -c   <span class="c"># 16 -> one block</span>
+padbuster http://TARGET "CIPHERTEXT" 16 -cookies "auth=CIPHERTEXT" -encoding 0
+
+<span class="c"># 6. Weak primitives in source/config (gray-box)</span>
+grep -rniE "md5|sha1|rc4|des|ecb|getInstance\(\"AES\"\)" ./src/</code></pre>
+<p class="muted"><b>Golden discipline:</b> a scanner hit, a single <code>BadPaddingException</code>, or an <code>http://</code> link is <em>nothing</em> until you confirm it — a weak protocol actually negotiated, a captured plaintext credential, or an oracle that recovers/forges plaintext. Rate by real-world exploitability, not by the tool's colour.</p>
+
+<h2><span class="num">02</span>The two lessons</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Lesson</th><th>Objective</th><th>Key moves &amp; tells</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><a href="../lessons/09-cryptography/0001-weak-tls-unencrypted-channels.html">9.1</a><br><span class="muted" style="font-weight:400;">CRYP-01/03</span></td>
+      <td>Weak TLS &amp; unencrypted channels</td>
+      <td>Three fronts: <b>server config</b> (only TLS 1.2/1.3, no RC4/CBC/EXPORT/NULL/compression), <b>certificate</b> (trusted, in date, RSA-3072/P-256/SHA-256, SAN matches host), <b>app use</b> (HSTS + http→https, <code>Secure</code> cookie, no mixed active content). 13.3: credentials/cookies/PII in clear text — Basic auth over HTTP, form <code>action="http://"</code>, missing <code>Secure</code> flag. Capture the flow; most protocol attacks are MitM-only, so <b>rate by exploitability</b>.</td>
+    </tr>
+    <tr>
+      <td><a href="../lessons/09-cryptography/0002-padding-oracle-weak-primitives.html">9.2</a><br><span class="muted" style="font-weight:400;">CRYP-02/04</span></td>
+      <td>Padding oracle &amp; weak primitives</td>
+      <td>Oracle: client-handled ciphertext, base64 len = block-size multiple; flip a bit in block <code>b-1</code>, compare responses for <b>3 states</b> (ok / garbled / bad-padding) by message, status, length or timing; confirm with <code>padbuster</code> (decrypt + forge). Primitives: MD5/SHA-1, RC4/DES/Blowfish, <b>ECB</b>, <code>getInstance("AES")</code>→ECB, predictable IV / reused GCM nonce, RSA w/o OAEP, JWT <code>alg:none</code>. Fix = AEAD / encrypt-then-MAC. <b>RSA-ECB is harmless</b>.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2><span class="num">03</span>The Methodology card <span class="muted" style="font-weight:400;font-size:.8em;">— the standing structure for every vuln</span></h2>
+<div class="method">
+  <div class="mhead">Walk this top to bottom on every test, in every chapter</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Confirm data is protected in transit (TLS config, cert, app use) and at rest (strong algorithms, no decryption side channel).</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>Every TLS port + the cert; HSTS, <code>Secure</code> flag, <code>http://</code> actions, Basic auth. Client-handled ciphertext (cookies/tokens, block-size multiples); weak-algo strings in config/source.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Scan TLS (testssl/sslscan/nmap). Request login over <code>http://</code>. Encrypt repeated blocks for ECB. Flip a bit in block <code>b-1</code> for the oracle. Grep for weak algos.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b><code>openssl s_client</code> per protocol/cipher; capture sensitive flows in a proxy; drive the oracle to 3 states then <code>padbuster</code>; test JWT <code>alg:none</code> / secret.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Weak protocol actually negotiated; plaintext secret captured on the wire; oracle recovers/forges plaintext; weak primitive shown in use. Capture the evidence.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>Lab-only MitM flagged high on internal host; internal-CA "untrusted" cert; browsing by IP; missing PQ signature on a public cert; one uniform decrypt failure (no oracle); <code>RSA/ECB/OAEP</code>.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not vulnerable"</b>TLS 1.2/1.3 + strong ciphers, trusted in-date cert w/ matching SAN, HSTS + <code>Secure</code>, flows all HTTPS; AEAD/EtM with uniform errors; no weak algo/mode/IV; signatures verified.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>Plaintext secrets = account takeover + compliance breach; padding oracle = decrypt &amp; forge → auth bypass; weak primitives = crackable passwords, leaked structure, forged tokens.</div></div>
+</div>
+
+<h2><span class="num">04</span>Protocol &amp; cipher quick-reference <span class="muted" style="font-weight:400;font-size:.8em;">— must be OFF</span></h2>
+<table class="tells">
+  <tbody>
+    <tr><td><b>SSLv2 / v3</b></td><td>DROWN / POODLE</td>
+        <td><b>RC4</b></td><td>NOMORE (biased keystream)</td></tr>
+    <tr><td><b>TLS 1.0 / 1.1</b></td><td>BEAST / RFC 8996</td>
+        <td><b>CBC ciphers</b></td><td>BEAST, Lucky 13 (padding)</td></tr>
+    <tr><td><b>EXPORT</b></td><td>FREAK</td>
+        <td><b>Compression</b></td><td>CRIME</td></tr>
+    <tr><td><b>NULL / anon</b></td><td>no enc / no auth</td>
+        <td><b>Weak DHE</b></td><td>LOGJAM (small DH group)</td></tr>
+    <tr><td colspan="4" style="background:var(--code-bg);"><b>Keep:</b> TLS 1.2 &amp; 1.3 only · AEAD (GCM / ChaCha20-Poly1305) · ECDHE P-256 / X25519 · RSA-3072 or ECDSA P-256 + SHA-256 · prefer TLS 1.3 (PQ-ready)</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">05</span>Your toolkit — quick reference</h2>
+<table class="cheat-grid">
+  <thead><tr><th>Tool</th><th>Does</th><th>Typical command</th></tr></thead>
+  <tbody>
+    <tr><td>testssl.sh</td><td>full TLS verdict: protocols, ciphers, cert, named attacks, severities</td><td><code>docker run --rm -ti drwetter/testssl.sh https://host:443</code></td></tr>
+    <tr><td>sslscan</td><td>list accepted protocols &amp; ciphers + cert, fast</td><td><code>sslscan host:443</code></td></tr>
+    <tr><td>nmap</td><td>grade cipher suites A–F per protocol</td><td><code>nmap --script ssl-enum-ciphers -p 443 host</code></td></tr>
+    <tr><td>openssl s_client</td><td>manual per-protocol / per-cipher handshake</td><td><code>openssl s_client -connect host:443 -tls1_2</code></td></tr>
+    <tr><td>curl.exe</td><td>HSTS / redirect / Secure-flag / Basic-auth check</td><td><code>curl.exe -is -D - http://host/login</code></td></tr>
+    <tr><td>Wireshark / proxy</td><td>capture the sensitive flow on the wire (13.3 evidence)</td><td>filter <code>http</code>, read credentials/cookie</td></tr>
+    <tr><td>padbuster</td><td>drive a confirmed oracle to decrypt + forge</td><td><code>padbuster URL CIPHERTEXT 16 -cookies "a=…" -encoding 0</code></td></tr>
+    <tr><td>openssl enc / grep</td><td>demonstrate ECB · find weak algos in source</td><td><code>openssl enc -aes-128-ecb … | xxd</code> · <code>grep -rniE "md5|rc4|ecb"</code></td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">06</span>Golden rules</h2>
+<ol class="rules">
+  <li><b>Scanner noise vs real finding</b> — most protocol attacks need an active MitM and are low/informational, especially internal; a plaintext credential or missing <code>Secure</code> flag is the finding that bites. Rate by exploitability, not the tool's colour (9.1).</li>
+  <li><b>TLS has three fronts</b> — server config, the certificate, and the app's <em>use</em> of TLS; a perfect handshake is undone by one <code>http://</code> login (9.1).</li>
+  <li><b>Encoding is not encryption</b> — Basic auth / Base64 over HTTP is readable on the wire; capture the packet as evidence (9.1).</li>
+  <li><b>Don't flag internal-CA certs as untrusted</b>, and browse by hostname, not IP — and a public cert lacking a PQ signature is not a finding yet (9.1).</li>
+  <li><b>A padding oracle is three states, not one error</b> — ok / garbled / bad-padding, distinguishable by message, status, length or timing; one uniform failure = no oracle (9.2).</li>
+  <li><b>Confirm the oracle by decrypting or forging</b> — padbuster recovering plaintext or a forged token the app accepts is the finding, not the exception message (9.2).</li>
+  <li><b>AEAD fixes both</b> — authenticated encryption chains like CBC <em>and</em> verifies integrity first, killing ECB patterns and padding oracles together (9.2).</li>
+  <li><b>Know the traps</b> — <code>Cipher.getInstance("AES")</code> silently means ECB (a finding); <code>RSA/ECB/OAEP…</code> ECB is harmless (not a finding) (9.2).</li>
+</ol>
+
+<div class="next no-print">
+  <a href="../lessons/09-cryptography/0002-padding-oracle-weak-primitives.html">← 9.2 · Padding oracle &amp; weak primitives</a>
+  <span class="muted">Chapter 9 complete · Next: Chapter 10 · Business Logic &amp; File Upload</span>
+</div>
+
+</main>
+</body>
+</html>

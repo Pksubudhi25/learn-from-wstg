@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.9 · WSTG-ATHN-12 · Passkeys &amp; WebAuthn</title>
+<link rel="stylesheet" href="../../assets/course.css">
+</head>
+<body>
+<main>
+
+<nav class="topnav">
+  <a href="../../index.html">WSTG course</a>
+  <span>›</span><a href="index.html">Ch 4 · Authentication</a>
+  <span>›</span><span>Lesson 4.9</span>
+  <span class="spacer"></span>
+  <a href="../../reference/interview-bank.html">Interview bank</a>
+  <a href="../../reference/wstg-map.html">WSTG map</a>
+</nav>
+
+<p class="kicker">Chapter 4 · Authentication · Lesson 4.9 · WSTG-ATHN-12</p>
+<h1>Passkeys &amp; WebAuthn</h1>
+<p class="subtitle">The crypto is unbreakable — so you attack how the relying party checks it, and the softer paths around it.</p>
+<div class="meta">
+  <span><b>Time</b> ~40 min</span>
+  <span><b>You'll be able to</b> test a WebAuthn relying party's challenge, origin and assertion checks, and the recovery, fallback and credential-management paths around passkeys</span>
+  <span><b>Primary source</b> <a href="https://wstg.owasp.org/latest/08-Authentication/12-Passkeys_and_WebAuthn/">WSTG 8.12</a></span>
+</div>
+
+<div class="callout mission">
+  <span class="label">Why this, for you</span>
+  <p><strong>Client VAPTs:</strong> passkeys are rolling out fast, and clients assume "phishing-resistant" means "done". The real findings are elsewhere — a recovery flow that resets a passkey via an email link, a fallback password still enabled, credential-management endpoints with IDOR, an RP that doesn't check the origin. You test the implementation, not the cryptography.
+  <strong>Interviews:</strong> being able to explain <em>why</em> passkeys resist phishing (the credential is bound to the RP ID) and then where RPs still get it wrong marks you as current — this is 2025-era material most candidates can't discuss.
+  <strong>OSCP / engagements:</strong> the transferable lesson is the one from SAML and OIDC — a token/assertion is only as safe as the server's verification of it, and attackers pivot to the weakest recovery path.</p>
+</div>
+
+<div class="panel no-print" style="border-left:3px solid var(--accent);">
+  <h4>First, 60 seconds of recall (4.5 &amp; 4.8)</h4>
+  <p class="muted" style="margin-top:0;">Say the answers out loud before reading on.</p>
+  <ol style="margin:0;">
+    <li>In 4.5 you learned recovery must be at least as strong as the login. Why is that the <em>main</em> attack surface for an account protected by a passkey?</li>
+    <li>In 4.8 the SAML SP had to verify what it trusted. What's the WebAuthn equivalent the relying party must check on every login?</li>
+    <li>If the private key never leaves the authenticator and is bound to the site's domain, what's left for an attacker to break?</li>
+  </ol>
+  <details><summary>Check yourself</summary>
+    <p>1. Because the passkey itself is hard to beat, so <em>an attacker who cannot defeat a passkey will use the paths around it</em> — recovery, fallback to a password/SMS, and credential management. 2. The <code>challenge</code> (fresh, bound to the session, single-use), the <code>origin</code>/RP ID (binds the credential to this site), the ceremony <code>type</code>, the signature, and that the credential belongs to the account signing in. 3. The relying party's own checks, and the weaker paths — recovery, fallback methods, and credential add/remove endpoints — not the key.</p>
+  </details>
+</div>
+
+<h2><span class="num">01</span>The key idea: the cryptography is sound; test the relying party and the detours</h2>
+<p><strong>WebAuthn</strong> signs users in with public-key cryptography instead of (or alongside) a password; a <strong>passkey</strong> is a WebAuthn credential synced across devices or held on a security key. On registration the authenticator creates a key pair and the <strong>relying party (RP)</strong> stores the public key; on login the RP sends a random <strong>challenge</strong>, the authenticator signs it, and the RP checks the signature. Two properties do the heavy lifting: <em>the private key never leaves the authenticator</em>, and <em>the credential is bound to the RP ID (the site's domain), so it cannot be used on a look-alike site</em> — which is why passkeys resist phishing. That removes most password attacks, so WSTG is explicit about where the weaknesses remain: <em>in how the RP implements the checks, and in the paths around passkeys, such as account recovery and fallback to weaker methods.</em> You're not attacking elliptic curves — you're testing whether the RP verifies the challenge, origin, RP ID, type, signature and credential-to-account binding, and whether recovery, fallback and credential management undo all of it.</p>
+
+<h2><span class="num">02</span>Methodology card</h2>
+<p class="muted" style="margin-top:-.3rem;">The standing structure. Walk it top to bottom on every WebAuthn registration and login.</p>
+<div class="method">
+  <div class="mhead">Test passkeys &amp; WebAuthn — how to test, in order</div>
+  <div class="mrow first"><div class="mnum">1</div><div class="mtext"><b>Test objective</b>Determine whether the RP verifies the challenge, origin and RP ID on registration and authentication; assess whether recovery and fallback paths weaken the protection passkeys provide; determine whether adding, listing and removing credentials is protected; and assess how the RP identifies users and stores credential data.</div></div>
+  <div class="mrow"><div class="mnum">2</div><div class="mtext"><b>Where it lives / identifiers</b>The browser calls <code>navigator.credentials.create()</code> (register) and <code>navigator.credentials.get()</code> (login), exchanging JSON with the server. In the server's options watch the <code>challenge</code>, <code>rpId</code>, <code>userVerification</code>, <code>allowCredentials</code>, and the registration <code>user.id</code>; in the response, <code>clientDataJSON</code> (<code>origin</code>, <code>type</code>, <code>challenge</code>) and <code>authenticatorData</code> (RP ID hash, flags, counter, AAGUID). Plus the surrounding pages: the login's fallback options, the lost-passkey recovery flow, and the credential-management screen.</div></div>
+  <div class="mrow"><div class="mnum">3</div><div class="mtext"><b>First test case</b>Follow a registration and a login in DevTools with a <em>virtual authenticator</em> (Chromium's WebAuthn panel) so the flow is repeatable without hardware. Capture one good login response, then <em>replay</em> it after it's been used — the RP should reject a reused assertion. That one probe tells you whether the challenge is single-use.</div></div>
+  <div class="mrow"><div class="mnum">4</div><div class="mtext"><b>If no signal → escalate</b>Challenge: replay old/other-session responses; confirm the challenge is server-generated, unpredictable, session-bound and short-lived. Origin/RP ID: change <code>origin</code>, <code>type</code>, or the RP ID hash — for <code>attestation:"none"</code> registration these aren't signed so editing tests the RP directly; for login the signature covers them, so test the origin check with a validly signed response from a virtual authenticator at another origin. Assertion checks: user-verified flag, signature counter (a non-increasing counter is a clone <em>signal</em>, not proof — synced passkeys report zero), credential-ID-to-account match, and the <code>userHandle</code> for passwordless logins. Fallback/recovery: can you pick a weaker login method, or recover a lost passkey with just an email link? Management: add/list/remove credentials for another account (IDOR), register a credential ID already in use, and tamper the <code>user</code> object.</div></div>
+  <div class="mrow"><div class="mnum">5</div><div class="mtext"><b>Confirm it's real</b>Show the harm end-to-end: a replayed assertion that logs in again; a validly signed response from a different origin the RP accepts; a <code>userHandle</code> or credential-ID swap that signs you into another account; or a recovery/fallback that resets or adds a passkey without proof as strong as the passkey. Capture the request and the resulting session. A rejected tamper with a changed <em>signed</em> value only proves the signature is checked — note that distinction.</div></div>
+  <div class="mrow"><div class="mnum">6</div><div class="mtext"><b>False positives / red herrings</b>A signature counter of zero on both sides is normal for synced passkeys — don't flag it as cloning. A rejected edit of a <em>signed</em> field in a login response only shows the signature is verified, not that the origin is independently checked — you need a validly signed cross-origin response to test that. Client-side <code>excludeCredentials</code> can be bypassed, so its presence isn't the control; the server-side rejection is. And a legitimately embedded cross-origin RP (permissions-policy) accepting a <code>crossOrigin</code> response may be intended.</div></div>
+  <div class="mrow stop"><div class="mnum">7</div><div class="mtext"><b>When to stop → "not applicable"</b>The RP generates a fresh, session-bound, single-use challenge; verifies origin, RP ID hash, type, signature and credential-to-account binding with a maintained library; handles the counter deliberately; keeps recovery and fallback at least as strong as the passkey (or limits what a weaker-recovered account can do); requires recent auth to change credentials and notifies the user; uses opaque user handles; and rejects cross-origin responses unless intended. Then the WebAuthn implementation is sound — record it and move on.</div></div>
+  <div class="mrow impact"><div class="mnum">8</div><div class="mtext"><b>Business impact</b>A WebAuthn verification flaw, or a weak path around it, collapses a "phishing-resistant" control back to whatever the softest route allows — account takeover via a replayable assertion, a cross-origin bypass, a credential-management IDOR, or a recovery flow an attacker can drive. The business believes passkeys made the account unphishable; the finding shows the real boundary is the recovery email or the fallback password.</div></div>
+</div>
+
+<h2><span class="num">03</span>Two ceremonies, and where the RP can slip</h2>
+<table>
+  <thead><tr><th>Check</th><th>What you tamper</th><th>Secure RP behaviour</th></tr></thead>
+  <tbody>
+    <tr><td><b>Challenge</b></td><td>Replay a used/old response; reuse across sessions</td><td>Fresh, server-made, session-bound, single-use, expiring</td></tr>
+    <tr><td><b>Origin / RP ID</b></td><td>Change <code>origin</code>, <code>type</code>, RP ID hash</td><td>Verify all three against this site; reject cross-origin unless intended</td></tr>
+    <tr><td><b>Credential ↔ account</b></td><td>Send another account's credential ID / swap <code>userHandle</code></td><td>Match credential to the account being signed in</td></tr>
+    <tr><td><b>Counter</b></td><td>Report a non-increasing counter</td><td>Treat as a clone <em>signal</em> (zero/zero is normal for synced)</td></tr>
+    <tr><td><b>Recovery / fallback</b></td><td>Pick a password/SMS path; recover via email link</td><td>At least as strong as the passkey; limit weak-recovered accounts</td></tr>
+    <tr><td><b>Management</b></td><td>Add/remove another account's credential (IDOR)</td><td>Owner-only; recent auth required; user notified</td></tr>
+  </tbody>
+</table>
+<p class="muted">The subtle testing point: for <b>registration with <code>attestation:"none"</code></b> (the usual passkey setting) the response isn't signed, so editing <code>origin</code>/<code>type</code>/AAGUID tests the RP's checks directly. For <b>authentication</b> the signature covers those values, so a rejected edit only proves the signature is verified — to test the origin check itself you need a <em>validly signed</em> response from a virtual authenticator at a different origin.</p>
+
+<div class="diagram panel" style="border:1px solid var(--rule);border-radius:8px;padding:.9rem;">
+<svg viewBox="0 0 640 280" xmlns="http://www.w3.org/2000/svg" font-family="var(--sans)" font-size="12.5" role="img" aria-label="The WebAuthn login ceremony and the implementation and recovery paths an attacker tests instead of the cryptography">
+  <text x="320" y="20" text-anchor="middle" font-weight="700" fill="var(--accent)">The crypto holds — so test the checks and the detours</text>
+
+  <!-- ceremony -->
+  <g>
+    <rect x="30" y="46" width="150" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="105" y="66" text-anchor="middle" font-weight="700">RP → challenge</text>
+    <text x="105" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">fresh random</text>
+  </g>
+  <text x="192" y="71" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="208" y="46" width="170" height="46" rx="6" fill="none" stroke="var(--rule)"/>
+    <text x="293" y="66" text-anchor="middle" font-weight="700">Authenticator signs</text>
+    <text x="293" y="82" text-anchor="middle" fill="var(--muted)" font-size="11">private key never leaves</text>
+  </g>
+  <text x="390" y="71" text-anchor="middle" fill="var(--muted)">→</text>
+  <g>
+    <rect x="406" y="46" width="204" height="46" rx="6" fill="var(--accent)" opacity="0.1" stroke="var(--accent)"/>
+    <text x="508" y="63" text-anchor="middle" font-weight="700">RP verifies &amp; starts session</text>
+    <text x="508" y="81" text-anchor="middle" fill="var(--muted)" font-size="11">challenge · origin · rpId · sig · binding</text>
+  </g>
+
+  <text x="508" y="112" text-anchor="middle" fill="var(--accent)" font-size="11">↑ test THESE checks, not the key</text>
+
+  <!-- implementation checks -->
+  <g font-size="10.5">
+    <rect x="30" y="126" width="132" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="96" y="145" text-anchor="middle" font-weight="700">replay</text>
+    <text x="96" y="160" text-anchor="middle" fill="var(--muted)">reuse a used</text>
+    <text x="96" y="172" text-anchor="middle" fill="var(--muted)">assertion</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="172" y="126" width="132" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="238" y="145" text-anchor="middle" font-weight="700">origin / rpId</text>
+    <text x="238" y="160" text-anchor="middle" fill="var(--muted)">signed resp from</text>
+    <text x="238" y="172" text-anchor="middle" fill="var(--muted)">another origin</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="314" y="126" width="132" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="380" y="145" text-anchor="middle" font-weight="700">userHandle swap</text>
+    <text x="380" y="160" text-anchor="middle" fill="var(--muted)">credential ↔</text>
+    <text x="380" y="172" text-anchor="middle" fill="var(--muted)">wrong account</text>
+  </g>
+  <g font-size="10.5">
+    <rect x="456" y="126" width="154" height="50" rx="6" fill="none" stroke="var(--accent)" opacity="0.7"/>
+    <text x="533" y="145" text-anchor="middle" font-weight="700">mgmt IDOR</text>
+    <text x="533" y="160" text-anchor="middle" fill="var(--muted)">add/remove another</text>
+    <text x="533" y="172" text-anchor="middle" fill="var(--muted)">account's passkey</text>
+  </g>
+
+  <!-- recovery band -->
+  <rect x="30" y="196" width="580" height="66" rx="8" fill="var(--rule)" opacity="0.14" stroke="var(--rule)"/>
+  <text x="320" y="218" text-anchor="middle" font-weight="700" fill="var(--accent)">The detour an attacker really takes: recovery &amp; fallback</text>
+  <text x="320" y="238" text-anchor="middle" fill="var(--muted)" font-size="11">lost-passkey reset via email link · fallback password/SMS still enabled · register a new passkey during recovery</text>
+  <text x="320" y="255" text-anchor="middle" fill="var(--muted)" font-size="11">a passkey protects an account only if every other way in is just as strong</text>
+</svg>
+</div>
+
+<h2><span class="num">04</span>Hands-on — a virtual authenticator and the paths around it</h2>
+<div class="callout ask"><span class="label">Where to run this (Windows)</span><p>You don't need a hardware key. In Chrome/Edge open <b>DevTools → ⋮ → More tools → WebAuthn</b> and <em>Enable virtual authenticator environment</em> — it creates a software authenticator so the whole ceremony is repeatable. Use <a href="https://webauthn.io/">webauthn.io</a> as a reference RP to compare behaviour, and <b>Burp</b> to intercept and tamper the JSON. For a target RP, test only accounts you own.</p></div>
+
+<ol class="steps">
+  <li><b>Create a virtual authenticator and register (beat 3)</b>
+<pre><code><span class="c"># DevTools → WebAuthn → Add authenticator (ctap2, internal, resident key, user verification)</span>
+<span class="c"># then register a passkey on the target RP and watch the JSON in Burp</span></code></pre>
+<p class="explain">The virtual authenticator makes registration and login repeatable without hardware. Capture the server's options (<code>challenge</code>, <code>rpId</code>, <code>userVerification</code>) and the response (<code>clientDataJSON</code>, <code>authenticatorData</code>) — this is the material every later test tampers.</p></li>
+
+  <li><b>Replay a used login assertion</b>
+<pre><code><span class="c"># in Burp, resend a completed navigator.credentials.get() response a second time</span></code></pre>
+<p class="explain">Submit a login response that already succeeded. A correct RP rejects it because the challenge is single-use and session-bound. If the replay logs you in again, the challenge isn't being consumed — a replay bypass, the most basic WebAuthn implementation flaw.</p></li>
+
+  <li><b>Change the origin / type and resend</b>
+<pre><code><span class="c"># edit clientDataJSON: "origin":"https://evil.test"  or  "type":"webauthn.create" on a get()</span></code></pre>
+<p class="explain">For a login the signature covers these, so a rejection only proves the signature is checked. To actually test the origin check, use the virtual authenticator to produce a <em>validly signed</em> response for a different origin and see if the RP accepts it — if it does, the credential's site-binding isn't enforced server-side.</p></li>
+
+  <li><b>Swap the credential / userHandle to another account</b>
+<pre><code><span class="c"># for a passwordless login (empty allowCredentials), change userHandle to the victim's</span></code></pre>
+<p class="explain">The RP finds the account from the <code>userHandle</code> (and must match it to the credential ID's owner). If changing the handle signs you into another account, the credential-to-account binding is broken — authentication as someone else. Same test with another account's credential ID.</p></li>
+
+  <li><b>Attack recovery, fallback and management (ties to 4.5)</b>
+<pre><code><span class="c"># can you log in with a still-enabled password instead of the passkey?</span>
+<span class="c"># does lost-passkey recovery ask for less than the passkey (email link only)?</span>
+<span class="c"># can you add/remove a passkey on an account that isn't yours? (IDOR)</span></code></pre>
+<p class="explain">This is where passkeys actually fall. Check for a weaker enabled fallback, a recovery flow that resets the passkey with just an email link, whether recovery lets you register a new passkey without cancelling the old credential, and whether credential-management endpoints enforce ownership and recent auth. The 4.5 rule — recovery at least as strong as the login — decides each.</p></li>
+
+  <li><b>Apply the stop rule</b>
+<p class="explain" style="font-family:var(--sans);">You registered with a virtual authenticator, tried replay, origin and <code>userHandle</code> tampering, and probed recovery, fallback and management. Any accepted tamper, or a recovery/fallback weaker than the passkey, is a finding for the TCS template — capture the request and the session. Where the RP verifies every ceremony value, binds credentials to accounts, and keeps recovery and management as strong as the passkey, write "WebAuthn implementation sound."</p></li>
+</ol>
+
+<h2><span class="num">05</span>Practice — write the command</h2>
+<div class="exercise panel" data-exercise>
+  <div class="task" data-model='DevTools → WebAuthn → Enable virtual authenticator environment → Add authenticator (ctap2, internal, resident key, userVerification)'>
+    <p class="task-text"><b>1.</b> Describe how you set up a repeatable WebAuthn test without hardware.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"virtual authenticator|WebAuthn|DevTools|devtools", "ok":"Uses a virtual authenticator", "miss":"Enable the DevTools virtual authenticator"},
+        {"re":"add|enable|create", "ok":"Creates/enables one", "miss":"Add/enable an authenticator"},
+        {"re":"ctap2|internal|resident|userVerification|user verification", "ok":"Configures it", "miss":"Set protocol / resident key / user verification"} ]
+    </script>
+    <p class="model-note">The virtual authenticator makes <code>create()</code> and <code>get()</code> repeatable so you can replay and tamper freely.</p>
+  </div>
+  <div class="task" data-model='In Burp, resend a completed navigator.credentials.get() login response a second time to test challenge replay'>
+    <p class="task-text"><b>2.</b> Describe the replay test against a completed login assertion.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"replay|resend|again|second time|reuse", "ok":"Replays the response", "miss":"Resend/replay the used response"},
+        {"re":"get\\(\\)|login|assertion|response|authentication", "ok":"Targets the login assertion", "miss":"Target a completed login response"},
+        {"re":"challenge|single-use|reject", "ok":"Tests challenge consumption", "miss":"Check whether the challenge is single-use"} ]
+    </script>
+    <p class="model-note">A correct RP rejects a reused assertion — acceptance means the challenge isn't being consumed.</p>
+  </div>
+  <div class="task" data-model='For passwordless login, change userHandle in the response to the victim account and resend to test credential-to-account binding'>
+    <p class="task-text"><b>3.</b> Describe the <code>userHandle</code> / credential-binding test.</p>
+    <script type="application/json" class="checks">
+      [ {"re":"userHandle|credential ?ID|credentialId", "ok":"Targets the handle / credential ID", "miss":"Tamper the userHandle or credential ID"},
+        {"re":"change|swap|modify|another|victim", "ok":"Swaps it to another account", "miss":"Swap it to another account's value"},
+        {"re":"bind|match|account|sign ?in", "ok":"Checks account binding", "miss":"Check it signs in as the right account only"} ]
+    </script>
+    <p class="model-note">If a swapped handle signs you into another account, the credential-to-account binding is broken.</p>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Recall check</h2>
+<div class="quiz panel" data-quiz>
+  <div class="q" data-answer="2">
+    <p class="q-text">1. Why are passkeys resistant to phishing?</p>
+    <ol class="q-options">
+      <li>Because the challenge is always exactly 32 bytes long</li>
+      <li>The credential is bound to the RP ID, so it can't be used on a look-alike site</li>
+      <li>Because the private key is emailed to the user on each login</li>
+      <li>Because the RP stores the user's password in hashed form</li>
+    </ol>
+    <div class="q-explain">The credential is tied to the site's domain (RP ID) and the private key never leaves the authenticator, so a phishing site on another origin can't get a usable signature.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">2. Given the cryptography is sound, where does WSTG say the weaknesses remain?</p>
+    <ol class="q-options">
+      <li>In the elliptic-curve maths used to sign the challenge</li>
+      <li>In the browser's TLS certificate validation</li>
+      <li>In how the RP implements the checks, and the paths around passkeys like recovery and fallback</li>
+      <li>In the length of the user's device PIN</li>
+    </ol>
+    <div class="q-explain">You test the RP's verification and the detours — recovery, fallback to weaker methods, credential management — because an attacker who can't beat the passkey uses those instead.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">3. For a <em>login</em> response, why does editing the <code>origin</code> and getting a rejection not prove the origin is checked?</p>
+    <ol class="q-options">
+      <li>The signature covers the origin, so a rejection may just mean the signature failed</li>
+      <li>The origin is encrypted and can't be edited at all</li>
+      <li>Login responses never include an origin field</li>
+      <li>The browser silently restores the original origin before sending</li>
+    </ol>
+    <div class="q-explain">In authentication the signature covers <code>clientDataJSON</code>, so a tampered origin breaks the signature — the rejection could be the signature check, not an origin check. Test the origin with a validly signed response from another origin.</div>
+  </div>
+  <div class="q" data-answer="4">
+    <p class="q-text">4. A synced passkey reports a signature counter of zero, and the server stored zero. What should the RP do?</p>
+    <ol class="q-options">
+      <li>Immediately block the account as cloned</li>
+      <li>Force the user to register a new passkey</li>
+      <li>Treat it as proof of a cloned authenticator</li>
+      <li>Accept it — zero/zero is normal for synced passkeys</li>
+    </ol>
+    <div class="q-explain">Many synced passkeys always report zero, so a zero/zero counter is expected. A non-increasing counter is only a clone <em>signal</em> (not proof) when values are non-zero — so don't flag zero/zero.</div>
+  </div>
+  <div class="q" data-answer="2">
+    <p class="q-text">5. In a passwordless login with empty <code>allowCredentials</code>, what must the RP verify about the <code>userHandle</code>?</p>
+    <ol class="q-options">
+      <li>That it is exactly the user's email address</li>
+      <li>That it matches the account owning the credential ID, so it can't sign in to another account</li>
+      <li>That it changes on every login for freshness</li>
+      <li>That it is displayed to the user before login</li>
+    </ol>
+    <div class="q-explain">The server finds the account from the <code>userHandle</code>; it must correlate that handle with the credential ID's owner, or swapping it signs the attacker into a different account.</div>
+  </div>
+  <div class="q" data-answer="1">
+    <p class="q-text">6. <span class="muted">(from 4.5)</span> Why is the lost-passkey recovery flow the first place you look for a weakness?</p>
+    <ol class="q-options">
+      <li>A recovery weaker than the passkey becomes the easiest way into the account</li>
+      <li>Recovery flows always store the private key in plaintext</li>
+      <li>Recovery disables the signature counter permanently</li>
+      <li>Recovery is the only part of WebAuthn defined in the spec</li>
+    </ol>
+    <div class="q-explain">Exactly the 4.5 rule: recovery must be at least as strong as the login it can replace. If a lost passkey can be reset with just an email link, that link — not the passkey — is the account's real security.</div>
+  </div>
+  <div class="q" data-answer="3">
+    <p class="q-text">7. <span class="muted">(from 4.8)</span> How is the WebAuthn origin/RP-ID check the same principle as SAML signature validation in 4.8?</p>
+    <ol class="q-options">
+      <li>Both require the user to solve a CAPTCHA first</li>
+      <li>Both only protect against brute-force attacks</li>
+      <li>Both require the server to verify the data that binds the proof to this site before trusting it</li>
+      <li>Both store the credential in the browser's cache</li>
+    </ol>
+    <div class="q-explain">SAML's SP must verify the signature (and read only signed data); WebAuthn's RP must verify origin, RP ID and signature. Both are "verify what you trust, bound to this site" — the recurring authentication principle.</div>
+  </div>
+</div>
+
+<h2><span class="num">07</span>Interview drill — the five angles</h2>
+<p class="muted" style="margin-top:-.3rem;">Say each answer out loud. The green line is what you deliver in the room.</p>
+
+<div class="ivq"><span class="ivt">A · Concept</span>
+  <p class="ivqq">What are passkeys, and why do they resist phishing?</p>
+  <p class="ivsay">"A passkey is a WebAuthn credential — a public/private key pair where the private key stays on the authenticator and the relying party holds the public key. At login the RP sends a random challenge, the authenticator signs it, and the RP verifies the signature. It resists phishing because the credential is bound to the RP ID — the site's domain — so a signature made for the real site won't satisfy a look-alike origin, and the key never leaves the device to be stolen. That removes password reuse, phishing and database-leak attacks, which is why the remaining risk is in the RP's checks and the recovery paths, not the crypto."</p>
+</div>
+<div class="ivq"><span class="ivt">B · Methodology</span>
+  <p class="ivqq">How do you test a WebAuthn implementation?</p>
+  <p class="ivsay">"I use the DevTools virtual authenticator so the ceremony is repeatable, register and log in, and capture the JSON. Then I test the RP's checks: replay a used assertion to see if the challenge is single-use; test origin and RP-ID binding — remembering that for a login the signature covers those, so I use a validly signed response from a different origin; check the credential-to-account binding by swapping the <code>userHandle</code> or credential ID; and look at counter and user-verification handling. Then the detours — a still-enabled fallback password, a lost-passkey recovery that only needs an email link, and credential-management endpoints for IDOR. That's usually where the real finding is."</p>
+</div>
+<div class="ivq"><span class="ivt disc">C · Discriminator</span>
+  <p class="ivqq">You change the <code>origin</code> in a login response and the RP rejects it. Is the origin check working?</p>
+  <p class="ivsay">"Not necessarily. In authentication the signature covers <code>clientDataJSON</code>, so editing the origin breaks the signature — the rejection might be the signature check, not an origin check. To test the origin specifically I produce a <em>validly</em> signed response for a different origin using a virtual authenticator or a test harness that holds the key; if the RP accepts that, the site-binding isn't enforced. For <code>attestation:"none"</code> registration the values aren't signed, so there I can edit them directly. Knowing which ceremony signs what is the whole trick."</p>
+</div>
+<div class="ivq"><span class="ivt">D · Remediation</span>
+  <p class="ivqq">How should a relying party implement passkeys securely?</p>
+  <p class="ivsay">"Generate a fresh random challenge per ceremony, bind it to the session, and accept it once. Verify the origin, RP-ID hash, ceremony type, signature and credential-to-account binding on every response with a maintained WebAuthn library. Require user verification for sensitive actions and decide deliberately how to handle the signature counter. Crucially, make recovery and fallback at least as strong as the passkey — or limit what a weaker-recovered account can do — require recent authentication to add or remove credentials and notify the user, use opaque random user handles, and reject cross-origin responses unless the RP is meant to be embedded."</p>
+</div>
+<div class="ivq"><span class="ivt">E · Scenario</span>
+  <p class="ivqq">A client enables passkeys but leaves password login on and lets a lost passkey be reset with an email link. What's your finding?</p>
+  <p class="ivsay">"The passkey's phishing resistance is undermined by weaker parallel paths. An attacker who can't beat the passkey just uses the still-enabled password — which is phishable and brute-forceable — or drives the email-link recovery to register their own passkey. I'd confirm by logging into a test account via the fallback password and by recovering a 'lost' passkey through the email link alone, capturing both. I'd rate it based on what those paths grant, and recommend making recovery and any fallback at least as strong as the passkey — ideally requiring step-up or disabling the weak fallback for passkey-enabled accounts."</p>
+</div>
+
+<p class="muted">These are saved in the growing <a href="../../reference/interview-bank.html#authn">interview bank</a> too.</p>
+
+<div class="callout ask">
+  <span class="label">Ask your teacher</span>
+  <p>Spin up the DevTools virtual authenticator against <a href="https://webauthn.io/">webauthn.io</a> (or a client RP you're authorized to test), register and log in, and paste the captured options and response JSON. We'll plan the replay, origin and <code>userHandle</code> tests, and — most importantly — map the recovery and fallback paths, since that's where a "passkey-protected" account usually turns out to be takeable.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Primary source: read this next</span>
+  <p><a href="https://wstg.owasp.org/latest/08-Authentication/12-Passkeys_and_WebAuthn/">WSTG 8.12 — Passkeys and WebAuthn</a>. ~15 minutes. The "Test Origin and RP ID Validation" note (what a rejection proves for registration vs authentication) and "Test Fallback and Recovery Paths" are the two sections that stop you drawing the wrong conclusion and point you at the real findings.</p>
+</div>
+
+<div class="callout">
+  <span class="label">Practice labs</span>
+  <p class="muted" style="margin:.25rem 0;">No PortSwigger or TryHackMe room covers WebAuthn — it needs a browser authenticator and a relying party.</p>
+  <p class="practice" style="margin:.25rem 0;"><span class="plabel">Local</span> Use the Chromium DevTools WebAuthn <b>virtual authenticator</b> against <a href="https://webauthn.io/">webauthn.io</a> as a reference RP: register, log in, then replay and tamper the ceremony JSON in Burp to feel which checks a correct RP enforces.</p>
+</div>
+
+<div class="next">
+  <a href="0008-saml-authentication.html">← 4.8 · SAML authentication</a>
+  <a href="0010-openid-connect-relying-party.html">Next: 4.10 · OpenID Connect relying party →</a>
+</div>
+
+</main>
+<script src="../../assets/quiz.js"></script>
+<script src="../../assets/exercise.js"></script>
+</body>
+</html>
